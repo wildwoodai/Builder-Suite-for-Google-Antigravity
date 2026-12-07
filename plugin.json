@@ -2,7 +2,7 @@
   "name": "builder-suite",
   "displayName": "Builder Suite for Google Antigravity",
   "version": "1.0.0",
-  "description": "Unified native Antigravity MCP App plugin combining Feature Builder (6-gate prompt adherence & live visual/runtime verification), Optimizer (Gemini 4 Neon DuoDiscover RL optimization with ROI forecasting & lossless parity), and Error Checker (anti-self-grading 4-pillar QA & guarded patch fix loop). Auto-detects the attached project and platform, lets you confirm or switch via folder picker or GitHub URL, and run any combination of the three tools together or independently with flexible Task-Area vs. Entire-App scoping.",
+  "description": "Unified native Antigravity MCP App plugin combining 1. Feature Builder (6-gate prompt adherence & live visual/runtime verification), 2. Optimizer (Gemini 4 Neon lossless DuoDiscover RL with Performance Gains ROI tables, Modest vs. Ambitious goal cards, and opt-in Lean 4 arm64 assembly proofs), and 3. Error Checker (app-type-adaptive 4-pillar blind QA & guarded patch fix loop). Features collapsible auto-detected project/platform setup, a Screen 2 Git branch picker, native /swarm + /teamwork multi-agent execution by default, and Triple-Lock per-project isolation.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "Open Builder Suite, detect my project and platform, and let me choose Feature Builder, Optimizer, and Error Checker",
