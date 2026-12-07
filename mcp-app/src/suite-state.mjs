@@ -12,6 +12,7 @@
  */
 
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
 import zlib from "node:zlib";
@@ -25,21 +26,446 @@ import {
   inspectGitWorkspace,
   parseGitHubUrl,
 } from "./project-detector.mjs";
+import {
+  SUPPORTED_CLOUD_PROVIDERS,
+  SUPPORTED_CLOUD_PROVIDER_MAP,
+  VALID_CLOUD_PROVIDER_IDS,
+  detectCloudProviders,
+} from "./cloud-detector.mjs";
+import { generateRepoContextMap } from "./context-map.mjs";
+import { collectCloudUsageBaselines } from "./cloud-baseline-runner.mjs";
 import { exportOptimizerReportPdf } from "./pdf-exporter.mjs";
+import {
+  DOMAIN_LABELS as SEC_DOMAIN_LABELS,
+  SEVERITY_ORDER as SEC_SEVERITY_ORDER,
+  computeFindingFingerprint,
+  recomputeSecurityAuditScores,
+  redactSecurityEvidence,
+  runWebsiteSecurityAudit,
+  sortSecurityFindings,
+  validateAuditUrl,
+  validateExtraUrls,
+} from "./security-audit-runner.mjs";
 
 export const REQUIRED_OPTIMIZER_MODEL = "Gemini 4 Neon";
 
-const IMAGE_MIME = {
+const VALID_TRADEOFF_PRIORITIES = new Set(["pareto-choose", "performance", "efficiency", "cost"]);
+const VALID_CLOUD_BASELINE_MODES = new Set(["live-cloud", "estimates-only"]);
+const VALID_SEC_AUDIT_SCOPES = new Set(["repo-only", "repo-and-url", "url-only"]);
+const VALID_SEC_FINDING_STATUSES = new Set(["open", "confirmed", "false-positive", "fixed"]);
+const VALID_SEC_SEVERITIES = new Set(SEC_SEVERITY_ORDER);
+const VALID_SEC_PHASES = new Set(["P0", "P1", "P2", "P3"]);
+const VALID_CLOUD_AUTH_STATUSES = new Set([
+  "signed-in",
+  "not-signed-in",
+  "cli-missing",
+  "api-key-present",
+  "dashboard-only",
+]);
+
+function redactPotentialSecrets(raw, maxLen = 1200) {
+  const str = String(raw ?? "")
+    .replace(/-----BEGIN [A-Z0-9 ]+PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]+PRIVATE KEY-----/gi, "[REDACTED]")
+    .replace(/\b(?:sk-[A-Za-z0-9_-]{12,}|AIza[A-Za-z0-9_-]{20,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{12,}|eyJ[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,}(?:\.[A-Za-z0-9_-]+)?)\b/g, "[REDACTED]")
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/-]{12,}\b/gi, "Bearer [REDACTED]")
+    .trim();
+  return str.slice(0, maxLen);
+}
+
+function clampErrorCheckerMaxRounds(val, fallback = 3) {
+  if (val === undefined || val === null || val === "") return fallback;
+  const n = Number(val);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(1, Math.min(10, Math.round(n)));
+}
+
+function defaultWorkflowState() {
+  return {
+    confirmed: false,
+    confirmedAt: null,
+    tools: {
+      featureBuilder: true,
+      optimizer: false,
+      errorChecker: true,
+      securityAudit: false,
+    },
+    order: ["feature-builder", "error-checker"],
+    optimizerScope: "task-area",
+    errorCheckerScope: "task-area",
+    errorCheckerMode: "loop",
+    errorCheckerMaxRounds: 3,
+    securityAuditScope: "repo-only",
+    securityAuditUrl: "",
+    taskBrief: "",
+    customFocusArea: "",
+    branchStrategy: "new",
+    targetBranch: "",
+    currentBranch: "",
+    orchestrationMode: "swarm-teamwork",
+    assessmentDecision: null,
+    activeStage: "feature-builder",
+    stageStatus: {
+      "feature-builder": "idle",
+      optimizer: "idle",
+      "error-checker": "idle",
+      "security-audit": "idle",
+    },
+    updatedAt: null,
+  };
+}
+
+function defaultSecurityAuditConfig() {
+  return {
+    scope: "repo-only",
+    liveUrl: "",
+    extraUrls: [],
+    runExternalTools: false,
+    skipTls: false,
+    skipDns: false,
+    useBaseline: true,
+    confirmed: false,
+    updatedAt: null,
+  };
+}
+
+function defaultOptimizationCriteria() {
+  return {
+    confirmed: false,
+    confirmedAt: null,
+    goals: { performance: true, efficiency: false, cost: false },
+    tradeoffPriority: "pareto-choose",
+    notes: "",
+    perTargetTradeoffs: {},
+    updatedAt: null,
+  };
+}
+
+function normalizePerTargetTradeoffs(raw) {
+  const out = {};
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return out;
+  for (const [k, v] of Object.entries(raw)) {
+    const key = String(k || "").trim().slice(0, 120);
+    const val = String(v ?? "").trim().slice(0, 120);
+    if (key && val) out[key] = val;
+  }
+  return out;
+}
+
+function normalizeOptimizationCriteria(raw) {
+  const base = defaultOptimizationCriteria();
+  if (!raw || typeof raw !== "object") return base;
+  const rawGoals = raw.goals && typeof raw.goals === "object" ? raw.goals : {};
+  let goals = {
+    performance: rawGoals.performance !== undefined ? Boolean(rawGoals.performance) : base.goals.performance,
+    efficiency: rawGoals.efficiency !== undefined ? Boolean(rawGoals.efficiency) : base.goals.efficiency,
+    cost: rawGoals.cost !== undefined ? Boolean(rawGoals.cost) : base.goals.cost,
+  };
+  if (!goals.performance && !goals.efficiency && !goals.cost) {
+    goals = { performance: true, efficiency: false, cost: false };
+  }
+  let tradeoffPriority = VALID_TRADEOFF_PRIORITIES.has(raw.tradeoffPriority)
+    ? raw.tradeoffPriority
+    : "pareto-choose";
+  if (tradeoffPriority !== "pareto-choose" && !goals[tradeoffPriority]) {
+    tradeoffPriority = "pareto-choose";
+  }
+  const confirmed = Boolean(raw.confirmed);
+  return {
+    confirmed,
+    confirmedAt: confirmed ? (raw.confirmedAt || raw.updatedAt || null) : null,
+    goals,
+    tradeoffPriority,
+    notes: redactPotentialSecrets(raw.notes || "", 1200),
+    perTargetTradeoffs: normalizePerTargetTradeoffs(raw.perTargetTradeoffs),
+    updatedAt: raw.updatedAt || null,
+  };
+}
+
+function defaultCloudBaselines() {
+  return {
+    confirmed: false,
+    confirmedAt: null,
+    checkedAt: null,
+    baselineMode: "estimates-only",
+    providers: [],
+    customMonthlyBudgetUsd: null,
+    billingNotes: "",
+    updatedAt: null,
+  };
+}
+
+function sanitizeOptionalSpend(val) {
+  if (val === null || val === undefined || val === "") return null;
+  const n = Number(val);
+  if (!Number.isFinite(n) || n < 0) return null;
+  return Number(Math.min(n, 100_000_000).toFixed(2));
+}
+
+function sanitizeCloudProviderAccount(raw, prevEntry = null) {
+  if (!raw || typeof raw !== "object") return null;
+  const id = String(raw.id || prevEntry?.id || "").trim().toLowerCase().slice(0, 48);
+  if (!id) return null;
+  const spec = SUPPORTED_CLOUD_PROVIDER_MAP.get(id) || null;
+  const name = redactPotentialSecrets(
+    raw.name || prevEntry?.name || spec?.name || id,
+    80
+  );
+  const kind =
+    raw.kind === "cloud" || raw.kind === "api"
+      ? raw.kind
+      : prevEntry?.kind || spec?.kind || "cloud";
+  const authMethod = ["cli", "mcp", "env", "dashboard"].includes(raw.authMethod)
+    ? raw.authMethod
+    : prevEntry?.authMethod || spec?.authMethod || (kind === "api" ? "env" : "cli");
+  const signInCommand = redactPotentialSecrets(
+    raw.signInCommand || prevEntry?.signInCommand || spec?.signInCommand || "",
+    160
+  );
+  const pluginHint = redactPotentialSecrets(
+    raw.pluginHint ?? prevEntry?.pluginHint ?? spec?.pluginHint ?? "",
+    160
+  );
+  const pluginInstallCmd = redactPotentialSecrets(
+    raw.pluginInstallCmd ?? prevEntry?.pluginInstallCmd ?? spec?.pluginInstallCmd ?? "",
+    160
+  );
+  const liveDocsMcp = redactPotentialSecrets(
+    raw.liveDocsMcp ?? prevEntry?.liveDocsMcp ?? spec?.liveDocsMcp ?? "",
+    120
+  );
+  const detectedInCode =
+    raw.detectedInCode !== undefined ? Boolean(raw.detectedInCode) : Boolean(prevEntry?.detectedInCode);
+  const addedManually =
+    raw.addedManually !== undefined
+      ? Boolean(raw.addedManually)
+      : prevEntry?.addedManually !== undefined
+        ? Boolean(prevEntry.addedManually)
+        : !detectedInCode;
+  const rawServices = Array.isArray(raw.detectedServices)
+    ? raw.detectedServices
+    : Array.isArray(prevEntry?.detectedServices)
+      ? prevEntry.detectedServices
+      : [];
+  const detectedServices = [...new Set(rawServices.map((s) => redactPotentialSecrets(s, 48)).filter(Boolean))].slice(0, 12);
+  const rawDrivers = Array.isArray(raw.detectedCostDrivers)
+    ? raw.detectedCostDrivers
+    : Array.isArray(prevEntry?.detectedCostDrivers)
+      ? prevEntry.detectedCostDrivers
+      : [];
+  const detectedCostDrivers = [...new Set(rawDrivers.map((d) => redactPotentialSecrets(d, 96)).filter(Boolean))].slice(0, 12);
+  const rawEvidence = Array.isArray(raw.evidence)
+    ? raw.evidence
+    : Array.isArray(prevEntry?.evidence)
+      ? prevEntry.evidence
+      : [];
+  const evidence = [...new Set(rawEvidence.map((e) => redactPotentialSecrets(e, 96)).filter(Boolean))].slice(0, 8);
+  const authStatus = VALID_CLOUD_AUTH_STATUSES.has(raw.authStatus)
+    ? raw.authStatus
+    : VALID_CLOUD_AUTH_STATUSES.has(prevEntry?.authStatus)
+      ? prevEntry.authStatus
+      : kind === "api"
+        ? "dashboard-only"
+        : "not-signed-in";
+  const accountLabel = redactPotentialSecrets(
+    raw.accountLabel !== undefined ? raw.accountLabel : prevEntry?.accountLabel || "",
+    88
+  );
+  const monthlySpendUsd =
+    raw.monthlySpendUsd !== undefined
+      ? sanitizeOptionalSpend(raw.monthlySpendUsd)
+      : sanitizeOptionalSpend(prevEntry?.monthlySpendUsd);
+  const usageSummary = redactPotentialSecrets(
+    raw.usageSummary !== undefined ? raw.usageSummary : prevEntry?.usageSummary || "",
+    320
+  );
+  const baselineNote = redactPotentialSecrets(
+    raw.baselineNote !== undefined ? raw.baselineNote : prevEntry?.baselineNote || "",
+    240
+  );
+  const skipped = raw.skipped !== undefined ? Boolean(raw.skipped) : Boolean(prevEntry?.skipped);
+  const checkedAt = raw.checkedAt || prevEntry?.checkedAt || null;
+
+  return {
+    id,
+    name,
+    kind,
+    authMethod,
+    signInCommand,
+    ...(pluginHint ? { pluginHint } : {}),
+    ...(pluginInstallCmd ? { pluginInstallCmd } : {}),
+    ...(liveDocsMcp ? { liveDocsMcp } : {}),
+    detectedInCode,
+    addedManually,
+    detectedServices,
+    detectedCostDrivers,
+    evidence,
+    authStatus,
+    accountLabel,
+    monthlySpendUsd,
+    usageSummary,
+    ...(baselineNote ? { baselineNote } : {}),
+    skipped,
+    checkedAt,
+  };
+}
+
+function normalizeCloudBaselines(raw) {
+  const base = defaultCloudBaselines();
+  if (!raw || typeof raw !== "object") return base;
+  const seen = new Set();
+  const providers = [];
+  for (const item of Array.isArray(raw.providers) ? raw.providers : []) {
+    const clean = sanitizeCloudProviderAccount(item);
+    if (!clean || seen.has(clean.id)) continue;
+    seen.add(clean.id);
+    providers.push(clean);
+  }
+  const hasSignedIn = providers.some((p) => !p.skipped && p.authStatus === "signed-in");
+  const baselineMode = VALID_CLOUD_BASELINE_MODES.has(raw.baselineMode)
+    ? raw.baselineMode
+    : hasSignedIn
+      ? "live-cloud"
+      : "estimates-only";
+  const confirmed = Boolean(raw.confirmed);
+  return {
+    confirmed,
+    confirmedAt: confirmed ? (raw.confirmedAt || raw.updatedAt || null) : null,
+    checkedAt: raw.checkedAt || null,
+    baselineMode,
+    providers,
+    customMonthlyBudgetUsd: sanitizeOptionalSpend(raw.customMonthlyBudgetUsd),
+    billingNotes: redactPotentialSecrets(raw.billingNotes || "", 1200),
+    updatedAt: raw.updatedAt || null,
+  };
+}
+
+const ALLOWED_SCREENSHOT_MIME = {
   ".png": "image/png",
   ".jpg": "image/jpeg",
   ".jpeg": "image/jpeg",
   ".webp": "image/webp",
   ".gif": "image/gif",
-  ".bmp": "image/bmp",
-  ".avif": "image/avif",
 };
 const MAX_SCREENSHOT_BYTES = 8 * 1024 * 1024;
 const MAX_TEXT_PREVIEW_BYTES = 256 * 1024;
+
+function detectImageMagic(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < 4) return null;
+  if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) {
+    return "image/png";
+  }
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    return "image/jpeg";
+  }
+  if (
+    buf.length >= 12 &&
+    buf[0] === 0x52 &&
+    buf[1] === 0x49 &&
+    buf[2] === 0x46 &&
+    buf[3] === 0x46 &&
+    buf[8] === 0x57 &&
+    buf[9] === 0x45 &&
+    buf[10] === 0x42 &&
+    buf[11] === 0x50
+  ) {
+    return "image/webp";
+  }
+  if (buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x38) {
+    return "image/gif";
+  }
+  return null;
+}
+
+const MAX_SYMLINK_HOPS = 16;
+
+export function canonicalPath(p) {
+  if (!p || typeof p !== "string") return "";
+  const trimmed = p.trim();
+  if (!trimmed || trimmed.includes("\0")) return "";
+
+  let current = path.resolve(trimmed);
+  let symlinkCount = 0;
+
+  while (true) {
+    const parsed = path.parse(current);
+    const root = parsed.root;
+    const rest = current.slice(root.length);
+    const segments = rest.split(/[\\/]+/).filter(Boolean);
+
+    let built = root;
+    let restarted = false;
+
+    for (let i = 0; i < segments.length; i++) {
+      const next = path.join(built, segments[i]);
+      let lst = null;
+      try {
+        lst = fs.lstatSync(next);
+      } catch (err) {
+        if (err && err.code === "ELOOP") return "";
+        return path.normalize(path.join(next, ...segments.slice(i + 1)));
+      }
+
+      if (lst.isSymbolicLink()) {
+        symlinkCount += 1;
+        if (symlinkCount > MAX_SYMLINK_HOPS) return "";
+        let linkTarget;
+        try {
+          linkTarget = fs.readlinkSync(next);
+        } catch {
+          return "";
+        }
+        const resolvedTarget = path.resolve(path.dirname(next), linkTarget);
+        const remaining = segments.slice(i + 1);
+        current = remaining.length > 0 ? path.join(resolvedTarget, ...remaining) : resolvedTarget;
+        restarted = true;
+        break;
+      }
+
+      built = next;
+    }
+
+    if (!restarted) {
+      try {
+        return fs.realpathSync(built);
+      } catch {
+        return path.normalize(built);
+      }
+    }
+  }
+}
+
+export function isInsideRoot(targetPath, rootDir) {
+  if (!targetPath || !rootDir) return false;
+  const root = canonicalPath(rootDir);
+  const target = canonicalPath(targetPath);
+  if (!root || !target) return false;
+  const cmpRoot = process.platform === "win32" || process.platform === "darwin" ? root.toLowerCase() : root;
+  const cmpTarget = process.platform === "win32" || process.platform === "darwin" ? target.toLowerCase() : target;
+  const rel = path.relative(cmpRoot, cmpTarget);
+  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+}
+
+export function sameCanonicalPath(a, b) {
+  if (!a || !b) return false;
+  const ca = canonicalPath(a);
+  const cb = canonicalPath(b);
+  if (!ca || !cb) return false;
+  if (process.platform === "win32" || process.platform === "darwin") {
+    return ca.toLowerCase() === cb.toLowerCase();
+  }
+  return ca === cb;
+}
+
+function isLikelyLocalPath(raw) {
+  if (!raw || typeof raw !== "string") return false;
+  const s = raw.trim();
+  if (!s) return false;
+  if (/^https?:\/\//i.test(s) || /^git@/i.test(s)) return false;
+  if (path.isAbsolute(s) || /^[A-Za-z]:[\\/]/.test(s)) return true;
+  if (s.startsWith("./") || s.startsWith("../") || s.startsWith(".\\") || s.startsWith("..\\")) return true;
+  if (isDir(s) || isFile(s)) return true;
+  return false;
+}
 
 export function utcNow() {
   return new Date().toISOString().replace(/\.\d{3}Z$/, "Z");
@@ -84,11 +510,40 @@ function readJson(filePath, fallback = null) {
   }
 }
 
-function writeJsonAtomic(filePath, data) {
+export function writeBytesAtomic(filePath, content) {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + "\n", "utf8");
-  fs.renameSync(tmp, filePath);
+  const tmp = `${filePath}.${process.pid}.${crypto.randomBytes(8).toString("hex")}.tmp`;
+  try {
+    fs.writeFileSync(tmp, content, { flag: "wx", mode: 0o600 });
+    fs.renameSync(tmp, filePath);
+  } catch (err) {
+    try {
+      fs.rmSync(tmp, { force: true });
+    } catch {
+      // ignore cleanup error
+    }
+    throw err;
+  }
+}
+
+export function writeTextAtomic(filePath, content) {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const tmp = `${filePath}.${process.pid}.${crypto.randomBytes(8).toString("hex")}.tmp`;
+  try {
+    fs.writeFileSync(tmp, content, { encoding: "utf8", flag: "wx", mode: 0o600 });
+    fs.renameSync(tmp, filePath);
+  } catch (err) {
+    try {
+      fs.rmSync(tmp, { force: true });
+    } catch {
+      // ignore cleanup error
+    }
+    throw err;
+  }
+}
+
+export function writeJsonAtomic(filePath, data) {
+  writeTextAtomic(filePath, JSON.stringify(data, null, 2) + "\n");
 }
 
 function slugify(str) {
@@ -285,8 +740,7 @@ function makeDemoMockupPng(filePath, isAfter) {
     chunk("IDAT", zlib.deflateSync(raw, { level: 9 })),
     chunk("IEND", Buffer.alloc(0)),
   ]);
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  fs.writeFileSync(filePath, png);
+  writeBytesAtomic(filePath, png);
 }
 
 /**
@@ -326,8 +780,9 @@ export async function loadEngines(pluginRoot) {
 
 export class BuilderSuiteManager {
   constructor({ pluginRoot, dataDir, engines }) {
-    this.pluginRoot = path.resolve(pluginRoot);
-    this.dataDir = path.resolve(dataDir);
+    fs.mkdirSync(path.resolve(dataDir), { recursive: true });
+    this.pluginRoot = canonicalPath(pluginRoot);
+    this.dataDir = canonicalPath(dataDir);
     this.engines = engines;
 
     this.projectFile = path.join(this.dataDir, "project.json");
@@ -346,10 +801,12 @@ export class BuilderSuiteManager {
     this.optRegistryFile = path.join(this.dataDir, "optimizer", "campaigns.json");
     this.optPmServerPy = path.join(engines.optimizerScriptsDir, "pm_server.py");
     this.optDdCampaignPy = path.join(engines.optimizerScriptsDir, "dd_campaign.py");
+    this.demoDir = path.join(this.dataDir, "demo");
+    this.optDemoDir = path.join(this.demoDir, "kestrel-studio-opt");
 
     // Error Checker storage & cache
     this.ecRegistryFile = path.join(this.dataDir, "error-checker", "sessions.json");
-    this.ecDemoRoot = path.join(this.dataDir, "demo", "kestrel-studio-qa");
+    this.ecDemoRoot = path.join(this.demoDir, "kestrel-studio-qa");
     this.ecBuildIdCache = engines.ecState.createBuildIdCache();
     this.ecActiveTarget = null;
     this.ecLastRegistry = null;
@@ -384,19 +841,23 @@ export class BuilderSuiteManager {
 
   recordRecentProject(next) {
     if (!next || (!next.localPath && !next.githubUrl)) return this.readRecentProjects();
-    const key = next.localPath || next.githubUrl;
+    const normLocal = next.localPath ? canonicalPath(next.localPath) : "";
+    const key = normLocal || next.githubUrl;
     const prev = this.readRecentProjects();
     const updated = [
       {
         projectName: next.projectName || path.basename(key),
-        sourceType: next.sourceType || (next.localPath ? "folder" : "github"),
-        localPath: next.localPath || "",
+        sourceType: next.sourceType || (normLocal ? "folder" : "github"),
+        localPath: normLocal,
         githubUrl: next.githubUrl || "",
         githubSlug: next.githubSlug || "",
         platform: VALID_PLATFORM_IDS.has(next.platform) ? next.platform : "web",
         updatedAt: utcNow(),
       },
-      ...prev.filter((r) => (r.localPath || r.githubUrl) !== key),
+      ...prev.filter((r) => {
+        if (normLocal && r.localPath) return !sameCanonicalPath(r.localPath, normLocal);
+        return (r.localPath || r.githubUrl) !== key;
+      }),
     ].slice(0, 10);
     writeJsonAtomic(this.recentProjectsFile, updated);
     return updated;
@@ -424,6 +885,7 @@ export class BuilderSuiteManager {
         reasons: [],
         existingArtifacts: { hasErrorCheckerConfig: false, hasOptimizerDir: false },
         recentProjects: recent,
+        contextMapSummary: null,
         confirmedAt: null,
         updatedAt: null,
       };
@@ -447,6 +909,7 @@ export class BuilderSuiteManager {
       reasons: Array.isArray(raw.reasons) ? raw.reasons : [],
       existingArtifacts: raw.existingArtifacts || { hasErrorCheckerConfig: false, hasOptimizerDir: false },
       recentProjects: recent.length > 0 ? recent : Array.isArray(raw.recentProjects) ? raw.recentProjects.slice(0, 10) : [],
+      contextMapSummary: raw.contextMapSummary || null,
       confirmedAt: raw.confirmedAt || null,
       updatedAt: raw.updatedAt || null,
     };
@@ -493,7 +956,15 @@ export class BuilderSuiteManager {
     }
 
     const raw = readJson(this.projectFile, null);
-    return this._normalizeProjectRecord(raw, recent);
+    if (raw) return this._normalizeProjectRecord(raw, recent);
+    if (recent.length > 0) {
+      const topScope = recent[0].localPath || recent[0].githubSlug || recent[0].githubUrl || "";
+      if (topScope) {
+        const topScoped = readJson(path.join(this.projectDirForScope(topScope), "project.json"), null);
+        if (topScoped) return this._normalizeProjectRecord(topScoped, recent);
+      }
+    }
+    return this._normalizeProjectRecord(null, recent);
   }
 
   saveProjectState(next, { addToRecent = false, updateLastActive = true } = {}) {
@@ -511,8 +982,7 @@ export class BuilderSuiteManager {
     if (finalScope) {
       const scopedFile = path.join(this.projectDirForScope(finalScope), "project.json");
       writeJsonAtomic(scopedFile, merged);
-    }
-    if (updateLastActive) {
+    } else if (updateLastActive) {
       writeJsonAtomic(this.projectFile, merged);
     }
     return merged;
@@ -530,19 +1000,22 @@ export class BuilderSuiteManager {
   } = {}) {
     // 1. Explicit folder override
     if (folderPath && String(folderPath).trim()) {
-      const resolvedFolder = path.resolve(String(folderPath).trim());
+      const resolvedFolder = canonicalPath(String(folderPath).trim());
       const existing = this.readProjectState(resolvedFolder);
       const info = inspectLocalFolder(resolvedFolder);
-      const sameProject = Boolean(existing.localPath && path.resolve(existing.localPath) === path.resolve(info.localPath));
+      const sameProject = Boolean(existing.localPath && sameCanonicalPath(existing.localPath, info.localPath));
       const nextConfirmed = Boolean(autoConfirm || (sameProject && preserveConfirmed && existing.confirmed));
-      return this.saveProjectState(
+      const saved = this.saveProjectState(
         {
           ...info,
+          localPath: canonicalPath(info.localPath),
           confirmed: nextConfirmed,
           confirmedAt: nextConfirmed ? existing.confirmedAt || utcNow() : null,
         },
         { addToRecent: true, updateLastActive: true }
       );
+      this._tryRefreshContextMap(saved, saved.localPath);
+      return saved;
     }
 
     // 2. Explicit GitHub URL override
@@ -555,37 +1028,46 @@ export class BuilderSuiteManager {
           existing.githubSlug.toLowerCase() === info.githubSlug.toLowerCase()
       );
       const nextConfirmed = Boolean(autoConfirm || (sameProject && preserveConfirmed && existing.confirmed));
-      return this.saveProjectState(
+      const saved = this.saveProjectState(
         {
           ...info,
+          localPath: info.localPath ? canonicalPath(info.localPath) : "",
           confirmed: nextConfirmed,
           confirmedAt: nextConfirmed ? existing.confirmedAt || utcNow() : null,
         },
         { addToRecent: true, updateLastActive: true }
       );
+      if (saved.localPath) this._tryRefreshContextMap(saved, saved.localPath);
+      return saved;
     }
 
     // 3. Attached MCP conversation workspace root ALWAYS takes precedence over some OTHER thread's global project.json!
     const validRoots = (attachedRoots || []).filter((r) => isDir(r));
     if (validRoots.length > 0) {
-      const primaryRoot = path.resolve(validRoots[0]);
+      const primaryRoot = canonicalPath(validRoots[0]);
       const existingForRoot = this.readProjectState(primaryRoot);
       const sameProject = Boolean(
-        existingForRoot.localPath && path.resolve(existingForRoot.localPath) === primaryRoot
+        existingForRoot.localPath && sameCanonicalPath(existingForRoot.localPath, primaryRoot)
       );
       if (preserveConfirmed && sameProject && existingForRoot.confirmed) {
+        if (!this.readContextMapSummary(primaryRoot)) {
+          this._tryRefreshContextMap(existingForRoot, primaryRoot);
+        }
         return existingForRoot;
       }
       const info = inspectLocalFolder(primaryRoot);
       const nextConfirmed = Boolean(autoConfirm || (sameProject && existingForRoot.confirmed));
-      return this.saveProjectState(
+      const saved = this.saveProjectState(
         {
           ...info,
+          localPath: canonicalPath(info.localPath),
           confirmed: nextConfirmed,
           confirmedAt: nextConfirmed ? existingForRoot.confirmedAt || utcNow() : null,
         },
         { addToRecent: true, updateLastActive: true }
       );
+      this._tryRefreshContextMap(saved, saved.localPath);
+      return saved;
     }
 
     // 4. No roots attached and no explicit path (Global Sidebar) — preserve last-active project
@@ -602,7 +1084,7 @@ export class BuilderSuiteManager {
 
   confirmProject({ projectName, sourceType, localPath, githubUrl, platform }) {
     const parsedGh = githubUrl ? parseGitHubUrl(githubUrl) : null;
-    const cleanLocal = localPath && String(localPath).trim() ? path.resolve(String(localPath).trim()) : "";
+    const cleanLocal = localPath && String(localPath).trim() ? canonicalPath(String(localPath).trim()) : "";
     const targetScope = cleanLocal || (parsedGh ? parsedGh.slug || parsedGh.url : "") || "";
     const prev = targetScope ? this.readProjectState(targetScope) : this.readProjectState();
     const resolvedPlatform = VALID_PLATFORM_IDS.has(platform) ? platform : prev.platform || "web";
@@ -617,7 +1099,7 @@ export class BuilderSuiteManager {
       throw new Error("Please select a local project folder or paste a GitHub repository URL before confirming.");
     }
 
-    return this.saveProjectState(
+    const saved = this.saveProjectState(
       {
         detected: true,
         confirmed: true,
@@ -631,6 +1113,152 @@ export class BuilderSuiteManager {
       },
       { addToRecent: resolvedSource !== "demo", updateLastActive: true }
     );
+    if (cleanLocal && isDir(cleanLocal)) {
+      this._tryRefreshContextMap(saved, cleanLocal);
+    }
+    return saved;
+  }
+
+  // --------------------------------------------------------------------------
+  // 1B. SHARED CONCISE REPO CONTEXT MAP (Strictly Per-Project, Never Global!)
+  // --------------------------------------------------------------------------
+  readContextMapSummary(projectScope = null) {
+    const effScope = this._resolveEffectiveProjectScope(projectScope);
+    if (!effScope) return null;
+    const scopedDir = this.projectDirForScope(effScope);
+    const mapPath = path.join(scopedDir, "context-map.md");
+    if (!isFile(mapPath)) return null;
+    const metaPath = path.join(scopedDir, "context-map.meta.json");
+    const meta = readJson(metaPath, null);
+    if (meta && typeof meta.lineCount === "number" && meta.generatedAt) {
+      return {
+        path: mapPath,
+        lineCount: meta.lineCount,
+        generatedAt: String(meta.generatedAt),
+      };
+    }
+    try {
+      const text = fs.readFileSync(mapPath, "utf8");
+      const st = fs.statSync(mapPath);
+      const lineCount = text.endsWith("\n") ? text.slice(0, -1).split("\n").length : text.split("\n").length;
+      return {
+        path: mapPath,
+        lineCount,
+        generatedAt: new Date(st.mtimeMs).toISOString().replace(/\.\d{3}Z$/, "Z"),
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  _generateAndSaveContextMap(projState, effScope, { force = false } = {}) {
+    const scopedDir = this.projectDirForScope(effScope);
+    const mapPath = path.join(scopedDir, "context-map.md");
+    const metaPath = path.join(scopedDir, "context-map.meta.json");
+
+    if (!force && isFile(mapPath) && isFile(metaPath)) {
+      const meta = readJson(metaPath, null);
+      if (meta && typeof meta.lineCount === "number" && meta.generatedAt) {
+        try {
+          const markdown = fs.readFileSync(mapPath, "utf8");
+          return {
+            path: mapPath,
+            markdown,
+            lineCount: meta.lineCount,
+            bytes: meta.bytes ?? Buffer.byteLength(markdown, "utf8"),
+            generatedAt: meta.generatedAt,
+            commands: meta.commands || { build: [], test: [], lint: [], dev: [], other: [] },
+            topDirs: Array.isArray(meta.topDirs) ? meta.topDirs : [],
+            cached: true,
+          };
+        } catch {
+          // regenerate below
+        }
+      }
+    }
+
+    const localDir =
+      projState?.localPath && isDir(projState.localPath)
+        ? projState.localPath
+        : isDir(effScope)
+          ? effScope
+          : "";
+
+    let generated;
+    if (localDir) {
+      const savedCloud = this.optReadCloudBaselines(effScope);
+      generated = generateRepoContextMap(localDir, {
+        projectState: projState,
+        cloudProviders: savedCloud.providers.length > 0 ? savedCloud.providers : null,
+      });
+    } else {
+      const generatedAt = utcNow();
+      const name = redactPotentialSecrets(projState?.projectName || effScope || "Project", 80);
+      const platform = redactPotentialSecrets(projState?.platformLabel || projState?.platform || "Unknown", 40);
+      const lines = [
+        `# Repo Context Map — ${name}`,
+        "",
+        "## Identity",
+        `- **Source:** ${redactPotentialSecrets(projState?.githubUrl || effScope || "Remote", 160)}`,
+        `- **Platform:** ${platform}`,
+        ...(Array.isArray(projState?.frameworks) && projState.frameworks.length > 0
+          ? [`- **Stack / Frameworks:** ${projState.frameworks.slice(0, 12).join(", ")}`]
+          : []),
+        `- **Generated:** ${generatedAt}`,
+        "",
+        "_Attach a local clone of this repository to populate directory counts, commands, and entrypoints._",
+      ];
+      const markdown = lines.join("\n") + "\n";
+      generated = {
+        markdown,
+        lineCount: lines.length,
+        bytes: Buffer.byteLength(markdown, "utf8"),
+        generatedAt,
+        commands: { build: [], test: [], lint: [], dev: [], other: [] },
+        topDirs: [],
+      };
+    }
+
+    writeTextAtomic(mapPath, generated.markdown);
+    writeJsonAtomic(metaPath, {
+      path: mapPath,
+      lineCount: generated.lineCount,
+      bytes: generated.bytes,
+      generatedAt: generated.generatedAt,
+      commands: generated.commands,
+      topDirs: generated.topDirs,
+    });
+
+    return {
+      path: mapPath,
+      ...generated,
+      cached: false,
+    };
+  }
+
+  _tryRefreshContextMap(projState, effScope) {
+    try {
+      if (!effScope) return null;
+      const localDir =
+        projState?.localPath && isDir(projState.localPath)
+          ? projState.localPath
+          : isDir(effScope)
+            ? effScope
+            : "";
+      if (!localDir) return null;
+      return this._generateAndSaveContextMap(projState, effScope, { force: true });
+    } catch {
+      return null;
+    }
+  }
+
+  bsGetContextMap({ projectScope = null, refresh = false } = {}) {
+    const effScope = this._resolveEffectiveProjectScope(projectScope);
+    if (!effScope) {
+      throw new Error("Active project scope is required to generate or read a repo context map.");
+    }
+    const projState = this.readProjectState(effScope);
+    return this._generateAndSaveContextMap(projState, effScope, { force: Boolean(refresh) });
   }
 
   // ==========================================================================
@@ -677,17 +1305,34 @@ export class BuilderSuiteManager {
       raw = (scope ? readJson(path.join(this.projectDirForScope(scope), "workflow.json"), null) : null) || readJson(this.workflowFile, null);
     }
 
+    const defaults = defaultWorkflowState();
+    const projForWorkflow = this.readProjectState(cleanScope || null);
+    const isWebProject = projForWorkflow.platform === "web";
     const tools = {
-      featureBuilder: raw?.tools?.featureBuilder !== undefined ? Boolean(raw.tools.featureBuilder) : true,
-      optimizer: raw?.tools?.optimizer !== undefined ? Boolean(raw.tools.optimizer) : false,
-      errorChecker: raw?.tools?.errorChecker !== undefined ? Boolean(raw.tools.errorChecker) : true,
+      featureBuilder: raw?.tools?.featureBuilder !== undefined ? Boolean(raw.tools.featureBuilder) : defaults.tools.featureBuilder,
+      optimizer: raw?.tools?.optimizer !== undefined ? Boolean(raw.tools.optimizer) : defaults.tools.optimizer,
+      errorChecker: raw?.tools?.errorChecker !== undefined ? Boolean(raw.tools.errorChecker) : defaults.tools.errorChecker,
+      securityAudit: isWebProject && raw?.tools?.securityAudit !== undefined ? Boolean(raw.tools.securityAudit) : false,
     };
     const order = [];
     if (tools.featureBuilder) order.push("feature-builder");
     if (tools.optimizer) order.push("optimizer");
     if (tools.errorChecker) order.push("error-checker");
+    if (isWebProject && tools.securityAudit) order.push("security-audit");
+
+    const rawActiveStage = raw?.activeStage || order[0] || "feature-builder";
+    const activeStage = !isWebProject && rawActiveStage === "security-audit" ? order[0] || "feature-builder" : rawActiveStage;
+    const rawStageStatus = raw?.stageStatus && typeof raw.stageStatus === "object" ? raw.stageStatus : {};
+    const stageStatus = {
+      ...defaults.stageStatus,
+      ...rawStageStatus,
+      "security-audit": isWebProject
+        ? rawStageStatus["security-audit"] || (tools.securityAudit ? "idle" : "disabled")
+        : "disabled",
+    };
 
     return {
+      ...defaults,
       confirmed: Boolean(raw?.confirmed),
       confirmedAt: raw?.confirmedAt || null,
       tools,
@@ -697,6 +1342,11 @@ export class BuilderSuiteManager {
       errorCheckerMode: ["loop", "check", "baseline"].includes(raw?.errorCheckerMode)
         ? raw.errorCheckerMode
         : "loop",
+      errorCheckerMaxRounds: clampErrorCheckerMaxRounds(raw?.errorCheckerMaxRounds, defaults.errorCheckerMaxRounds),
+      securityAuditScope: VALID_SEC_AUDIT_SCOPES.has(raw?.securityAuditScope)
+        ? raw.securityAuditScope
+        : defaults.securityAuditScope,
+      securityAuditUrl: isWebProject ? String(raw?.securityAuditUrl || "").trim() : "",
       taskBrief: String(raw?.taskBrief || ""),
       customFocusArea: String(raw?.customFocusArea || ""),
       branchStrategy: ["new", "current", "existing"].includes(raw?.branchStrategy) ? raw.branchStrategy : "new",
@@ -706,27 +1356,27 @@ export class BuilderSuiteManager {
         ? raw.orchestrationMode
         : "swarm-teamwork",
       assessmentDecision: raw?.assessmentDecision === "reuse" || raw?.assessmentDecision === "fresh" ? raw.assessmentDecision : null,
-      activeStage: raw?.activeStage || order[0] || "feature-builder",
-      stageStatus: raw?.stageStatus || {
-        "feature-builder": "idle",
-        optimizer: "idle",
-        "error-checker": "idle",
-      },
+      activeStage,
+      stageStatus,
       updatedAt: raw?.updatedAt || null,
     };
   }
 
   saveWorkflowState(next, projectScope = null) {
     const prev = this.readWorkflowState(projectScope);
+    const projForWorkflow = this.readProjectState(projectScope || null);
+    const isWebProject = projForWorkflow.platform === "web";
     const tools = {
       featureBuilder: Boolean(next.tools?.featureBuilder ?? prev.tools.featureBuilder),
       optimizer: Boolean(next.tools?.optimizer ?? prev.tools.optimizer),
       errorChecker: Boolean(next.tools?.errorChecker ?? prev.tools.errorChecker),
+      securityAudit: isWebProject ? Boolean(next.tools?.securityAudit ?? prev.tools.securityAudit) : false,
     };
     const order = [];
     if (tools.featureBuilder) order.push("feature-builder");
     if (tools.optimizer) order.push("optimizer");
     if (tools.errorChecker) order.push("error-checker");
+    if (isWebProject && tools.securityAudit) order.push("security-audit");
 
     const effScope =
       projectScope && String(projectScope).trim()
@@ -735,6 +1385,18 @@ export class BuilderSuiteManager {
             const p = this.readProjectState();
             return p.localPath || p.githubSlug || p.githubUrl || p.projectName || "";
           })();
+    const nextSecScope = next.securityAuditScope ?? prev.securityAuditScope;
+    const nextSecUrl =
+      next.securityAuditUrl !== undefined ? String(next.securityAuditUrl || "").trim() : prev.securityAuditUrl || "";
+    const nextActiveStage = next.activeStage ?? prev.activeStage;
+    const nextStageStatus = {
+      ...(prev.stageStatus || defaultWorkflowState().stageStatus),
+      ...(next.stageStatus && typeof next.stageStatus === "object" ? next.stageStatus : {}),
+      "security-audit": isWebProject
+        ? next.stageStatus?.["security-audit"] ?? prev.stageStatus?.["security-audit"] ?? (tools.securityAudit ? "idle" : "disabled")
+        : "disabled",
+    };
+
     const merged = {
       ...prev,
       ...next,
@@ -748,6 +1410,12 @@ export class BuilderSuiteManager {
       errorCheckerMode: ["loop", "check", "baseline"].includes(next.errorCheckerMode || prev.errorCheckerMode)
         ? next.errorCheckerMode || prev.errorCheckerMode
         : "loop",
+      errorCheckerMaxRounds:
+        next.errorCheckerMaxRounds !== undefined
+          ? clampErrorCheckerMaxRounds(next.errorCheckerMaxRounds, prev.errorCheckerMaxRounds ?? 3)
+          : clampErrorCheckerMaxRounds(prev.errorCheckerMaxRounds, 3),
+      securityAuditScope: VALID_SEC_AUDIT_SCOPES.has(nextSecScope) ? nextSecScope : "repo-only",
+      securityAuditUrl: isWebProject ? nextSecUrl : "",
       branchStrategy: ["new", "current", "existing"].includes(next.branchStrategy || prev.branchStrategy)
         ? next.branchStrategy || prev.branchStrategy
         : "new",
@@ -764,13 +1432,12 @@ export class BuilderSuiteManager {
             ? next.assessmentDecision
             : null
           : prev.assessmentDecision || null,
+      activeStage: !isWebProject && nextActiveStage === "security-audit" ? order[0] || "feature-builder" : nextActiveStage,
+      stageStatus: nextStageStatus,
       updatedAt: utcNow(),
     };
     const scopedFile = this._workflowFileForScope(projectScope);
     writeJsonAtomic(scopedFile, merged);
-    if (scopedFile !== this.workflowFile) {
-      writeJsonAtomic(this.workflowFile, merged);
-    }
     return merged;
   }
 
@@ -778,9 +1445,13 @@ export class BuilderSuiteManager {
     featureBuilder,
     optimizer,
     errorChecker,
+    securityAudit,
     optimizerScope,
     errorCheckerScope,
     errorCheckerMode,
+    errorCheckerMaxRounds,
+    securityAuditScope,
+    securityAuditUrl,
     taskBrief,
     customFocusArea,
     branchStrategy,
@@ -789,18 +1460,32 @@ export class BuilderSuiteManager {
     assessmentDecision,
     projectPath,
   }) {
+    const proj = this.readProjectState(projectPath || null);
+    const isWebProject = proj.platform === "web";
+    const secRequested = Boolean(securityAudit);
     const tools = {
       featureBuilder: Boolean(featureBuilder),
       optimizer: Boolean(optimizer),
       errorChecker: Boolean(errorChecker),
+      securityAudit: isWebProject && secRequested,
     };
-    if (!tools.featureBuilder && !tools.optimizer && !tools.errorChecker) {
-      throw new Error("Select at least one tool (Feature Builder, Optimizer, or Error Checker) to begin.");
+    if (!tools.featureBuilder && !tools.optimizer && !tools.errorChecker && !tools.securityAudit) {
+      if (secRequested && !isWebProject) {
+        throw new Error(
+          `4. Security Audit is available exclusively for Web Apps (current platform: ${proj.platformLabel || proj.platform}). Select Feature Builder, Optimizer, or Error Checker instead.`
+        );
+      }
+      throw new Error(
+        isWebProject
+          ? "Select at least one tool (Feature Builder, Optimizer, Error Checker, or Security Audit) to begin."
+          : "Select at least one tool (Feature Builder, Optimizer, or Error Checker) to begin."
+      );
     }
     const order = [];
     if (tools.featureBuilder) order.push("feature-builder");
     if (tools.optimizer) order.push("optimizer");
     if (tools.errorChecker) order.push("error-checker");
+    if (isWebProject && tools.securityAudit) order.push("security-audit");
 
     // Normalize scopes: when Feature Builder is OFF and customFocusArea is blank, default to entire-app unless explicitly scoped
     const effOptScope =
@@ -816,11 +1501,19 @@ export class BuilderSuiteManager {
           ? "task-area"
           : "entire-app";
 
-    const proj = this.readProjectState(projectPath || null);
+    const effSecScope = VALID_SEC_AUDIT_SCOPES.has(securityAuditScope) ? securityAuditScope : "repo-only";
+    let cleanSecUrl = "";
+    if (isWebProject && securityAuditUrl && String(securityAuditUrl).trim()) {
+      cleanSecUrl = validateAuditUrl(String(securityAuditUrl).trim());
+    }
+
     const scopeTarget = projectPath || proj.localPath || proj.githubSlug || proj.projectName || null;
     const liveGit = proj.localPath && proj.sourceType !== "demo" ? this.getLiveGitMetadata(proj.localPath) : null;
     const currentBranch = liveGit?.branch || proj.branch || "";
-    const readOnlyOnly = !tools.featureBuilder && !tools.optimizer && tools.errorChecker && (errorCheckerMode || "loop") === "check";
+    const readOnlyOnly =
+      !tools.featureBuilder &&
+      !tools.optimizer &&
+      ((tools.errorChecker && (errorCheckerMode || "loop") === "check") || (!tools.errorChecker && tools.securityAudit));
     const resolvedBranchStrategy = ["new", "current", "existing"].includes(branchStrategy)
       ? branchStrategy
       : readOnlyOnly
@@ -844,6 +1537,9 @@ export class BuilderSuiteManager {
         optimizerScope: effOptScope,
         errorCheckerScope: effEcScope,
         errorCheckerMode: errorCheckerMode || "loop",
+        errorCheckerMaxRounds: clampErrorCheckerMaxRounds(errorCheckerMaxRounds, 3),
+        securityAuditScope: effSecScope,
+        securityAuditUrl: cleanSecUrl,
         taskBrief: String(taskBrief || "").trim(),
         customFocusArea: String(customFocusArea || "").trim(),
         branchStrategy: resolvedBranchStrategy,
@@ -856,41 +1552,70 @@ export class BuilderSuiteManager {
           "feature-builder": tools.featureBuilder ? "active" : "disabled",
           optimizer: tools.optimizer ? (order[0] === "optimizer" ? "active" : "queued") : "disabled",
           "error-checker": tools.errorChecker ? (order[0] === "error-checker" ? "active" : "queued") : "disabled",
+          "security-audit":
+            isWebProject && tools.securityAudit ? (order[0] === "security-audit" ? "active" : "queued") : "disabled",
         },
       },
       scopeTarget
     );
 
+    if (isWebProject && tools.securityAudit && scopeTarget) {
+      try {
+        const prevSecCfg = this.secReadConfig(scopeTarget);
+        this.secSaveConfig(
+          {
+            ...prevSecCfg,
+            scope: effSecScope,
+            liveUrl: cleanSecUrl || prevSecCfg.liveUrl,
+          },
+          scopeTarget
+        );
+      } catch {
+        // non-fatal config pre-sync
+      }
+    }
+
     const firstTool = order[0];
-    const firstLabel =
-      firstTool === "feature-builder"
-        ? "1. Feature Builder"
-        : firstTool === "optimizer"
-          ? "2. Optimizer"
-          : "3. Error Checker";
-    const firstStepDetail =
-      firstTool === "optimizer"
-        ? `Platform: ${proj.platformLabel}. Starting Phase 00A full codebase survey → Phase 00B mandatory deep external research before proposing targets.`
-        : `Platform: ${proj.platformLabel}. Live status, checks, and evidence will stream into this pane automatically once the agent begins.`;
-    this.writeActivity({
-      projectPath: scopeTarget || undefined,
-      tool: firstTool,
-      kind: "launching",
-      title: `Starting ${firstLabel} on ${proj.projectName || "your project"}…`,
-      step:
+    const optCriteriaConfirmed = firstTool === "optimizer" ? this.optReadCriteria(scopeTarget).confirmed : true;
+    if (firstTool === "optimizer" && !optCriteriaConfirmed) {
+      this.clearActivity(scopeTarget || null);
+    } else {
+      const firstLabel =
+        firstTool === "feature-builder"
+          ? "1. Feature Builder"
+          : firstTool === "optimizer"
+            ? "2. Optimizer"
+            : firstTool === "error-checker"
+              ? "3. Error Checker"
+              : "4. Security Audit";
+      const firstStepDetail =
         firstTool === "optimizer"
-          ? `Workflow confirmed — starting Phase 00A codebase study & Phase 00B deep research…`
-          : `Workflow confirmed — sending start plan to your Antigravity thread…`,
-      detail: firstStepDetail,
-      etaText: "Starting now",
-      percent: 12,
-      startedAt: utcNow(),
-      steps: [
-        { label: `Confirmed ${proj.projectName || "project"} (${proj.platformLabel})`, status: "done" },
-        { label: `Selected ${firstLabel}`, status: "done" },
-        { label: `Running ${firstLabel} in conversation thread…`, status: "active" },
-      ],
-    });
+          ? `Platform: ${proj.platformLabel}. Starting Phase 00A full codebase survey → Phase 00B mandatory deep external research before proposing targets.`
+          : firstTool === "security-audit"
+            ? `Platform: ${proj.platformLabel}. Strictly defensive OWASP Top 10:2025 & ASVS 5.0 audit ready (${effSecScope}).`
+            : `Platform: ${proj.platformLabel}. Live status, checks, and evidence will stream into this pane automatically once the agent begins.`;
+      this.writeActivity({
+        projectPath: scopeTarget || undefined,
+        tool: firstTool,
+        kind: "launching",
+        title: `Starting ${firstLabel} on ${proj.projectName || "your project"}…`,
+        step:
+          firstTool === "optimizer"
+            ? `Workflow confirmed — starting Phase 00A codebase study & Phase 00B deep research…`
+            : firstTool === "security-audit"
+              ? `Workflow confirmed — ready to run strictly defensive Security Audit…`
+              : `Workflow confirmed — sending start plan to your Antigravity thread…`,
+        detail: firstStepDetail,
+        etaText: "Starting now",
+        percent: 12,
+        startedAt: utcNow(),
+        steps: [
+          { label: `Confirmed ${proj.projectName || "project"} (${proj.platformLabel})`, status: "done" },
+          { label: `Selected ${firstLabel}`, status: "done" },
+          { label: `Running ${firstLabel} in conversation thread…`, status: "active" },
+        ],
+      });
+    }
 
     return saved;
   }
@@ -899,14 +1624,47 @@ export class BuilderSuiteManager {
   // 3. UNIFIED LIVE ACTIVITY STREAM & PERSISTENT AGENT BRIEF (SCOPED PER-PROJECT!)
   // ==========================================================================
   projectScopeKey(projectPathOrName) {
+    const isCaseInsensitiveFs = process.platform === "win32" || process.platform === "darwin";
+    const normLocal = (p) => {
+      const c = canonicalPath(p);
+      return isCaseInsensitiveFs ? c.toLowerCase() : c;
+    };
     const raw = String(projectPathOrName || "").trim();
     if (!raw) {
       const p = this.readProjectState();
       const fallback = p.localPath || p.githubSlug || p.projectName || "default";
-      return sha16(path.resolve(fallback).toLowerCase());
+      const normFallback = isLikelyLocalPath(fallback)
+        ? normLocal(fallback)
+        : String(fallback).trim().toLowerCase();
+      return sha16(normFallback);
     }
-    const norm = raw.includes("/") || raw.includes("\\") ? path.resolve(raw).toLowerCase() : raw.toLowerCase();
+    const norm = isLikelyLocalPath(raw) ? normLocal(raw) : raw.toLowerCase();
     return sha16(norm);
+  }
+
+  _resolveEffectiveProjectScope(projectScope = null) {
+    const cleanScope = projectScope && String(projectScope).trim() ? String(projectScope).trim() : "";
+    if (cleanScope) return cleanScope;
+    const activeProj = this.readProjectState(null);
+    if (!activeProj?.detected) return "";
+    return activeProj.localPath || activeProj.githubSlug || activeProj.githubUrl || activeProj.projectName || "";
+  }
+
+  isGlobalRegistryPath(targetPath) {
+    if (!targetPath || typeof targetPath !== "string" || targetPath.includes("\0")) return false;
+    const canon = canonicalPath(targetPath);
+    if (!canon) return false;
+    const protectedFiles = [
+      this.fbIndexFile,
+      this.optRegistryFile,
+      this.ecRegistryFile,
+      this.projectFile,
+      this.workflowFile,
+      this.recentProjectsFile,
+      this.activityFile,
+      this.agentNoteFile,
+    ];
+    return protectedFiles.some((pf) => sameCanonicalPath(canon, pf));
   }
 
   activityFileForProject(projectPathOrName) {
@@ -914,20 +1672,18 @@ export class BuilderSuiteManager {
   }
 
   readRawActivity(projectPathOrName = null) {
-    const scoped = readJson(this.activityFileForProject(projectPathOrName), null);
+    const cleanScope = projectPathOrName && String(projectPathOrName).trim() ? String(projectPathOrName).trim() : "";
+    const scoped = readJson(this.activityFileForProject(cleanScope || null), null);
     if (scoped) return scoped;
-    // Fallback to legacy global activity.json ONLY if it explicitly matches this project (prevents cross-thread bleed!)
+    // Fallback to legacy global activity.json ONLY if its projectKey explicitly matches scopeKey
     const legacy = readJson(this.activityFile, null);
     if (!legacy) return null;
-    if (projectPathOrName && legacy.projectKey && legacy.projectKey !== this.projectScopeKey(projectPathOrName)) {
-      return null;
-    }
-    if (projectPathOrName && !legacy.projectKey) {
-      // Unscoped legacy record from another thread: ignore if its text/platform clearly belongs to a different project
-      const p = this.readProjectState();
-      if (p.platform === "web" && /60fps|ScreenCaptureKit|AppKit|Metal|SwiftPM|XCUITest/i.test(`${legacy.title || ""} ${legacy.step || ""} ${legacy.detail || ""}`)) {
+    if (cleanScope) {
+      const scopeKey = this.projectScopeKey(cleanScope);
+      if (!legacy.projectKey || legacy.projectKey !== scopeKey) {
         return null;
       }
+      return legacy;
     }
     return legacy;
   }
@@ -947,7 +1703,7 @@ export class BuilderSuiteManager {
   }
 
   saveAgentNote({ note, tool, projectPath }) {
-    const proj = this.readProjectState();
+    const proj = this.readProjectState(projectPath || null);
     const key = this.projectScopeKey(projectPath || proj.localPath || proj.projectName);
     const record = {
       note: String(note || "").trim(),
@@ -966,21 +1722,24 @@ export class BuilderSuiteManager {
   readAgentNote(projectPathOrName = null) {
     const raw = readJson(this.agentNoteFile, null);
     if (!raw) return null;
-    const key = this.projectScopeKey(projectPathOrName);
+    const cleanScope = projectPathOrName && String(projectPathOrName).trim() ? String(projectPathOrName).trim() : "";
+    const key = this.projectScopeKey(cleanScope || null);
     if (raw.byProject && raw.byProject[key]?.note) return raw.byProject[key];
-    if (raw.note && (!raw.projectKey || raw.projectKey === key)) return raw;
+    if (raw.note && (raw.projectKey === key || (!cleanScope && !raw.projectKey))) return raw;
     return null;
   }
 
   writeActivity(patch) {
-    const scopeTarget = patch.projectPath || null;
-    const key = this.projectScopeKey(scopeTarget);
-    const prev = this.readActivity(scopeTarget) || {};
+    const scopeTarget = patch.projectPath && String(patch.projectPath).trim() ? String(patch.projectPath).trim() : null;
+    const projForScope = this.readProjectState(scopeTarget);
+    const effScope = scopeTarget || projForScope.localPath || projForScope.githubSlug || projForScope.githubUrl || projForScope.projectName || "";
+    const key = this.projectScopeKey(effScope || null);
+    const prev = this.readActivity(effScope || null) || {};
     const next = {
       active: true,
       done: false,
       projectKey: key,
-      projectPath: scopeTarget || prev.projectPath || this.readProjectState().localPath || "",
+      projectPath: scopeTarget || prev.projectPath || projForScope.localPath || "",
       tool: patch.tool || prev.tool || "suite",
       kind: patch.kind || prev.kind || "working",
       title: patch.title || prev.title || "Builder Suite is working…",
@@ -999,15 +1758,19 @@ export class BuilderSuiteManager {
       startedAt: patch.startedAt || prev.startedAt || utcNow(),
       updatedAt: utcNow(),
     };
-    writeJsonAtomic(this.activityFileForProject(scopeTarget), next);
-    writeJsonAtomic(this.activityFile, next);
+    writeJsonAtomic(this.activityFileForProject(effScope || null), next);
+    if (!effScope) {
+      writeJsonAtomic(this.activityFile, next);
+    }
     return next;
   }
 
   completeActivity(patch = {}) {
-    const scopeTarget = patch.projectPath || null;
-    const key = this.projectScopeKey(scopeTarget);
-    const prev = this.readRawActivity(scopeTarget) || {};
+    const scopeTarget = patch.projectPath && String(patch.projectPath).trim() ? String(patch.projectPath).trim() : null;
+    const projForScope = this.readProjectState(scopeTarget);
+    const effScope = scopeTarget || projForScope.localPath || projForScope.githubSlug || projForScope.githubUrl || projForScope.projectName || "";
+    const key = this.projectScopeKey(effScope || null);
+    const prev = this.readRawActivity(effScope || null) || {};
     const doneSteps = Array.isArray(patch.steps)
       ? patch.steps
       : Array.isArray(prev.steps)
@@ -1017,7 +1780,7 @@ export class BuilderSuiteManager {
       active: false,
       done: true,
       projectKey: key,
-      projectPath: scopeTarget || prev.projectPath || this.readProjectState().localPath || "",
+      projectPath: scopeTarget || prev.projectPath || projForScope.localPath || "",
       tool: patch.tool || prev.tool || "suite",
       kind: patch.kind || "completed",
       title: patch.title || prev.title || "Run Complete",
@@ -1034,15 +1797,22 @@ export class BuilderSuiteManager {
       updatedAt: utcNow(),
       completedAt: utcNow(),
     };
-    writeJsonAtomic(this.activityFileForProject(scopeTarget), next);
-    writeJsonAtomic(this.activityFile, next);
+    writeJsonAtomic(this.activityFileForProject(effScope || null), next);
+    if (!effScope) {
+      writeJsonAtomic(this.activityFile, next);
+    }
     return next;
   }
 
   clearActivity(projectPathOrName = null) {
-    const cleared = { active: false, done: false, projectKey: this.projectScopeKey(projectPathOrName), clearedAt: utcNow() };
-    writeJsonAtomic(this.activityFileForProject(projectPathOrName), cleared);
-    writeJsonAtomic(this.activityFile, cleared);
+    const cleanScope = projectPathOrName && String(projectPathOrName).trim() ? String(projectPathOrName).trim() : "";
+    const projForScope = this.readProjectState(cleanScope || null);
+    const effScope = cleanScope || projForScope.localPath || projForScope.githubSlug || projForScope.githubUrl || projForScope.projectName || "";
+    const cleared = { active: false, done: false, projectKey: this.projectScopeKey(effScope || null), clearedAt: utcNow() };
+    writeJsonAtomic(this.activityFileForProject(effScope || null), cleared);
+    if (!effScope) {
+      writeJsonAtomic(this.activityFile, cleared);
+    }
   }
 
   // ==========================================================================
@@ -1069,19 +1839,122 @@ export class BuilderSuiteManager {
     });
   }
 
+  fbIsPathAllowed(targetPath, projectScope = null) {
+    if (!targetPath || typeof targetPath !== "string" || !targetPath.trim()) return false;
+    if (targetPath.includes("\0")) return false;
+    const canonTarget = canonicalPath(targetPath);
+    if (!canonTarget) return false;
+    if (this.isGlobalRegistryPath(canonTarget)) return false;
+
+    const effScope = this._resolveEffectiveProjectScope(projectScope);
+    if (!effScope) return false;
+
+    const scopeKey = this.projectScopeKey(effScope);
+    const projState = this.readProjectState(effScope);
+    const allowedRoots = [
+      path.join(this.dataDir, "projects", scopeKey),
+      path.join(this.dataDir, "feature-builder", "contracts", scopeKey),
+    ];
+    if (projState?.sourceType === "demo") {
+      allowedRoots.push(this.demoDir);
+    }
+    const projRoot =
+      projState?.localPath && isDir(projState.localPath)
+        ? projState.localPath
+        : isDir(effScope)
+          ? effScope
+          : "";
+    if (projRoot) {
+      allowedRoots.push(projRoot);
+    }
+    return allowedRoots.some((root) => isInsideRoot(canonTarget, root));
+  }
+
+  fbAllowedScreenshotRoots(projectScope = null) {
+    const effScope = this._resolveEffectiveProjectScope(projectScope);
+    if (!effScope) return [];
+    const scopeKey = this.projectScopeKey(effScope);
+    const projState = this.readProjectState(effScope);
+    const roots = [
+      path.join(this.dataDir, "projects", scopeKey),
+      path.join(this.dataDir, "feature-builder", "contracts", scopeKey),
+    ];
+    const projRoot =
+      projState?.localPath && isDir(projState.localPath)
+        ? projState.localPath
+        : isDir(effScope)
+          ? effScope
+          : "";
+    if (projRoot) {
+      roots.push(projRoot);
+    }
+    if (projState?.sourceType === "demo") {
+      roots.push(this.demoDir, os.tmpdir());
+    }
+    return roots;
+  }
+
+  fbIsScreenshotPathAllowed(imagePath, projectScope = null) {
+    if (!imagePath || typeof imagePath !== "string" || !imagePath.trim()) return false;
+    if (imagePath.includes("\0")) return false;
+    const canonImg = canonicalPath(imagePath);
+    if (!canonImg) return false;
+    const allowedRoots = this.fbAllowedScreenshotRoots(projectScope);
+    if (allowedRoots.length === 0) return false;
+    return allowedRoots.some((root) => isInsideRoot(canonImg, root));
+  }
+
+  fbValidateScreenshotPaths(paths, projectScope = null, label = "screenshots") {
+    if (!Array.isArray(paths) || paths.length === 0) return [];
+    for (const p of paths) {
+      if (typeof p !== "string" || !p.trim() || p.includes("\0")) {
+        throw new Error(`Invalid screenshot path in ${label}.`);
+      }
+      if (!this.fbIsScreenshotPathAllowed(p, projectScope)) {
+        throw new Error(
+          `Forbidden: screenshot path in ${label} is outside the active project's allowed roots: ${p}`
+        );
+      }
+    }
+    return paths;
+  }
+
+  fbContractMatchesScope(entry, projectScope = null) {
+    if (!entry) return false;
+    const cleanScope = projectScope && String(projectScope).trim() ? String(projectScope).trim() : "";
+    if (!cleanScope) return false;
+    const scopeKey = this.projectScopeKey(cleanScope);
+    if (entry.projectKey) {
+      return entry.projectKey === scopeKey;
+    }
+    const projState = this.readProjectState(cleanScope);
+    const localRoot =
+      projState.localPath && isDir(projState.localPath)
+        ? projState.localPath
+        : isDir(cleanScope)
+          ? cleanScope
+          : "";
+    if (localRoot && entry.filePath && isInsideRoot(entry.filePath, localRoot)) {
+      return true;
+    }
+    const scopedDir = path.join(this.projectsDir, scopeKey);
+    if (entry.filePath && isInsideRoot(entry.filePath, scopedDir)) {
+      return true;
+    }
+    const scopedContractsDir = path.join(this.fbContractsDir, scopeKey);
+    if (entry.filePath && isInsideRoot(entry.filePath, scopedContractsDir)) {
+      return true;
+    }
+    return false;
+  }
+
   fbUpsertContract(filePath, { id, setActive = true, projectScope = null } = {}) {
-    const resolved = path.resolve(filePath);
+    const resolved = canonicalPath(filePath);
     const ledger = this.engines.fbLedger.loadLedger(resolved);
     const idx = this.fbReadIndex();
-    const projScope =
-      projectScope && String(projectScope).trim()
-        ? String(projectScope).trim()
-        : (() => {
-            const p = this.readProjectState();
-            return p.localPath || p.githubSlug || p.projectName || "";
-          })();
+    const projScope = this._resolveEffectiveProjectScope(projectScope);
     const projKey = projScope ? this.projectScopeKey(projScope) : null;
-    let entry = idx.contracts.find((c) => path.resolve(c.filePath) === resolved);
+    let entry = idx.contracts.find((c) => sameCanonicalPath(c.filePath, resolved));
     if (!entry) {
       const baseId = id || `${slugify(ledger.title)}-${crypto.randomBytes(2).toString("hex")}`;
       entry = {
@@ -1095,6 +1968,7 @@ export class BuilderSuiteManager {
       };
       idx.contracts.unshift(entry);
     } else {
+      entry.filePath = resolved;
       entry.title = ledger.title;
       entry.target = ledger.target;
       if (projKey) {
@@ -1104,66 +1978,76 @@ export class BuilderSuiteManager {
       entry.updatedAt = ledger.updatedAt;
       idx.contracts = [entry, ...idx.contracts.filter((c) => c.id !== entry.id)];
     }
-    if (setActive) {
-      idx.activeContractId = entry.id;
-      if (projScope) {
-        writeJsonAtomic(path.join(this.projectDirForScope(projScope), "feature-builder.json"), {
-          activeContractId: entry.id,
-          updatedAt: utcNow(),
-        });
-      }
+    if (setActive && projScope) {
+      writeJsonAtomic(path.join(this.projectDirForScope(projScope), "feature-builder.json"), {
+        activeContractId: entry.id,
+        updatedAt: utcNow(),
+      });
     }
+    // Keep global activeContractId null so unscoped calls never inherit another project's contract.
+    idx.activeContractId = null;
     this.fbWriteIndex(idx);
     return entry;
   }
 
-  fbResolveContract({ contractId, contractPath, projectScope = null } = {}) {
+  fbResolveContract(optsOrId = {}, scopeArg = null) {
+    const opts =
+      typeof optsOrId === "string"
+        ? isFile(optsOrId)
+          ? { contractPath: optsOrId, projectScope: scopeArg }
+          : { contractId: optsOrId, projectScope: scopeArg }
+        : { ...(optsOrId || {}), projectScope: optsOrId?.projectScope ?? scopeArg };
+    const { contractId, contractPath, projectScope = null } = opts;
+    const effScope = this._resolveEffectiveProjectScope(projectScope);
+    const idx = this.fbReadIndex();
+
     if (contractPath && String(contractPath).trim()) {
-      const resolved = path.resolve(String(contractPath).trim());
-      if (isFile(resolved)) return this.fbUpsertContract(resolved, { setActive: true, projectScope });
+      const resolved = canonicalPath(String(contractPath).trim());
+      if (!effScope || !this.fbIsPathAllowed(resolved, effScope)) {
+        throw new Error(`Forbidden: Feature Builder contract path is outside the active project scope: ${resolved}`);
+      }
+      const existing = idx.contracts.find((c) => sameCanonicalPath(c.filePath, resolved));
+      if (existing && !this.fbContractMatchesScope(existing, effScope)) {
+        throw new Error(`Forbidden: Feature Builder contract belongs to a different project scope.`);
+      }
+      if (isFile(resolved)) return this.fbUpsertContract(resolved, { setActive: true, projectScope: effScope });
       throw new Error(`Feature Builder contract not found at ${resolved}`);
     }
-    const idx = this.fbReadIndex();
     if (contractId && String(contractId).trim()) {
+      if (!effScope) {
+        throw new Error(`Forbidden: active project scope is required to resolve Feature Builder contract "${contractId}".`);
+      }
       const found = idx.contracts.find((c) => c.id === String(contractId).trim());
       if (!found) throw new Error(`Feature Builder contract "${contractId}" not found.`);
+      if (!this.fbContractMatchesScope(found, effScope)) {
+        throw new Error(`Forbidden: Feature Builder contract "${contractId}" does not belong to the active project scope.`);
+      }
       return found;
     }
-    if (projectScope && String(projectScope).trim()) {
-      const scopeStr = String(projectScope).trim();
-      const key = this.projectScopeKey(scopeStr);
-      const scoped = readJson(path.join(this.projectDirForScope(scopeStr), "feature-builder.json"), null);
-      if (scoped?.activeContractId) {
-        const hit = idx.contracts.find((c) => c.id === scoped.activeContractId);
-        if (hit) return hit;
-      }
-      const normRoot = isDir(scopeStr) ? path.resolve(scopeStr).toLowerCase() : "";
-      const matching = idx.contracts.find(
-        (c) =>
-          (c.projectKey && c.projectKey === key) ||
-          (normRoot && c.filePath && path.resolve(c.filePath).toLowerCase().startsWith(normRoot))
-      );
-      return matching || null;
+    if (!effScope) {
+      // Fail closed when unscoped and no active detected project exists — never fall back to global idx.activeContractId!
+      return null;
     }
-    if (idx.activeContractId) {
-      const active = idx.contracts.find((c) => c.id === idx.activeContractId);
-      if (active) return active;
+    const scoped = readJson(path.join(this.projectDirForScope(effScope), "feature-builder.json"), null);
+    if (scoped?.activeContractId) {
+      const hit = idx.contracts.find((c) => c.id === scoped.activeContractId);
+      if (hit && this.fbContractMatchesScope(hit, effScope)) return hit;
     }
-    return idx.contracts[0] || null;
+    const matching = idx.contracts.find((c) => this.fbContractMatchesScope(c, effScope));
+    return matching || null;
   }
 
   fbBuildState(activeEntry = null, projectScope = null) {
-    const entry = activeEntry || this.fbResolveContract({ projectScope });
+    const effScope = this._resolveEffectiveProjectScope(projectScope);
+    const scopedActiveEntry =
+      activeEntry && effScope && this.fbContractMatchesScope(activeEntry, effScope)
+        ? activeEntry
+        : null;
+    const entry = scopedActiveEntry || (effScope ? this.fbResolveContract({ projectScope: effScope }) : null);
     const idx = this.fbReadIndex();
-    const scopeKey = projectScope && String(projectScope).trim() ? this.projectScopeKey(projectScope) : null;
-    const filteredList = scopeKey
-      ? idx.contracts.filter(
-          (c) =>
-            c.id === entry?.id ||
-            (c.projectKey && c.projectKey === scopeKey) ||
-            (isDir(projectScope) && c.filePath && path.resolve(c.filePath).toLowerCase().startsWith(path.resolve(projectScope).toLowerCase()))
-        )
-      : idx.contracts;
+    const filteredList = effScope
+      ? idx.contracts.filter((c) => this.fbContractMatchesScope(c, effScope))
+      : [];
     const contracts = filteredList.map((c) => {
       try {
         const l = this.engines.fbLedger.loadLedger(c.filePath);
@@ -1236,7 +2120,7 @@ export class BuilderSuiteManager {
   fbCollectAllowedImages(ledger) {
     const allowed = new Set();
     const add = (p) => {
-      if (typeof p === "string" && p.trim()) allowed.add(path.resolve(p.trim()));
+      if (typeof p === "string" && p.trim()) allowed.add(canonicalPath(p.trim()));
     };
     for (const s of ledger?.baseline?.screenshots || []) add(s);
     for (const r of ledger?.requirements || []) {
@@ -1255,13 +2139,20 @@ export class BuilderSuiteManager {
     return allowed;
   }
 
-  fbReadScreenshot({ contractId, imagePath }) {
-    const entry = this.fbResolveContract({ contractId });
+  fbReadScreenshot({ contractId, imagePath, projectScope = null }) {
+    const effScope = this._resolveEffectiveProjectScope(projectScope);
+    if (!effScope) {
+      throw new Error("Forbidden: active project scope is required to read Feature Builder screenshots.");
+    }
+    const entry = this.fbResolveContract({ contractId, projectScope: effScope });
     if (!entry) throw new Error("No active Feature Builder contract.");
+    const resolvedImg = canonicalPath(imagePath);
+    if (!resolvedImg || !this.fbIsScreenshotPathAllowed(resolvedImg, effScope)) {
+      throw new Error("Forbidden: screenshot path is outside the active project's allowed roots.");
+    }
     const ledger = this.engines.fbLedger.loadLedger(entry.filePath);
     const allowed = this.fbCollectAllowedImages(ledger);
-    const resolvedImg = path.resolve(imagePath);
-    if (!allowed.has(resolvedImg)) {
+    if (![...allowed].some((a) => sameCanonicalPath(a, resolvedImg))) {
       throw new Error("Forbidden: image path is not registered in this Feature Builder contract.");
     }
     if (!isFile(resolvedImg)) throw new Error("Screenshot file not found on disk.");
@@ -1270,8 +2161,17 @@ export class BuilderSuiteManager {
       throw new Error("Screenshot file is empty or exceeds 8 MiB limit.");
     }
     const ext = path.extname(resolvedImg).toLowerCase();
-    const mimeType = IMAGE_MIME[ext] || "image/png";
-    const dataUri = `data:${mimeType};base64,${fs.readFileSync(resolvedImg).toString("base64")}`;
+    const expectedMime = ALLOWED_SCREENSHOT_MIME[ext];
+    if (!expectedMime) {
+      throw new Error(`Rejected non-image screenshot extension "${ext || "(none)"}". Allowed: .png, .jpg, .jpeg, .webp, .gif.`);
+    }
+    const rawBuf = fs.readFileSync(resolvedImg);
+    const detectedMime = detectImageMagic(rawBuf);
+    if (!detectedMime) {
+      throw new Error(`Rejected non-image screenshot "${path.basename(resolvedImg)}": file magic bytes do not match PNG, JPEG, WebP, or GIF.`);
+    }
+    const mimeType = detectedMime;
+    const dataUri = `data:${mimeType};base64,${rawBuf.toString("base64")}`;
     return {
       imagePath: resolvedImg,
       filename: path.basename(resolvedImg),
@@ -1288,44 +2188,46 @@ export class BuilderSuiteManager {
     const globalRecent = (Array.isArray(globalReg?.recentCampaigns) ? globalReg.recentCampaigns : []).filter(
       (c) => c && c.dir && isDir(c.dir)
     );
-    if (projectScope && String(projectScope).trim()) {
-      const scopeStr = String(projectScope).trim();
-      const key = this.projectScopeKey(scopeStr);
-      const scoped = readJson(path.join(this.projectDirForScope(scopeStr), "optimizer.json"), null);
-      const scopedRecent = (Array.isArray(scoped?.recentCampaigns) ? scoped.recentCampaigns : []).filter(
-        (c) => c && c.dir && isDir(c.dir)
-      );
-      const matchingGlobal = globalRecent.filter((c) => c.projectKey === key);
-      const mergedMap = new Map();
-      for (const c of [...scopedRecent, ...matchingGlobal]) {
-        const rd = path.resolve(c.dir);
-        if (!mergedMap.has(rd)) mergedMap.set(rd, c);
-      }
-      const mergedRecent = [...mergedMap.values()];
-      const active =
-        scoped?.activeCampaignDir && isDir(scoped.activeCampaignDir)
-          ? path.resolve(scoped.activeCampaignDir)
-          : mergedRecent[0]?.dir || "";
-      return {
-        activeCampaignDir: active,
-        recentCampaigns: mergedRecent,
-      };
+    const scopeStr = this._resolveEffectiveProjectScope(projectScope);
+    if (!scopeStr) {
+      return { activeCampaignDir: "", recentCampaigns: [] };
     }
+    const key = this.projectScopeKey(scopeStr);
+    const projState = this.readProjectState(scopeStr);
+    const scoped = readJson(path.join(this.projectDirForScope(scopeStr), "optimizer.json"), null);
+    const scopedRecent = (Array.isArray(scoped?.recentCampaigns) ? scoped.recentCampaigns : []).filter(
+      (c) => c && c.dir && isDir(c.dir)
+    );
+    const matchingGlobal = globalRecent.filter((c) => c.projectKey === key);
+    const mergedMap = new Map();
+    for (const c of [...scopedRecent, ...matchingGlobal]) {
+      const rd = canonicalPath(c.dir);
+      if (!rd || mergedMap.has(rd)) continue;
+      if (!projState.detected || !this.optCampaignMatchesProject(rd, projState)) continue;
+      mergedMap.set(rd, { ...c, dir: rd });
+    }
+    const mergedRecent = [...mergedMap.values()];
+    const activeCand = scoped?.activeCampaignDir && isDir(scoped.activeCampaignDir) ? canonicalPath(scoped.activeCampaignDir) : "";
+    const active =
+      activeCand && projState.detected && this.optCampaignMatchesProject(activeCand, projState)
+        ? activeCand
+        : mergedRecent[0]?.dir || "";
     return {
-      activeCampaignDir: String(globalReg?.activeCampaignDir || ""),
-      recentCampaigns: globalRecent,
+      activeCampaignDir: active,
+      recentCampaigns: mergedRecent,
     };
   }
 
   _inferCampaignProjectPath(campaignDir, explicitProjectPath = "") {
     if (explicitProjectPath && String(explicitProjectPath).trim()) {
-      return path.resolve(String(explicitProjectPath).trim());
+      const raw = String(explicitProjectPath).trim();
+      return isLikelyLocalPath(raw) ? canonicalPath(raw) : raw;
     }
     const contract = readJson(path.join(campaignDir, "contract.json"), null);
-    if (contract?.repo_root && isDir(contract.repo_root)) return path.resolve(contract.repo_root);
+    if (contract?.repo_root && isDir(contract.repo_root)) return canonicalPath(contract.repo_root);
     const discovery = readJson(path.join(campaignDir, "discovery_catalog.json"), null);
-    if (discovery?.repo_root && isDir(discovery.repo_root)) return path.resolve(discovery.repo_root);
-    if (discovery?.project_path && isDir(discovery.project_path)) return path.resolve(discovery.project_path);
+    if (discovery?.repo_root && isDir(discovery.repo_root)) return canonicalPath(discovery.repo_root);
+    if (discovery?.project_path && isDir(discovery.project_path)) return canonicalPath(discovery.project_path);
     const proj = this.readProjectState();
     return proj.localPath || proj.githubSlug || proj.projectName || "";
   }
@@ -1337,13 +2239,12 @@ export class BuilderSuiteManager {
         : labelOrOpts && typeof labelOrOpts === "object"
           ? labelOrOpts
           : {};
-    const resolved = path.resolve(String(campaignDir));
+    const resolved = canonicalPath(String(campaignDir || ""));
+    if (!resolved) return this.optReadRegistry(opts.projectPath || null);
     const inferredProject = this._inferCampaignProjectPath(resolved, opts.projectPath || "");
-    if (inferredProject && isDir(resolved)) {
-      const targetProjState = this.readProjectState(inferredProject);
-      if (!this.optCampaignMatchesProject(resolved, targetProjState)) {
-        return this.optReadRegistry(inferredProject);
-      }
+    const targetProjState = inferredProject ? this.readProjectState(inferredProject) : this.readProjectState();
+    if (!this.optCampaignMatchesProject(resolved, targetProjState)) {
+      return this.optReadRegistry(inferredProject || null);
     }
     fs.mkdirSync(resolved, { recursive: true });
     const projectKey = inferredProject ? this.projectScopeKey(inferredProject) : "";
@@ -1361,7 +2262,7 @@ export class BuilderSuiteManager {
       const scopedFile = path.join(this.projectDirForScope(inferredProject), "optimizer.json");
       const prevScoped = readJson(scopedFile, { activeCampaignDir: "", recentCampaigns: [] });
       const prevList = (Array.isArray(prevScoped?.recentCampaigns) ? prevScoped.recentCampaigns : []).filter(
-        (c) => c && c.dir && path.resolve(c.dir) !== resolved && isDir(c.dir)
+        (c) => c && c.dir && !sameCanonicalPath(c.dir, resolved) && isDir(c.dir)
       );
       const updatedScoped = {
         activeCampaignDir: opts.setActive === false ? prevScoped?.activeCampaignDir || resolved : resolved,
@@ -1371,8 +2272,11 @@ export class BuilderSuiteManager {
     }
 
     // 2. Keep legacy global registry scoped-only (never set unscoped activeCampaignDir for multi-project safety)
-    const reg = this.optReadRegistry();
-    const existing = reg.recentCampaigns.filter((c) => path.resolve(c.dir) !== resolved);
+    const rawGlobal = readJson(this.optRegistryFile, { activeCampaignDir: "", recentCampaigns: [] });
+    const globalList = (Array.isArray(rawGlobal?.recentCampaigns) ? rawGlobal.recentCampaigns : []).filter(
+      (c) => c && c.dir && isDir(c.dir)
+    );
+    const existing = globalList.filter((c) => !sameCanonicalPath(c.dir, resolved));
     const updatedGlobal = {
       activeCampaignDir: "",
       recentCampaigns: [entry, ...existing].slice(0, 16),
@@ -1391,57 +2295,60 @@ export class BuilderSuiteManager {
 
   optDiscoverCampaignForProject(projectScope) {
     if (!projectScope || !isDir(projectScope)) return "";
-    const root = path.resolve(projectScope);
+    const root = canonicalPath(projectScope);
     const candidates = [
       path.join(root, ".dd-opt"),
       path.join(root, ".teamwork-rl-optimize"),
       path.join(root, ".builder-suite", "optimizer"),
     ];
     for (const dir of candidates) {
-      if (!isDir(dir)) continue;
+      if (!isDir(dir) || !isInsideRoot(dir, root)) continue;
       if (
         isFile(path.join(dir, "discovery_catalog.json")) ||
         isFile(path.join(dir, "research_dossier.json")) ||
         isFile(path.join(dir, "contract.json"))
       ) {
-        return dir;
+        return canonicalPath(dir);
       }
     }
     return "";
   }
 
   optResolveCampaignDir(explicitDir, projectScope = null) {
+    const cleanScope = projectScope && String(projectScope).trim() ? String(projectScope).trim() : "";
+    const projState = this.readProjectState(cleanScope || null);
     if (explicitDir && String(explicitDir).trim()) {
-      const resolved = path.resolve(String(explicitDir).trim());
-      if (projectScope && String(projectScope).trim()) {
-        const projState = this.readProjectState(projectScope);
-        if (!this.optCampaignMatchesProject(resolved, projState)) {
-          return "";
-        }
+      const resolved = canonicalPath(String(explicitDir).trim());
+      if (!this.optCampaignMatchesProject(resolved, projState)) {
+        return "";
       }
-      this.optSetActiveCampaign(resolved, { projectPath: projectScope || "", setActive: true });
+      this.optSetActiveCampaign(resolved, { projectPath: cleanScope || projState.localPath || "", setActive: true });
       return resolved;
     }
-    if (projectScope && String(projectScope).trim()) {
-      const scopedReg = this.optReadRegistry(projectScope);
-      if (scopedReg.activeCampaignDir && isDir(scopedReg.activeCampaignDir)) {
+    if (cleanScope) {
+      const scopedReg = this.optReadRegistry(cleanScope);
+      if (scopedReg.activeCampaignDir && isDir(scopedReg.activeCampaignDir) && this.optCampaignMatchesProject(scopedReg.activeCampaignDir, projState)) {
         return scopedReg.activeCampaignDir;
       }
-      if (scopedReg.recentCampaigns.length > 0) {
-        return scopedReg.recentCampaigns[0].dir;
+      const matchedRecent = scopedReg.recentCampaigns.find((c) => c?.dir && isDir(c.dir) && this.optCampaignMatchesProject(c.dir, projState));
+      if (matchedRecent) {
+        return matchedRecent.dir;
       }
       // Fallback: auto-discover campaign inside workspace directory if present
-      const discovered = this.optDiscoverCampaignForProject(projectScope);
-      if (discovered) {
-        this.optSetActiveCampaign(discovered, { projectPath: projectScope, setActive: true });
+      const discovered = this.optDiscoverCampaignForProject(cleanScope);
+      if (discovered && this.optCampaignMatchesProject(discovered, projState)) {
+        this.optSetActiveCampaign(discovered, { projectPath: cleanScope, setActive: true });
         return discovered;
       }
       // Do NOT fall back to a DIFFERENT project's Optimizer campaign!
       return "";
     }
     const reg = this.optReadRegistry();
-    if (reg.activeCampaignDir && isDir(reg.activeCampaignDir)) return reg.activeCampaignDir;
-    if (reg.recentCampaigns.length > 0) return reg.recentCampaigns[0].dir;
+    if (reg.activeCampaignDir && isDir(reg.activeCampaignDir) && this.optCampaignMatchesProject(reg.activeCampaignDir, projState)) {
+      return reg.activeCampaignDir;
+    }
+    const matchedGlobal = reg.recentCampaigns.find((c) => c?.dir && isDir(c.dir) && this.optCampaignMatchesProject(c.dir, projState));
+    if (matchedGlobal) return matchedGlobal.dir;
     return "";
   }
 
@@ -1467,41 +2374,80 @@ export class BuilderSuiteManager {
   }
 
   optCampaignMatchesProject(campaignDir, projectState) {
-    if (!campaignDir || !isDir(campaignDir) || !projectState?.detected) return true;
-    const normCamp = path.resolve(campaignDir);
-    const demoDir = path.resolve(path.join(this.dataDir, "demo"));
-    const isDemoCamp = normCamp.toLowerCase().startsWith(demoDir.toLowerCase());
-    if (projectState.sourceType === "demo") return isDemoCamp;
+    // Fail closed when campaignDir or detected project state is missing
+    if (!campaignDir || typeof campaignDir !== "string" || !campaignDir.trim() || !projectState?.detected) {
+      return false;
+    }
+    const normCamp = canonicalPath(campaignDir);
+    if (!normCamp) return false;
+
+    const isDemoCamp = sameCanonicalPath(normCamp, this.optDemoDir) || isInsideRoot(normCamp, this.demoDir);
+    if (projectState.sourceType === "demo") {
+      return sameCanonicalPath(normCamp, this.optDemoDir) || isInsideRoot(normCamp, this.optDemoDir);
+    }
     if (isDemoCamp) return false;
 
-    const contract = readJson(path.join(campaignDir, "contract.json"), null);
-    const discovery = readJson(path.join(campaignDir, "discovery_catalog.json"), null);
-    const dossier = readJson(path.join(campaignDir, "research_dossier.json"), null);
+    const projLocal = projectState.localPath ? canonicalPath(projectState.localPath) : "";
+    const projScopeId = projectState.localPath || projectState.githubSlug || projectState.githubUrl || projectState.projectName || "";
+    const projKey = projScopeId ? this.projectScopeKey(projScopeId) : "";
+    const inProjDataDir = Boolean(
+      projKey &&
+        (isInsideRoot(normCamp, path.join(this.projectsDir, projKey)) ||
+          isInsideRoot(normCamp, path.join(this.dataDir, "optimizer", projKey)))
+    );
+    const inProjLocal = Boolean(projLocal && isInsideRoot(normCamp, projLocal));
 
-    // Guard 1: If campaign records an explicit repo_root / project_path, it MUST match this project's localPath
-    const campRoot = contract?.repo_root || discovery?.repo_root || discovery?.project_path || "";
-    if (campRoot && projectState.localPath && path.resolve(campRoot).toLowerCase() !== path.resolve(projectState.localPath).toLowerCase()) {
+    // Strict canonical containment: campaign dirs MUST reside inside projLocal or the project's own dataDir subdirectories!
+    if (!inProjLocal && !inProjDataDir) {
       return false;
     }
 
-    // Guard 2: If campaign lives inside a workspace folder (.dd-opt / .duodiscover / .teamwork-rl-optimize / .builder-suite)
-    // outside Builder Suite's own dataDir, its owning workspace root MUST match this project's localPath!
-    const normData = path.resolve(this.dataDir);
-    if (projectState.localPath && !normCamp.toLowerCase().startsWith(normData.toLowerCase())) {
-      const markerMatch = normCamp.match(/^(.*?)[\\/]\.(?:dd-opt|duodiscover|teamwork-rl-optimize|builder-suite)(?:[\\/]|$)/i);
-      if (markerMatch && markerMatch[1]) {
-        const owningRoot = path.resolve(markerMatch[1]);
-        if (owningRoot.toLowerCase() !== path.resolve(projectState.localPath).toLowerCase()) {
+    // If campaignDir does not exist yet on disk, allow ONLY if inside existing projectState.localPath or project's own dataDir key
+    if (!isDir(normCamp)) {
+      if (projLocal && isDir(projLocal) && inProjLocal) return true;
+      if (inProjDataDir) return true;
+      return false;
+    }
+
+    const contract = readJson(path.join(normCamp, "contract.json"), null);
+    const discovery = readJson(path.join(normCamp, "discovery_catalog.json"), null);
+    const dossier = readJson(path.join(normCamp, "research_dossier.json"), null);
+
+    // Guard 1: If any campaign metadata specifies repo_root / project_path, ALL specified roots MUST match canonical projectState.localPath
+    const campRootCandidates = [
+      contract?.repo_root,
+      discovery?.repo_root,
+      discovery?.project_path,
+      dossier?.repo_root,
+      dossier?.project_path,
+    ].filter((v) => typeof v === "string" && v.trim());
+
+    if (campRootCandidates.length > 0) {
+      if (!projLocal) return false;
+      for (const campRoot of campRootCandidates) {
+        if (!sameCanonicalPath(campRoot, projLocal)) {
           return false;
         }
       }
     }
 
-    // Guard 3: Platform mismatch guard (e.g., macos Swift/Metal campaign MUST NEVER render inside a web project!)
-    const campPlat = String(dossier?.platform || discovery?.platform || contract?.platform || "").toLowerCase();
-    const projPlat = String(projectState.platform || "").toLowerCase();
-    if (campPlat && projPlat && campPlat !== "core" && campPlat !== projPlat) {
+    // Guard 2: Platform mismatch guard across contract, discovery, and dossier (when both non-empty)
+    const projPlat = String(projectState.platform || "").trim().toLowerCase();
+    const campPlats = [dossier?.platform, discovery?.platform, contract?.platform]
+      .map((v) => String(v || "").trim().toLowerCase())
+      .filter((v) => v && v !== "core");
+    if (projPlat && projPlat !== "core" && campPlats.some((cp) => cp !== projPlat)) {
       return false;
+    }
+
+    // Guard 3: If campaign lives inside a workspace marker dir outside Builder Suite's dataDir, owning root MUST match projectState.localPath
+    if (!isInsideRoot(normCamp, this.dataDir)) {
+      const markerMatch = normCamp.match(/^(.*?)[\\/]\.(?:dd-opt|duodiscover|teamwork-rl-optimize|builder-suite)(?:[\\/]|$)/i);
+      if (markerMatch && markerMatch[1]) {
+        if (!projLocal || !sameCanonicalPath(markerMatch[1], projLocal)) {
+          return false;
+        }
+      }
     }
 
     return true;
@@ -1552,17 +2498,524 @@ export class BuilderSuiteManager {
     if (!payload.optimizer?.has_campaign) {
       throw new Error("No optimization assessment found to export yet.");
     }
+    const proj = payload.project || {};
+    const scopeId =
+      (projectScope && String(projectScope).trim()) ||
+      proj.localPath ||
+      proj.githubSlug ||
+      proj.githubUrl ||
+      proj.projectName ||
+      "";
+    const scopeKey = scopeId ? this.projectScopeKey(scopeId) : "";
+    const scopedDataDirs = scopeKey
+      ? [
+          path.join(this.dataDir, "projects", scopeKey),
+          path.join(this.dataDir, "optimizer", scopeKey),
+        ]
+      : [];
     return exportOptimizerReportPdf({
       project: payload.project,
       workflow: payload.workflow,
       optimizer: payload.optimizer,
       outputPath,
+      scopedDataDir: scopedDataDirs[0] || "",
+      scopedDataDirs,
+      dataDir: this.dataDir,
+      demoDir: proj.sourceType === "demo" ? this.demoDir : "",
       openAfterExport,
     });
   }
 
+  // --------------------------------------------------------------------------
+  // 5A. OPTIMIZATION CRITERIA & CLOUD USAGE BASELINES (Strictly Per-Project!)
+  // --------------------------------------------------------------------------
+  optReadCriteria(projectScope = null) {
+    const effScope = this._resolveEffectiveProjectScope(projectScope);
+    if (!effScope) return defaultOptimizationCriteria();
+    const scopedFile = path.join(this.projectDirForScope(effScope), "optimization-criteria.json");
+    return normalizeOptimizationCriteria(readJson(scopedFile, null));
+  }
+
+  optSaveCriteria(input = {}, projectScope = null) {
+    const effScope = this._resolveEffectiveProjectScope(projectScope || input?.projectPath || null);
+    if (!effScope) {
+      throw new Error("Active project scope is required to save optimization criteria.");
+    }
+    const prev = this.optReadCriteria(effScope);
+    const inGoals = input?.goals && typeof input.goals === "object" ? input.goals : {};
+    const goals = {
+      performance:
+        input?.performance !== undefined
+          ? Boolean(input.performance)
+          : inGoals.performance !== undefined
+            ? Boolean(inGoals.performance)
+            : prev.goals.performance,
+      efficiency:
+        input?.efficiency !== undefined
+          ? Boolean(input.efficiency)
+          : inGoals.efficiency !== undefined
+            ? Boolean(inGoals.efficiency)
+            : prev.goals.efficiency,
+      cost:
+        input?.cost !== undefined
+          ? Boolean(input.cost)
+          : inGoals.cost !== undefined
+            ? Boolean(inGoals.cost)
+            : prev.goals.cost,
+    };
+    if (!goals.performance && !goals.efficiency && !goals.cost) {
+      throw new Error("Select at least one optimization goal (Performance, Efficiency, or Lower Costs).");
+    }
+
+    let tradeoffPriority = prev.tradeoffPriority || "pareto-choose";
+    if (input?.tradeoffPriority !== undefined && input.tradeoffPriority !== null) {
+      const cand = String(input.tradeoffPriority).trim();
+      if (!VALID_TRADEOFF_PRIORITIES.has(cand)) {
+        throw new Error(
+          `Invalid tradeoffPriority "${cand}". Expected one of: pareto-choose, performance, efficiency, cost.`
+        );
+      }
+      tradeoffPriority = cand;
+    }
+    if (tradeoffPriority !== "pareto-choose" && !goals[tradeoffPriority]) {
+      tradeoffPriority = "pareto-choose";
+    }
+
+    const mergedTradeoffs = { ...(prev.perTargetTradeoffs || {}) };
+    if (input?.perTargetTradeoffs && typeof input.perTargetTradeoffs === "object" && !Array.isArray(input.perTargetTradeoffs)) {
+      for (const [k, v] of Object.entries(input.perTargetTradeoffs)) {
+        const key = String(k || "").trim().slice(0, 120);
+        if (!key) continue;
+        const val = v === null || v === undefined ? "" : String(v).trim().slice(0, 120);
+        if (val) mergedTradeoffs[key] = val;
+        else delete mergedTradeoffs[key];
+      }
+    }
+
+    const notes =
+      input?.notes !== undefined ? redactPotentialSecrets(input.notes, 1200) : prev.notes || "";
+    const confirmed = input?.confirmed !== undefined ? Boolean(input.confirmed) : true;
+    const now = utcNow();
+    const saved = {
+      confirmed,
+      confirmedAt: confirmed ? prev.confirmedAt || now : null,
+      goals,
+      tradeoffPriority,
+      notes,
+      perTargetTradeoffs: mergedTradeoffs,
+      updatedAt: now,
+    };
+
+    const scopedFile = path.join(this.projectDirForScope(effScope), "optimization-criteria.json");
+    writeJsonAtomic(scopedFile, saved);
+
+    // Mirror cleanly into active campaign directory if one exists and belongs to this exact project
+    const projState = this.readProjectState(effScope);
+    const campDir = this.optResolveCampaignDir("", effScope);
+    if (campDir && isDir(campDir) && this.optCampaignMatchesProject(campDir, projState)) {
+      writeJsonAtomic(path.join(campDir, "optimization_criteria.json"), saved);
+    }
+
+    return saved;
+  }
+
+  optReadCloudBaselines(projectScope = null) {
+    const effScope = this._resolveEffectiveProjectScope(projectScope);
+    if (!effScope) return defaultCloudBaselines();
+    const scopedFile = path.join(this.projectDirForScope(effScope), "cloud-accounts.json");
+    return normalizeCloudBaselines(readJson(scopedFile, null));
+  }
+
+  optSaveCloudBaselines(input = {}, projectScope = null) {
+    const effScope = this._resolveEffectiveProjectScope(projectScope || input?.projectPath || null);
+    if (!effScope) {
+      throw new Error("Active project scope is required to save cloud baselines.");
+    }
+    const prev = this.optReadCloudBaselines(effScope);
+    const prevById = new Map(prev.providers.map((p) => [p.id, p]));
+
+    let providers = prev.providers;
+    if (Array.isArray(input?.providers)) {
+      const seen = new Set();
+      providers = [];
+      for (const rawProv of input.providers) {
+        const rawId = String(rawProv?.id || "").trim().toLowerCase();
+        const clean = sanitizeCloudProviderAccount(rawProv, prevById.get(rawId) || null);
+        if (!clean || seen.has(clean.id)) continue;
+        seen.add(clean.id);
+        providers.push(clean);
+      }
+    }
+
+    const hasSignedIn = providers.some((p) => !p.skipped && p.authStatus === "signed-in");
+    let baselineMode = prev.baselineMode || (hasSignedIn ? "live-cloud" : "estimates-only");
+    if (input?.baselineMode !== undefined && input.baselineMode !== null) {
+      const cand = String(input.baselineMode).trim();
+      if (!VALID_CLOUD_BASELINE_MODES.has(cand)) {
+        throw new Error(`Invalid baselineMode "${cand}". Expected "live-cloud" or "estimates-only".`);
+      }
+      baselineMode = cand;
+    }
+
+    const customMonthlyBudgetUsd =
+      input?.customMonthlyBudgetUsd !== undefined
+        ? sanitizeOptionalSpend(input.customMonthlyBudgetUsd)
+        : prev.customMonthlyBudgetUsd;
+    const billingNotes =
+      input?.billingNotes !== undefined
+        ? redactPotentialSecrets(input.billingNotes, 1200)
+        : prev.billingNotes || "";
+    const confirmed = input?.confirmed !== undefined ? Boolean(input.confirmed) : true;
+    const now = utcNow();
+    const saved = {
+      confirmed,
+      confirmedAt: confirmed ? prev.confirmedAt || now : null,
+      checkedAt: input?.checkedAt || prev.checkedAt || now,
+      baselineMode,
+      providers,
+      customMonthlyBudgetUsd,
+      billingNotes,
+      updatedAt: now,
+    };
+
+    const scopedFile = path.join(this.projectDirForScope(effScope), "cloud-accounts.json");
+    writeJsonAtomic(scopedFile, saved);
+
+    // Mirror cleanly into active campaign directory if one exists and belongs to this exact project
+    const projState = this.readProjectState(effScope);
+    const campDir = this.optResolveCampaignDir("", effScope);
+    if (campDir && isDir(campDir) && this.optCampaignMatchesProject(campDir, projState)) {
+      writeJsonAtomic(path.join(campDir, "cloud_baselines.json"), saved);
+    }
+
+    return saved;
+  }
+
+  optDetectCloudProviders({ projectScope = null, extraProviderIds = [], probeAuth = true } = {}) {
+    const effScope = this._resolveEffectiveProjectScope(projectScope);
+    if (!effScope) {
+      return {
+        ...defaultCloudBaselines(),
+        supportedProviders: SUPPORTED_CLOUD_PROVIDERS,
+      };
+    }
+
+    const projState = this.readProjectState(effScope);
+    const prev = this.optReadCloudBaselines(effScope);
+    const prevById = new Map(prev.providers.map((p) => [p.id, p]));
+    const now = utcNow();
+
+    const extraClean = (Array.isArray(extraProviderIds) ? extraProviderIds : [])
+      .map((id) => String(id || "").trim().toLowerCase())
+      .filter((id) => VALID_CLOUD_PROVIDER_IDS.has(id));
+
+    // Demo mode NEVER probes real host cloud accounts — returns clean anonymized demo providers!
+    if (projState.sourceType === "demo") {
+      const demoSeed = [
+        {
+          id: "gcp",
+          detectedInCode: true,
+          addedManually: false,
+          detectedServices: ["Cloud Storage", "Transcoder API", "Firestore"],
+          detectedCostDrivers: [
+            "Cloud Storage egress (180 GB/mo)",
+            "Transcoder API (12k jobs/mo)",
+            "Firestore enabled",
+          ],
+          evidence: ["firebase.json", "@google-cloud/storage in package.json"],
+          authStatus: "signed-in",
+          accountLabel: "kestrel-media-demo · dev@kestrel.demo",
+          monthlySpendUsd: 420,
+          usageSummary: "180 GB/mo Cloud Storage egress · 12k transcoder jobs/mo",
+          skipped: false,
+          checkedAt: now,
+        },
+        {
+          id: "cloudflare",
+          detectedInCode: true,
+          addedManually: false,
+          detectedServices: ["Workers", "R2"],
+          detectedCostDrivers: ["Workers requests (4.2M/mo)", "R2 buckets (preview-cache)"],
+          evidence: ["wrangler.toml", "wrangler in package.json"],
+          authStatus: "signed-in",
+          accountLabel: "kestrel-cdn-demo · dev@kestrel.demo",
+          monthlySpendUsd: 85,
+          usageSummary: "4.2M Workers requests/mo · R2 preview cache",
+          skipped: false,
+          checkedAt: now,
+        },
+      ];
+      const byId = new Map();
+      for (const d of demoSeed) {
+        const old = prevById.get(d.id);
+        byId.set(
+          d.id,
+          sanitizeCloudProviderAccount({
+            ...d,
+            monthlySpendUsd: old?.monthlySpendUsd !== undefined ? old.monthlySpendUsd : d.monthlySpendUsd,
+            usageSummary: old?.usageSummary || d.usageSummary,
+            detectedCostDrivers:
+              Array.isArray(old?.detectedCostDrivers) && old.detectedCostDrivers.length > 0
+                ? old.detectedCostDrivers
+                : d.detectedCostDrivers,
+            baselineNote: old?.baselineNote || "",
+            skipped: old?.skipped ?? d.skipped,
+          })
+        );
+      }
+      for (const old of prev.providers) {
+        if (!byId.has(old.id)) byId.set(old.id, sanitizeCloudProviderAccount({ ...old, checkedAt: now }));
+      }
+      for (const extraId of extraClean) {
+        if (byId.has(extraId)) continue;
+        const spec = SUPPORTED_CLOUD_PROVIDER_MAP.get(extraId);
+        byId.set(
+          extraId,
+          sanitizeCloudProviderAccount({
+            id: extraId,
+            detectedInCode: false,
+            addedManually: true,
+            authStatus: spec?.kind === "api" ? "dashboard-only" : "not-signed-in",
+            accountLabel: "",
+            checkedAt: now,
+          })
+        );
+      }
+      return this.optSaveCloudBaselines(
+        {
+          checkedAt: now,
+          baselineMode: prev.baselineMode || "live-cloud",
+          providers: [...byId.values()].filter(Boolean),
+          customMonthlyBudgetUsd: prev.customMonthlyBudgetUsd,
+          billingNotes: prev.billingNotes,
+          confirmed: prev.confirmed,
+        },
+        effScope
+      );
+    }
+
+    const prevManualIds = prev.providers.filter((p) => p.addedManually).map((p) => p.id);
+    const combinedExtras = [...new Set([...prevManualIds, ...extraClean])];
+    const folderToScan =
+      projState.localPath && isDir(projState.localPath)
+        ? projState.localPath
+        : isDir(effScope)
+          ? effScope
+          : "";
+
+    const detected = detectCloudProviders(folderToScan, {
+      probeAuth: probeAuth !== false,
+      extraProviderIds: combinedExtras,
+    });
+
+    const mergedProviders = detected.providers.map((p) => {
+      const old = prevById.get(p.id);
+      return sanitizeCloudProviderAccount({
+        ...p,
+        addedManually: p.detectedInCode ? false : Boolean(old?.addedManually || extraClean.includes(p.id)),
+        monthlySpendUsd: old?.monthlySpendUsd !== undefined ? old.monthlySpendUsd : p.monthlySpendUsd,
+        usageSummary: old?.usageSummary || p.usageSummary,
+        detectedCostDrivers:
+          Array.isArray(old?.detectedCostDrivers) && old.detectedCostDrivers.length > 0
+            ? old.detectedCostDrivers
+            : p.detectedCostDrivers || [],
+        baselineNote: old?.baselineNote || p.baselineNote || "",
+        skipped: old?.skipped ?? false,
+      });
+    });
+
+    const anySignedIn = mergedProviders.some((p) => !p.skipped && p.authStatus === "signed-in");
+    const nextMode = prev.confirmed
+      ? prev.baselineMode
+      : anySignedIn
+        ? "live-cloud"
+        : prev.baselineMode || "estimates-only";
+
+    return this.optSaveCloudBaselines(
+      {
+        checkedAt: detected.checkedAt,
+        baselineMode: nextMode,
+        providers: mergedProviders,
+        customMonthlyBudgetUsd: prev.customMonthlyBudgetUsd,
+        billingNotes: prev.billingNotes,
+        confirmed: prev.confirmed,
+      },
+      effScope
+    );
+  }
+
+  optCollectCloudBaselines({ projectScope = null } = {}) {
+    const effScope = this._resolveEffectiveProjectScope(projectScope);
+    if (!effScope) {
+      throw new Error("Active project scope is required to collect cloud usage baselines.");
+    }
+    const projState = this.readProjectState(effScope);
+    let current = this.optReadCloudBaselines(effScope);
+    if (!Array.isArray(current.providers) || current.providers.length === 0) {
+      current = this.optDetectCloudProviders({ projectScope: effScope, probeAuth: true });
+    }
+
+    const folderPath =
+      projState.localPath && isDir(projState.localPath)
+        ? projState.localPath
+        : isDir(effScope)
+          ? effScope
+          : "";
+
+    const collected = collectCloudUsageBaselines({
+      folderPath,
+      providers: current.providers,
+      isDemo: projState.sourceType === "demo",
+    });
+
+    const byId = new Map((collected.results || []).map((r) => [r.id, r]));
+    const mergedProviders = current.providers.map((prov) => {
+      const res = byId.get(prov.id);
+      if (!res) return prov;
+      const userHasSpend = prov.monthlySpendUsd !== null && prov.monthlySpendUsd !== undefined;
+      const hasMeasuredSpend =
+        typeof res.monthlySpendUsd === "number" && Number.isFinite(res.monthlySpendUsd) && res.monthlySpendUsd >= 0;
+      const nextSpend =
+        res.authoritativeSpend && hasMeasuredSpend
+          ? res.monthlySpendUsd
+          : !userHasSpend && hasMeasuredSpend
+            ? res.monthlySpendUsd
+            : prov.monthlySpendUsd;
+      const nextSummary =
+        res.collected && res.usageSummary ? res.usageSummary : prov.usageSummary || "";
+      const nextDrivers =
+        Array.isArray(res.detectedCostDrivers) && res.detectedCostDrivers.length > 0
+          ? res.detectedCostDrivers
+          : prov.detectedCostDrivers || [];
+      return sanitizeCloudProviderAccount(
+        {
+          ...prov,
+          usageSummary: nextSummary,
+          detectedCostDrivers: nextDrivers,
+          monthlySpendUsd: nextSpend,
+          baselineNote: res.note || prov.baselineNote || "",
+          checkedAt: collected.collectedAt,
+        },
+        prov
+      );
+    });
+
+    const anyCollectedLive = (collected.results || []).some((r) => r.collected);
+    const anySignedIn = mergedProviders.some((p) => !p.skipped && p.authStatus === "signed-in");
+    const nextMode = current.confirmed
+      ? current.baselineMode
+      : anyCollectedLive || anySignedIn
+        ? "live-cloud"
+        : current.baselineMode || "estimates-only";
+
+    const saved = this.optSaveCloudBaselines(
+      {
+        checkedAt: collected.collectedAt,
+        baselineMode: nextMode,
+        providers: mergedProviders,
+        customMonthlyBudgetUsd: current.customMonthlyBudgetUsd,
+        billingNotes: current.billingNotes,
+        confirmed: current.confirmed,
+      },
+      effScope
+    );
+
+    return {
+      ...saved,
+      collection: collected,
+    };
+  }
+
+  optSaveLaunchPlan(input = {}, projectScope = null) {
+    const effScope = this._resolveEffectiveProjectScope(projectScope || input?.projectPath || null);
+    const resolved = this.optResolveCampaignDir(input?.campaignDir || "", effScope);
+    if (!resolved) {
+      throw new Error("No active Optimizer campaign directory.");
+    }
+
+    let selectedProjects = Array.isArray(input?.selected_projects) ? [...input.selected_projects] : [];
+    if (selectedProjects.length === 0 && Array.isArray(input?.selectedItemIds) && input.selectedItemIds.length > 0) {
+      const discovery = readJson(path.join(resolved, "discovery_catalog.json"), null);
+      const discItems = Array.isArray(discovery?.items) ? discovery.items : [];
+      const discById = new Map(discItems.map((it) => [it.id, it]));
+      selectedProjects = input.selectedItemIds
+        .map((rawId) => String(rawId || "").trim())
+        .filter(Boolean)
+        .map((id) => {
+          const item = discById.get(id);
+          return {
+            id,
+            title: item?.title || id,
+            category: item?.category || "codebase",
+            benchmark_metric: item?.benchmark_metric || "",
+            hours: Number(item?.estimated_hours || 1.0),
+            fleet_size: Number(item?.fleet_size || 2),
+            allow_quality_degradation: false,
+          };
+        });
+    }
+    if (!selectedProjects.length) {
+      throw new Error("Select at least one target before launching.");
+    }
+
+    const prevCriteria = this.optReadCriteria(effScope);
+    if (input?.perTargetTradeoffs && Object.keys(input.perTargetTradeoffs).length > 0) {
+      this.optSaveCriteria(
+        {
+          perTargetTradeoffs: input.perTargetTradeoffs,
+          confirmed: prevCriteria.confirmed,
+        },
+        effScope
+      );
+    }
+
+    const effectiveTradeoffs = this.optReadCriteria(effScope).perTargetTradeoffs || {};
+    const pilotMode = Boolean(input?.pilotMode);
+    const pilotTargetId = String(
+      input?.pilotTargetId || (pilotMode ? selectedProjects[0]?.id || "" : "")
+    ).trim();
+    const selectedGoal = input?.selected_goal ?? input?.goalChoice ?? null;
+    const totals = estimateSelectionTotals(selectedProjects, input?.assembly_addon);
+
+    const selRecord = {
+      submitted_at: utcNow(),
+      required_model: REQUIRED_OPTIMIZER_MODEL,
+      preset_id: String(input?.preset_id || (pilotMode ? "pilot" : "custom")),
+      optimize_everything: Boolean(input?.optimize_everything),
+      selected_goal: selectedGoal,
+      pilotMode,
+      pilotTargetId,
+      selected_projects: selectedProjects,
+      assembly_addon: input?.assembly_addon || { enabled: false },
+      caps: input?.caps || {},
+      per_target_tradeoffs: effectiveTradeoffs,
+      totals,
+    };
+
+    writeJsonAtomic(path.join(resolved, "user_selection.json"), selRecord);
+    writeTextAtomic(path.join(resolved, "selection_ready.flag"), utcNow() + "\n");
+
+    const modeTag = pilotMode
+      ? `Pilot 1 Target First (${pilotTargetId || selectedProjects[0]?.id})`
+      : `${selectedProjects.length} targets`;
+    this.optAppendThreadMessage(
+      resolved,
+      "user",
+      `Confirmed RL launch plan (${modeTag} · ${totals.total_wall_hours}h · ~${totals.ultra_5x_weekly_pct.nominal}% U5x / ~${totals.ultra_20x_weekly_pct.nominal}% U20x · goal=${selectedGoal || "default"}).`,
+      "launch"
+    );
+
+    return {
+      campaignDir: resolved,
+      selection: selRecord,
+      totals,
+    };
+  }
+
   optBuildState(explicitDir = "", projectScope = null) {
     const projState = this.readProjectState(projectScope);
+    const criteria = this.optReadCriteria(projectScope);
+    const cloudBaselines = this.optReadCloudBaselines(projectScope);
     let campaignDir = this.optResolveCampaignDir(explicitDir, projectScope);
     if (campaignDir && !this.optCampaignMatchesProject(campaignDir, projState)) {
       campaignDir = "";
@@ -1577,6 +3030,9 @@ export class BuilderSuiteManager {
         required_model: REQUIRED_OPTIMIZER_MODEL,
         workflow_stage: "empty",
         has_baselines_and_roi: false,
+        criteria,
+        cloudBaselines,
+        supportedCloudProviders: SUPPORTED_CLOUD_PROVIDERS,
         discovery: { items: [], options: [] },
         benchmark_scope: null,
         baseline_progress: null,
@@ -1621,11 +3077,18 @@ export class BuilderSuiteManager {
       });
       const state = JSON.parse(out);
       const recordedAt = this._optCampaignRecordedAt(campaignDir, state);
+      const effectiveCriteria =
+        !criteria.confirmed && state?.optimization_criteria?.confirmed
+          ? normalizeOptimizationCriteria(state.optimization_criteria)
+          : criteria;
       return {
         ...state,
         has_campaign: true,
         campaign_label: path.basename(campaignDir),
         assessment_recorded_at: recordedAt,
+        criteria: effectiveCriteria,
+        cloudBaselines,
+        supportedCloudProviders: SUPPORTED_CLOUD_PROVIDERS,
         thread_messages: this.optReadThreadMessages(campaignDir),
         recent_campaigns: reg.recentCampaigns,
       };
@@ -1645,6 +3108,9 @@ export class BuilderSuiteManager {
         required_model: REQUIRED_OPTIMIZER_MODEL,
         workflow_stage: "select_scope",
         has_baselines_and_roi: false,
+        criteria,
+        cloudBaselines,
+        supportedCloudProviders: SUPPORTED_CLOUD_PROVIDERS,
         discovery,
         research_dossier: dossier,
         benchmark_scope: readJson(path.join(campaignDir, "benchmark_scope.json"), null),
@@ -1672,33 +3138,79 @@ export class BuilderSuiteManager {
   // ==========================================================================
   // 6. ERROR CHECKER ENGINE (Scoped Per-Project!)
   // ==========================================================================
+  _ecPathAllowedForProject(candidatePath, projPath) {
+    if (!candidatePath || !projPath) return false;
+    const canonProj = canonicalPath(projPath);
+    if (!canonProj) return false;
+    const qaRoot = path.join(canonProj, this.engines.ecProject.QA_DIR);
+    if (isInsideRoot(candidatePath, qaRoot)) return true;
+    if (isInsideRoot(canonProj, this.ecDemoRoot) && isInsideRoot(candidatePath, this.ecDemoRoot)) return true;
+    return false;
+  }
+
   ecReadRegistry(projectScope = null) {
-    if (projectScope && String(projectScope).trim()) {
-      const scoped = readJson(path.join(this.projectDirForScope(projectScope), "error-checker.json"), null);
-      if (scoped) {
-        return {
-          activeTargetId: scoped.activeTargetId || null,
-          targets: Array.isArray(scoped.targets) ? scoped.targets : [],
-        };
+    const scopeStr = this._resolveEffectiveProjectScope(projectScope);
+    if (!scopeStr) {
+      return { activeTargetId: null, targets: [] };
+    }
+    const scopedFile = path.join(this.projectDirForScope(scopeStr), "error-checker.json");
+    const scoped = readJson(scopedFile, null);
+    if (scoped) {
+      return {
+        activeTargetId: scoped.activeTargetId || null,
+        targets: Array.isArray(scoped.targets) ? scoped.targets : [],
+      };
+    }
+    // Check legacy global registry ONLY for targets whose canonical project equals this project's canonical localPath
+    const projState = this.readProjectState(scopeStr);
+    const localRoot = projState.localPath
+      ? canonicalPath(projState.localPath)
+      : isDir(scopeStr)
+        ? canonicalPath(scopeStr)
+        : "";
+    if (localRoot) {
+      const legacy = readJson(this.ecRegistryFile, null);
+      const legacyTargets = Array.isArray(legacy?.targets) ? legacy.targets : [];
+      const migrated = legacyTargets.filter(
+        (t) =>
+          t &&
+          t.id &&
+          t.project &&
+          sameCanonicalPath(t.project, localRoot) &&
+          ((t.session && this._ecPathAllowedForProject(t.session, localRoot)) ||
+            (t.run && this._ecPathAllowedForProject(t.run, localRoot)))
+      );
+      if (migrated.length > 0) {
+        const activeId =
+          legacy?.activeTargetId && migrated.some((t) => t.id === legacy.activeTargetId)
+            ? legacy.activeTargetId
+            : migrated[0].id;
+        const migratedReg = { activeTargetId: activeId, targets: migrated.slice(0, 10) };
+        writeJsonAtomic(scopedFile, migratedReg);
+        if (legacy && legacy.activeTargetId !== null) {
+          writeJsonAtomic(this.ecRegistryFile, {
+            activeTargetId: null,
+            targets: legacyTargets.slice(0, 12),
+          });
+        }
+        return migratedReg;
       }
     }
-    const raw = readJson(this.ecRegistryFile, { activeTargetId: null, targets: [] });
-    const targets = Array.isArray(raw?.targets) ? raw.targets : [];
-    return { activeTargetId: raw?.activeTargetId || null, targets };
+    // Never fall back to another project's legacy global error-checker/sessions.json!
+    return { activeTargetId: null, targets: [] };
   }
 
   ecRememberTarget(target, projectScope = null) {
     if (!target || !target.id) return;
-    this.ecActiveTarget = target;
-    const reg = this.ecReadRegistry();
-    const rest = reg.targets.filter((t) => t.id !== target.id);
-    writeJsonAtomic(this.ecRegistryFile, {
-      activeTargetId: target.id,
-      targets: [target, ...rest].slice(0, 12),
-    });
     const scope = projectScope || target.project || "";
     if (scope && String(scope).trim()) {
-      const scopedFile = path.join(this.projectDirForScope(scope), "error-checker.json");
+      const scopeStr = String(scope).trim();
+      if (isDir(scopeStr)) {
+        if (!target.project || !sameCanonicalPath(target.project, scopeStr)) return;
+        if (target.session && !this._ecPathAllowedForProject(target.session, scopeStr)) return;
+        if (target.run && !this._ecPathAllowedForProject(target.run, scopeStr)) return;
+      }
+      const scopedFile = path.join(this.projectDirForScope(scopeStr), "error-checker.json");
       const prevScoped = readJson(scopedFile, { activeTargetId: null, targets: [] });
       const prevTargets = (Array.isArray(prevScoped?.targets) ? prevScoped.targets : []).filter((t) => t.id !== target.id);
       writeJsonAtomic(scopedFile, {
@@ -1706,23 +3218,33 @@ export class BuilderSuiteManager {
         targets: [target, ...prevTargets].slice(0, 10),
       });
     }
+    // Keep legacy global registry strictly non-active (activeTargetId: null) so no project ever leaks into another!
+    const rawGlobal = readJson(this.ecRegistryFile, { activeTargetId: null, targets: [] });
+    const prevGlobalTargets = Array.isArray(rawGlobal?.targets) ? rawGlobal.targets : [];
+    const rest = prevGlobalTargets.filter((t) => t && t.id !== target.id);
+    writeJsonAtomic(this.ecRegistryFile, {
+      activeTargetId: null,
+      targets: [target, ...rest].slice(0, 12),
+    });
   }
 
   ecDiscoverSessionsForProject(projectRoot) {
     const out = [];
     if (!projectRoot || !isDir(projectRoot)) return out;
-    const qaDir = path.join(projectRoot, this.engines.ecProject.QA_DIR);
+    const canonProject = canonicalPath(projectRoot);
+    const qaDir = path.join(canonProject, this.engines.ecProject.QA_DIR);
     if (!isDir(qaDir)) return out;
 
     const profile = readJson(path.join(qaDir, "profile.json"), null);
-    const appName = profile?.app || path.basename(projectRoot);
+    const appName = profile?.app || path.basename(canonProject);
     const hasActiveMarker = isFile(path.join(qaDir, ".active-run"));
 
     const runsDir = path.join(qaDir, "runs");
     if (isDir(runsDir)) {
       for (const ent of fs.readdirSync(runsDir, { withFileTypes: true })) {
         if (!ent.isDirectory()) continue;
-        const abs = path.join(runsDir, ent.name);
+        const abs = canonicalPath(path.join(runsDir, ent.name));
+        if (!this._ecPathAllowedForProject(abs, canonProject)) continue;
         const isSession =
           isFile(path.join(abs, "session.json")) ||
           fs.readdirSync(abs, { withFileTypes: true }).some(
@@ -1739,9 +3261,9 @@ export class BuilderSuiteManager {
         out.push({
           id: sha16(`${isSession ? "session" : "run"}|${abs}`),
           label: `${appName} · ${ent.name}`,
-          isDemo: abs.startsWith(this.ecDemoRoot),
+          isDemo: isInsideRoot(abs, this.ecDemoRoot),
           mode: isSession ? "session" : "single",
-          project: path.resolve(projectRoot),
+          project: canonProject,
           session: isSession ? abs : null,
           run: isSingle ? abs : null,
           against: null,
@@ -1756,10 +3278,16 @@ export class BuilderSuiteManager {
   ecListSessions({ rootPaths = [], projectScope = null } = {}) {
     const seen = new Map();
     const cleanScope = projectScope && String(projectScope).trim() ? String(projectScope).trim() : "";
-    const resolvedScopeDir = cleanScope && isDir(cleanScope) ? path.resolve(cleanScope) : "";
-    const isDemoScope = Boolean(resolvedScopeDir && resolvedScopeDir.startsWith(this.ecDemoRoot));
+    if (cleanScope) {
+      const projState = this.readProjectState(cleanScope);
+      const resolvedScopeDir = isDir(cleanScope)
+        ? canonicalPath(cleanScope)
+        : projState.localPath && isDir(projState.localPath)
+          ? canonicalPath(projState.localPath)
+          : "";
+      if (!resolvedScopeDir) return [];
+      const isDemoScope = isInsideRoot(resolvedScopeDir, this.ecDemoRoot);
 
-    if (resolvedScopeDir) {
       for (const s of this.ecDiscoverSessionsForProject(resolvedScopeDir)) {
         seen.set(s.id, s);
       }
@@ -1769,11 +3297,17 @@ export class BuilderSuiteManager {
         if (!t?.id || seen.has(t.id)) continue;
         if (
           t.project &&
-          path.resolve(t.project) === resolvedScopeDir &&
+          sameCanonicalPath(t.project, resolvedScopeDir) &&
           isDir(t.project) &&
-          ((t.session && isDir(t.session)) || (t.run && isDir(t.run)))
+          ((t.session && isDir(t.session) && this._ecPathAllowedForProject(t.session, resolvedScopeDir)) ||
+            (t.run && isDir(t.run) && this._ecPathAllowedForProject(t.run, resolvedScopeDir)))
         ) {
-          seen.set(t.id, t);
+          seen.set(t.id, {
+            ...t,
+            project: canonicalPath(t.project),
+            session: t.session ? canonicalPath(t.session) : null,
+            run: t.run ? canonicalPath(t.run) : null,
+          });
         }
       }
       if (isDemoScope && isDir(this.ecDemoRoot)) {
@@ -1786,33 +3320,46 @@ export class BuilderSuiteManager {
       return [...seen.values()];
     }
 
-    const projectState = this.readProjectState();
+    // Unscoped call: fail closed when no active detected project and no attached workspace roots exist.
+    // NEVER dump all-projects ecRegistryFile or unrelated demo sessions!
+    const projectState = this.readProjectState(null);
     const candidates = new Set([
-      ...(projectState.localPath ? [projectState.localPath] : []),
-      ...(rootPaths || []),
+      ...(projectState?.detected && projectState.localPath && isDir(projectState.localPath)
+        ? [canonicalPath(projectState.localPath)]
+        : []),
+      ...(rootPaths || []).filter((r) => isDir(r)).map((r) => canonicalPath(r)),
     ]);
 
+    if (candidates.size === 0) {
+      return [];
+    }
+
     for (const proj of candidates) {
+      const isDemoCandidate = isInsideRoot(proj, this.ecDemoRoot);
       for (const s of this.ecDiscoverSessionsForProject(proj)) {
+        if (isDemoCandidate) {
+          s.isDemo = true;
+          s.label = "Kestrel Studio (Demo) · QA Loop";
+        }
         seen.set(s.id, s);
       }
-    }
-
-    // Include previously registered valid targets
-    const reg = this.ecReadRegistry();
-    for (const t of reg.targets) {
-      if (!t?.id || seen.has(t.id)) continue;
-      if (t.project && isDir(t.project) && ((t.session && isDir(t.session)) || (t.run && isDir(t.run)))) {
-        seen.set(t.id, t);
-      }
-    }
-
-    // Include demo session if seeded
-    if (isDir(this.ecDemoRoot)) {
-      for (const s of this.ecDiscoverSessionsForProject(this.ecDemoRoot)) {
-        s.isDemo = true;
-        s.label = "Kestrel Studio (Demo) · QA Loop";
-        seen.set(s.id, s);
+      const scopedReg = this.ecReadRegistry(proj);
+      for (const t of scopedReg.targets) {
+        if (!t?.id || seen.has(t.id)) continue;
+        if (
+          t.project &&
+          sameCanonicalPath(t.project, proj) &&
+          isDir(t.project) &&
+          ((t.session && isDir(t.session) && this._ecPathAllowedForProject(t.session, proj)) ||
+            (t.run && isDir(t.run) && this._ecPathAllowedForProject(t.run, proj)))
+        ) {
+          seen.set(t.id, {
+            ...t,
+            project: canonicalPath(t.project),
+            session: t.session ? canonicalPath(t.session) : null,
+            run: t.run ? canonicalPath(t.run) : null,
+          });
+        }
       }
     }
 
@@ -1820,45 +3367,69 @@ export class BuilderSuiteManager {
   }
 
   ecResolveTarget(opts = {}, rootPaths = [], projectScope = null) {
-    const effScope = opts.project || projectScope || null;
-    if (opts.project && (opts.session || opts.run)) {
-      const proj = path.resolve(opts.project);
-      const sess = opts.session ? path.resolve(opts.session) : null;
-      const run = opts.run ? path.resolve(opts.run) : null;
-      const profile = readJson(path.join(proj, this.engines.ecProject.QA_DIR, "profile.json"), null);
-      const target = {
-        id: sha16(`${sess ? "session" : "run"}|${sess || run}`),
-        label: `${profile?.app || path.basename(proj)} · ${path.basename(sess || run)}`,
-        isDemo: proj.startsWith(this.ecDemoRoot),
-        mode: sess ? "session" : "single",
-        project: proj,
-        session: sess,
-        run,
-        against: opts.against ? path.resolve(opts.against) : null,
-        hasActiveMarker: isFile(path.join(proj, this.engines.ecProject.QA_DIR, ".active-run")),
-      };
-      this.ecRememberTarget(target, proj);
-      return { target, sessions: this.ecListSessions({ rootPaths, projectScope: proj }) };
+    const cleanScope = projectScope && String(projectScope).trim() ? String(projectScope).trim() : "";
+    const optProject = opts?.project && String(opts.project).trim() ? String(opts.project).trim() : "";
+    const effScope = cleanScope || optProject || this._resolveEffectiveProjectScope(null) || null;
+    const scopeProjState = effScope ? this.readProjectState(effScope) : null;
+    const scopedLocal =
+      scopeProjState?.localPath && isDir(scopeProjState.localPath)
+        ? canonicalPath(scopeProjState.localPath)
+        : effScope && isDir(effScope)
+          ? canonicalPath(effScope)
+          : "";
+
+    if (!effScope && (!rootPaths || rootPaths.filter((r) => isDir(r)).length === 0)) {
+      return { target: null, sessions: [] };
     }
 
-    const sessions = this.ecListSessions({ rootPaths, projectScope: effScope });
-    if (opts.targetId) {
-      const found = sessions.find((s) => s.id === opts.targetId);
+    // Discard foreign opts if opts.project conflicts with effScope
+    const foreignProjectOpt = Boolean(scopedLocal && optProject && !sameCanonicalPath(optProject, scopedLocal));
+    const safeOpts = foreignProjectOpt ? {} : { ...(opts || {}) };
+
+    if (scopedLocal && (safeOpts.session || safeOpts.run)) {
+      const rawSess = safeOpts.session ? canonicalPath(safeOpts.session) : null;
+      const rawRun = safeOpts.run ? canonicalPath(safeOpts.run) : null;
+      const sess = rawSess && this._ecPathAllowedForProject(rawSess, scopedLocal) && isDir(rawSess) ? rawSess : null;
+      const run = rawRun && this._ecPathAllowedForProject(rawRun, scopedLocal) && isDir(rawRun) ? rawRun : null;
+      const against =
+        safeOpts.against && this._ecPathAllowedForProject(safeOpts.against, scopedLocal) && isDir(safeOpts.against)
+          ? canonicalPath(safeOpts.against)
+          : null;
+      if (sess || run) {
+        const profile = readJson(path.join(scopedLocal, this.engines.ecProject.QA_DIR, "profile.json"), null);
+        const target = {
+          id: sha16(`${sess ? "session" : "run"}|${sess || run}`),
+          label: `${profile?.app || path.basename(scopedLocal)} · ${path.basename(sess || run)}`,
+          isDemo: isInsideRoot(scopedLocal, this.ecDemoRoot),
+          mode: sess ? "session" : "single",
+          project: scopedLocal,
+          session: sess,
+          run,
+          against,
+          hasActiveMarker: isFile(path.join(scopedLocal, this.engines.ecProject.QA_DIR, ".active-run")),
+        };
+        this.ecRememberTarget(target, scopedLocal);
+        return { target, sessions: this.ecListSessions({ rootPaths, projectScope: scopedLocal }) };
+      }
+    }
+
+    const sessions = this.ecListSessions({ rootPaths, projectScope: scopedLocal || effScope });
+    if (safeOpts.targetId) {
+      const found = sessions.find((s) => s.id === safeOpts.targetId);
       if (found) {
-        this.ecRememberTarget(found, effScope);
+        this.ecRememberTarget(found, scopedLocal || effScope);
         return { target: found, sessions };
       }
     }
 
-    const reg = this.ecReadRegistry(effScope);
-    const activeId = effScope ? reg.activeTargetId : this.ecActiveTarget?.id || reg.activeTargetId;
+    const reg = this.ecReadRegistry(scopedLocal || effScope);
+    const activeId = reg.activeTargetId;
     if (activeId) {
       const found = sessions.find((s) => s.id === activeId);
       if (found) return { target: found, sessions };
     }
 
     const realFirst = sessions.find((s) => !s.isDemo) || sessions[0] || null;
-    if (realFirst && !effScope) this.ecActiveTarget = realFirst;
     return { target: realFirst, sessions };
   }
 
@@ -2604,7 +4175,51 @@ export class BuilderSuiteManager {
   }
 
   ecBuildState(opts = {}, rootPaths = [], projectScope = null) {
-    const { target, sessions } = this.ecResolveTarget(opts, rootPaths, projectScope);
+    const effScope =
+      (projectScope && String(projectScope).trim() ? String(projectScope).trim() : "") ||
+      (opts?.project && String(opts.project).trim() ? String(opts.project).trim() : "") ||
+      null;
+    const projState = this.readProjectState(effScope);
+    const scopedLocal =
+      projState.localPath && isDir(projState.localPath)
+        ? canonicalPath(projState.localPath)
+        : effScope && isDir(effScope)
+          ? canonicalPath(effScope)
+          : "";
+
+    // Discard foreign opts.project / opts.session / opts.run when scoped to a project and fall back cleanly to effScope's own sessions!
+    const safeOpts = { ...(opts || {}) };
+    if (scopedLocal) {
+      if (safeOpts.project && !sameCanonicalPath(safeOpts.project, scopedLocal)) {
+        delete safeOpts.project;
+        delete safeOpts.session;
+        delete safeOpts.run;
+        delete safeOpts.against;
+        delete safeOpts.targetId;
+      } else {
+        if (safeOpts.session && !this._ecPathAllowedForProject(safeOpts.session, scopedLocal)) {
+          delete safeOpts.session;
+        }
+        if (safeOpts.run && !this._ecPathAllowedForProject(safeOpts.run, scopedLocal)) {
+          delete safeOpts.run;
+        }
+        if (safeOpts.against && !this._ecPathAllowedForProject(safeOpts.against, scopedLocal)) {
+          delete safeOpts.against;
+        }
+      }
+    }
+
+    const { target: rawTarget, sessions } = this.ecResolveTarget(safeOpts, rootPaths, scopedLocal || effScope);
+    // Triple-Lock guard for Error Checker: target.project and session/run MUST canonically belong to the active project's localPath!
+    const target =
+      rawTarget &&
+      scopedLocal &&
+      (!rawTarget.project ||
+        !sameCanonicalPath(rawTarget.project, scopedLocal) ||
+        (rawTarget.session && !this._ecPathAllowedForProject(rawTarget.session, scopedLocal)) ||
+        (rawTarget.run && !this._ecPathAllowedForProject(rawTarget.run, scopedLocal)))
+        ? null
+        : rawTarget;
     if (!target) {
       return {
         hasSession: false,
@@ -2623,7 +4238,6 @@ export class BuilderSuiteManager {
       againstDir: target.against,
       buildIdCache: this.ecBuildIdCache,
     });
-    this.ecLastRegistry = built.registry;
     this.ecLastRegistryByProject.set(this.projectScopeKey(target.project), built.registry);
     const humanSummary = this.ecSynthesizeHumanSummary(target, built.state);
 
@@ -2637,24 +4251,29 @@ export class BuilderSuiteManager {
     };
   }
 
-  ecReadMedia({ token, targetId, projectPath, offset = 0, chunkBytes = 512 * 1024, preview = false }, rootPaths = []) {
-    const scope = projectPath || (rootPaths && rootPaths[0]) || null;
-    let reg = scope ? this.ecLastRegistryByProject.get(this.projectScopeKey(scope)) : this.ecLastRegistry;
+  ecReadMedia(optsOrToken, rootPathsOrScope = []) {
+    const opts =
+      typeof optsOrToken === "string"
+        ? { token: optsOrToken, projectPath: typeof rootPathsOrScope === "string" ? rootPathsOrScope : undefined }
+        : optsOrToken || {};
+    const rootPaths = Array.isArray(rootPathsOrScope) ? rootPathsOrScope : [];
+    const { token, targetId, projectPath, projectScope, offset = 0, chunkBytes = 512 * 1024, preview = false } = opts;
+    const explicitScope =
+      (projectScope && String(projectScope).trim()) ||
+      (projectPath && String(projectPath).trim()) ||
+      (rootPaths && rootPaths.find((r) => typeof r === "string" && r.trim())) ||
+      "";
+    const effScope = this._resolveEffectiveProjectScope(explicitScope);
+    if (!effScope) {
+      throw new Error("Forbidden: active project scope is required to read Error Checker media.");
+    }
+    const scopeKey = this.projectScopeKey(effScope);
+    let reg = this.ecLastRegistryByProject.get(scopeKey);
     if (!reg || targetId) {
-      this.ecBuildState({ targetId, project: projectPath || undefined }, rootPaths, scope);
-      reg = (scope ? this.ecLastRegistryByProject.get(this.projectScopeKey(scope)) : null) || this.ecLastRegistry;
+      this.ecBuildState({ targetId, project: effScope }, rootPaths, effScope);
+      reg = this.ecLastRegistryByProject.get(scopeKey);
     }
-    let entry = reg?.resolve(token);
-    if (!entry) {
-      // Fallback across all cached project registries in case token came from another target
-      for (const r of this.ecLastRegistryByProject.values()) {
-        const hit = r?.resolve(token);
-        if (hit) {
-          entry = hit;
-          break;
-        }
-      }
-    }
+    const entry = reg?.resolve(token);
     if (!entry) throw new Error(`Error Checker media token not found: ${token}`);
 
     const totalBytes = entry.size;
@@ -2682,16 +4301,23 @@ export class BuilderSuiteManager {
     }
 
     if (isImage) {
-      if (totalBytes > MAX_SCREENSHOT_BYTES) {
-        throw new Error("Image exceeds 8 MiB MCP App payload limit.");
+      if (totalBytes === 0 || totalBytes > MAX_SCREENSHOT_BYTES) {
+        throw new Error("Image is empty or exceeds 8 MiB MCP App payload limit.");
       }
-      const b64 = fs.readFileSync(entry.absPath).toString("base64");
+      const rawBuf = fs.readFileSync(entry.absPath);
+      const detectedMime = detectImageMagic(rawBuf);
+      if (!detectedMime) {
+        throw new Error(
+          `Rejected non-image Error Checker media "${path.basename(entry.absPath)}": file magic bytes do not match PNG, JPEG, WebP, or GIF.`
+        );
+      }
+      const b64 = rawBuf.toString("base64");
       return {
         token,
         kind: "image",
-        mime: entry.mime,
-        totalBytes,
-        dataUri: `data:${entry.mime};base64,${b64}`,
+        mime: detectedMime,
+        totalBytes: rawBuf.length,
+        dataUri: `data:${detectedMime};base64,${b64}`,
       };
     }
 
@@ -2718,10 +4344,639 @@ export class BuilderSuiteManager {
   }
 
   // ==========================================================================
+  // 6B. SECURITY AUDIT ENGINE BRIDGE (Web Apps Only — Triple-Lock Per-Project!)
+  // ==========================================================================
+  secAuditDirFor(projectScope = null) {
+    const effScope = this._resolveEffectiveProjectScope(projectScope);
+    if (!effScope) {
+      throw new Error("Active project scope is required for Security Audit storage (fail-closed).");
+    }
+    const key = this.projectScopeKey(effScope);
+    const dir = path.join(this.projectsDir, key, "security-audit");
+    if (!isInsideRoot(dir, this.projectsDir)) {
+      throw new Error("Forbidden: resolved security-audit directory escapes Builder Suite projects root.");
+    }
+    return dir;
+  }
+
+  _secRequireWebProject(projectScope = null) {
+    const effScope = this._resolveEffectiveProjectScope(projectScope);
+    if (!effScope) {
+      throw new Error("Active project scope is required for Security Audit. Confirm a Web App project on Screen 1 first.");
+    }
+    const projState = this.readProjectState(effScope);
+    if (!projState.detected) {
+      throw new Error("No active project detected. Confirm a Web App project on Screen 1 before running Security Audit.");
+    }
+    if (projState.platform !== "web") {
+      throw new Error(
+        `4. Security Audit is available exclusively for Web Apps (current platform: ${projState.platformLabel || projState.platform}). Switch to a Web App project to run OWASP 2025 / ASVS 5.0 website security audits.`
+      );
+    }
+    return { effScope, projState, dir: this.secAuditDirFor(effScope) };
+  }
+
+  _secReadVerifiedNotes(projectScope = null) {
+    const effScope = this._resolveEffectiveProjectScope(projectScope);
+    if (!effScope) {
+      return { version: 1, statusOverrides: {}, agenticFindings: [], updatedAt: null };
+    }
+    const notesPath = path.join(this.secAuditDirFor(effScope), "verified-notes.json");
+    const raw = readJson(notesPath, null);
+    if (!raw || typeof raw !== "object") {
+      return { version: 1, statusOverrides: {}, agenticFindings: [], updatedAt: null };
+    }
+    const statusOverrides =
+      raw.statusOverrides && typeof raw.statusOverrides === "object" && !Array.isArray(raw.statusOverrides)
+        ? { ...raw.statusOverrides }
+        : {};
+    const agenticFindings = Array.isArray(raw.agenticFindings) ? raw.agenticFindings.filter((f) => f && typeof f === "object") : [];
+    return {
+      version: 1,
+      statusOverrides,
+      agenticFindings,
+      updatedAt: raw.updatedAt || null,
+    };
+  }
+
+  _secWriteVerifiedNotes(notes, projectScope = null) {
+    const dir = this.secAuditDirFor(projectScope);
+    const notesPath = path.join(dir, "verified-notes.json");
+    const payload = {
+      version: 1,
+      statusOverrides: notes?.statusOverrides && typeof notes.statusOverrides === "object" ? notes.statusOverrides : {},
+      agenticFindings: Array.isArray(notes?.agenticFindings) ? notes.agenticFindings : [],
+      updatedAt: utcNow(),
+    };
+    writeJsonAtomic(notesPath, payload);
+    return payload;
+  }
+
+  secReadConfig(projectScope = null) {
+    const defaults = defaultSecurityAuditConfig();
+    const effScope = this._resolveEffectiveProjectScope(projectScope);
+    if (!effScope) return defaults;
+    const cfgPath = path.join(this.secAuditDirFor(effScope), "config.json");
+    const raw = readJson(cfgPath, null);
+    if (!raw || typeof raw !== "object") return defaults;
+    const rawExtra = Array.isArray(raw.extraUrls)
+      ? raw.extraUrls.filter((u) => typeof u === "string" && u.trim()).map((u) => u.trim()).slice(0, 5)
+      : [];
+    return {
+      scope: VALID_SEC_AUDIT_SCOPES.has(raw.scope) ? raw.scope : defaults.scope,
+      liveUrl: typeof raw.liveUrl === "string" ? raw.liveUrl.trim() : "",
+      extraUrls: rawExtra,
+      runExternalTools: Boolean(raw.runExternalTools),
+      skipTls: Boolean(raw.skipTls),
+      skipDns: Boolean(raw.skipDns),
+      useBaseline: raw.useBaseline !== undefined ? Boolean(raw.useBaseline) : defaults.useBaseline,
+      confirmed: Boolean(raw.confirmed),
+      updatedAt: raw.updatedAt || null,
+    };
+  }
+
+  secSaveConfig(input = {}, projectScope = null) {
+    const dir = this.secAuditDirFor(projectScope);
+    const prev = this.secReadConfig(projectScope);
+
+    const nextScope = VALID_SEC_AUDIT_SCOPES.has(input.scope) ? input.scope : prev.scope;
+    const rawLiveUrl = input.liveUrl !== undefined ? String(input.liveUrl || "").trim() : prev.liveUrl;
+    const cleanLiveUrl = rawLiveUrl ? validateAuditUrl(rawLiveUrl) : "";
+
+    const rawExtras = input.extraUrls !== undefined ? input.extraUrls : prev.extraUrls;
+    let cleanExtras = [];
+    if (Array.isArray(rawExtras) && rawExtras.some((u) => typeof u === "string" && u.trim())) {
+      cleanExtras = validateExtraUrls(cleanLiveUrl, rawExtras);
+    }
+
+    const merged = {
+      scope: nextScope,
+      liveUrl: cleanLiveUrl,
+      extraUrls: cleanExtras,
+      runExternalTools:
+        input.runExternalTools !== undefined ? Boolean(input.runExternalTools) : prev.runExternalTools,
+      skipTls: input.skipTls !== undefined ? Boolean(input.skipTls) : prev.skipTls,
+      skipDns: input.skipDns !== undefined ? Boolean(input.skipDns) : prev.skipDns,
+      useBaseline: input.useBaseline !== undefined ? Boolean(input.useBaseline) : prev.useBaseline,
+      confirmed: input.confirmed !== undefined ? Boolean(input.confirmed) : prev.confirmed,
+      updatedAt: utcNow(),
+    };
+    writeJsonAtomic(path.join(dir, "config.json"), merged);
+    return merged;
+  }
+
+  _secBuildBaselineDiff(mergedFindings, currentScore, baselineData, rawBaselineDiff, useBaseline) {
+    const briefFinding = (f) => ({
+      fingerprint: f.fingerprint || computeFindingFingerprint(f.rule_id, f.location, f.title),
+      rule_id: f.rule_id || "UNKNOWN",
+      severity: String(f.severity || "INFO").toUpperCase(),
+      title: f.title || "",
+      location: f.location || "",
+    });
+
+    if (useBaseline !== false && baselineData && typeof baselineData === "object" && Array.isArray(baselineData.findings)) {
+      const prevActive = baselineData.findings.filter(
+        (f) => f && f.status !== "false-positive" && f.status !== "fixed"
+      );
+      const currActive = (mergedFindings || []).filter(
+        (f) => f && f.status !== "false-positive" && f.status !== "fixed"
+      );
+      const prevByFp = new Map();
+      for (const f of prevActive) {
+        const fp = f.fingerprint || computeFindingFingerprint(f.rule_id, f.location, f.title);
+        if (fp) prevByFp.set(fp, f);
+      }
+      const currByFp = new Map();
+      for (const f of currActive) {
+        const fp = f.fingerprint || computeFindingFingerprint(f.rule_id, f.location, f.title);
+        if (fp) currByFp.set(fp, f);
+      }
+
+      const closed = [];
+      for (const [fp, f] of prevByFp.entries()) {
+        if (!currByFp.has(fp)) closed.push(briefFinding(f));
+      }
+      const newlyAdded = [];
+      let persistingCount = 0;
+      for (const [fp, f] of currByFp.entries()) {
+        if (prevByFp.has(fp)) {
+          persistingCount += 1;
+        } else {
+          newlyAdded.push(briefFinding(f));
+        }
+      }
+
+      const baseScore = typeof baselineData.overall_score === "number" ? baselineData.overall_score : null;
+      const scoreDelta = baseScore !== null && typeof currentScore === "number" ? currentScore - baseScore : null;
+
+      return {
+        baseline_timestamp: baselineData.timestamp_utc || "unknown",
+        baseline_score: baseScore,
+        previous_score: baseScore,
+        previous_grade: baselineData.overall_grade || null,
+        current_score: currentScore,
+        score_delta: scoreDelta,
+        closed_count: closed.length,
+        persisting_count: persistingCount,
+        new_count: newlyAdded.length,
+        closed,
+        closed_findings: closed,
+        new: newlyAdded,
+        new_findings: newlyAdded,
+      };
+    }
+
+    if (rawBaselineDiff && typeof rawBaselineDiff === "object") {
+      const baseScore =
+        typeof rawBaselineDiff.baseline_score === "number"
+          ? rawBaselineDiff.baseline_score
+          : typeof rawBaselineDiff.previous_score === "number"
+            ? rawBaselineDiff.previous_score
+            : null;
+      const scoreDelta =
+        baseScore !== null && typeof currentScore === "number"
+          ? currentScore - baseScore
+          : typeof rawBaselineDiff.score_delta === "number"
+            ? rawBaselineDiff.score_delta
+            : null;
+      const closedList = Array.isArray(rawBaselineDiff.closed)
+        ? rawBaselineDiff.closed
+        : Array.isArray(rawBaselineDiff.closed_findings)
+          ? rawBaselineDiff.closed_findings
+          : [];
+      const newList = Array.isArray(rawBaselineDiff.new)
+        ? rawBaselineDiff.new
+        : Array.isArray(rawBaselineDiff.new_findings)
+          ? rawBaselineDiff.new_findings
+          : [];
+      return {
+        baseline_timestamp: rawBaselineDiff.baseline_timestamp || "unknown",
+        baseline_score: baseScore,
+        previous_score: baseScore,
+        previous_grade: rawBaselineDiff.previous_grade || null,
+        current_score: currentScore,
+        score_delta: scoreDelta,
+        closed_count: Number.isFinite(Number(rawBaselineDiff.closed_count))
+          ? Number(rawBaselineDiff.closed_count)
+          : closedList.length,
+        persisting_count: Number.isFinite(Number(rawBaselineDiff.persisting_count))
+          ? Number(rawBaselineDiff.persisting_count)
+          : 0,
+        new_count: Number.isFinite(Number(rawBaselineDiff.new_count))
+          ? Number(rawBaselineDiff.new_count)
+          : newList.length,
+        closed: closedList,
+        closed_findings: closedList,
+        new: newList,
+        new_findings: newList,
+      };
+    }
+
+    return null;
+  }
+
+  secReadState(projectScope = null) {
+    const effScope = this._resolveEffectiveProjectScope(projectScope);
+    const projState = this.readProjectState(effScope || null);
+    const supported = Boolean(projState?.detected && projState.platform === "web");
+    if (!supported || !effScope) {
+      return {
+        supported: false,
+        hasReport: false,
+        config: defaultSecurityAuditConfig(),
+        hasBaseline: false,
+        baselineTimestamp: null,
+        reportPath: null,
+        report: null,
+      };
+    }
+
+    const dir = this.secAuditDirFor(effScope);
+    const config = this.secReadConfig(effScope);
+    const reportJsonPath = path.join(dir, "latest-report.json");
+    const reportMdPath = path.join(dir, "latest-report.md");
+    const baselineJsonPath = path.join(dir, "baseline.json");
+
+    const rawReport = readJson(reportJsonPath, null);
+    const baselineData = readJson(baselineJsonPath, null);
+    const notes = this._secReadVerifiedNotes(effScope);
+
+    const hasBaseline = Boolean(baselineData && typeof baselineData === "object" && Array.isArray(baselineData.findings));
+    const baselineTimestamp = hasBaseline ? baselineData.timestamp_utc || null : null;
+    const reportPath = isFile(reportMdPath) ? reportMdPath : null;
+
+    const hasRawReport = Boolean(rawReport && typeof rawReport === "object");
+    const hasAgentic = notes.agenticFindings.length > 0;
+    if (!hasRawReport && !hasAgentic) {
+      return {
+        supported: true,
+        hasReport: false,
+        config,
+        hasBaseline,
+        baselineTimestamp,
+        reportPath,
+        report: null,
+      };
+    }
+
+    const byFp = new Map();
+    const rawFindings = Array.isArray(rawReport?.findings) ? rawReport.findings : [];
+    for (const f of rawFindings) {
+      if (!f || typeof f !== "object") continue;
+      const fp = String(f.fingerprint || computeFindingFingerprint(f.rule_id, f.location, f.title));
+      const override = notes.statusOverrides[fp];
+      const status = VALID_SEC_FINDING_STATUSES.has(override?.status)
+        ? override.status
+        : VALID_SEC_FINDING_STATUSES.has(f.status)
+          ? f.status
+          : "open";
+      const statusNote =
+        override?.note !== undefined ? String(override.note) : String(f.statusNote || "");
+      byFp.set(fp, {
+        ...f,
+        fingerprint: fp,
+        severity: String(f.severity || "INFO").toUpperCase(),
+        confidence: String(f.confidence || "MEDIUM").toUpperCase(),
+        references: Array.isArray(f.references) ? f.references : [],
+        status,
+        statusNote,
+        origin: f.origin === "agentic" ? "agentic" : "automated",
+      });
+    }
+
+    for (const af of notes.agenticFindings) {
+      if (!af || typeof af !== "object") continue;
+      const fp = String(af.fingerprint || computeFindingFingerprint(af.rule_id, af.location, af.title));
+      const override = notes.statusOverrides[fp];
+      const status = VALID_SEC_FINDING_STATUSES.has(override?.status)
+        ? override.status
+        : VALID_SEC_FINDING_STATUSES.has(af.status)
+          ? af.status
+          : "confirmed";
+      const statusNote =
+        override?.note !== undefined ? String(override.note) : String(af.statusNote || "");
+      byFp.set(fp, {
+        ...af,
+        fingerprint: fp,
+        severity: String(af.severity || "MEDIUM").toUpperCase(),
+        confidence: String(af.confidence || "HIGH").toUpperCase(),
+        references: Array.isArray(af.references) ? af.references : [],
+        status,
+        statusNote,
+        origin: "agentic",
+      });
+    }
+
+    const mergedFindings = sortSecurityFindings(Array.from(byFp.values()));
+    const scores = recomputeSecurityAuditScores(mergedFindings);
+    const baselineDiff = this._secBuildBaselineDiff(
+      mergedFindings,
+      scores.overall_score,
+      baselineData,
+      rawReport?.baseline_diff || null,
+      config.useBaseline
+    );
+
+    const report = {
+      tool_version: rawReport?.tool_version || "1.0.0",
+      timestamp_utc: rawReport?.timestamp_utc || notes.updatedAt || utcNow(),
+      target_repo: rawReport?.target_repo ?? (projState.localPath || null),
+      target_url: rawReport?.target_url ?? (config.liveUrl || null),
+      extra_urls: Array.isArray(rawReport?.extra_urls) ? rawReport.extra_urls : [],
+      detected_stack: Array.isArray(rawReport?.detected_stack) ? rawReport.detected_stack : [],
+      files_scanned: Number.isFinite(Number(rawReport?.files_scanned)) ? Number(rawReport.files_scanned) : 0,
+      passive_requests_made: Number.isFinite(Number(rawReport?.passive_requests_made))
+        ? Number(rawReport.passive_requests_made)
+        : 0,
+      overall_score: scores.overall_score,
+      overall_grade: scores.overall_grade,
+      domain_scores: scores.domain_scores,
+      summary_counts: scores.summary_counts,
+      access_points: Array.isArray(rawReport?.access_points) ? rawReport.access_points : [],
+      findings: mergedFindings,
+      posture_checks: Array.isArray(rawReport?.posture_checks) ? rawReport.posture_checks : [],
+      external_tools_used: Array.isArray(rawReport?.external_tools_used) ? rawReport.external_tools_used : [],
+      warnings: Array.isArray(rawReport?.warnings) ? rawReport.warnings : [],
+      baseline_diff: baselineDiff,
+    };
+
+    return {
+      supported: true,
+      hasReport: true,
+      config,
+      hasBaseline,
+      baselineTimestamp,
+      reportPath,
+      report,
+    };
+  }
+
+  secRunAudit(opts = {}, projectScope = null) {
+    const { effScope, projState, dir } = this._secRequireWebProject(projectScope);
+    const prevConfig = this.secReadConfig(effScope);
+
+    const rawLiveUrl = opts.liveUrl !== undefined ? String(opts.liveUrl || "").trim() : prevConfig.liveUrl || "";
+    const rawExtraUrls = opts.extraUrls !== undefined ? opts.extraUrls : prevConfig.extraUrls || [];
+    const localRepoDir =
+      projState.localPath && isDir(projState.localPath)
+        ? projState.localPath
+        : isDir(effScope)
+          ? effScope
+          : "";
+
+    let effScopeMode;
+    if (VALID_SEC_AUDIT_SCOPES.has(opts.scope)) {
+      effScopeMode = opts.scope;
+    } else if (opts.scanRepo === false && rawLiveUrl) {
+      effScopeMode = "url-only";
+    } else if (opts.scanRepo === true && rawLiveUrl) {
+      effScopeMode = "repo-and-url";
+    } else if (opts.scanRepo === true && !rawLiveUrl) {
+      effScopeMode = "repo-only";
+    } else if (opts.liveUrl !== undefined && rawLiveUrl) {
+      effScopeMode = localRepoDir ? "repo-and-url" : "url-only";
+    } else {
+      effScopeMode = prevConfig.scope || "repo-only";
+    }
+
+    const shouldScanRepo = opts.scanRepo !== undefined ? Boolean(opts.scanRepo) : effScopeMode !== "url-only";
+    const shouldScanUrl = effScopeMode === "repo-and-url" || effScopeMode === "url-only";
+
+    let validatedLiveUrl = "";
+    let validatedExtraUrls = [];
+    if (shouldScanUrl) {
+      if (!rawLiveUrl) {
+        throw new Error(
+          `A valid liveUrl (https://... or http://localhost:...) is required for "${effScopeMode}" Security Audit scope.`
+        );
+      }
+      validatedLiveUrl = validateAuditUrl(rawLiveUrl);
+      validatedExtraUrls = validateExtraUrls(validatedLiveUrl, rawExtraUrls);
+    } else if (rawLiveUrl) {
+      // Validate even when stored for later so unsafe/SSRF URLs are never persisted in config.json
+      validatedLiveUrl = validateAuditUrl(rawLiveUrl);
+      validatedExtraUrls = validateExtraUrls(validatedLiveUrl, rawExtraUrls);
+    }
+
+    const repoPath = shouldScanRepo ? localRepoDir : "";
+    if (shouldScanRepo && !repoPath) {
+      throw new Error(
+        "No local Web App repository folder is attached for static scanning. Attach a local folder or switch scope to url-only."
+      );
+    }
+    if (!repoPath && !shouldScanUrl) {
+      throw new Error("Provide a local Web App repository folder and/or a validated liveUrl to run Security Audit.");
+    }
+
+    const effRunExternal =
+      opts.runExternalTools !== undefined ? Boolean(opts.runExternalTools) : prevConfig.runExternalTools;
+    const effSkipTls = opts.skipTls !== undefined ? Boolean(opts.skipTls) : prevConfig.skipTls;
+    const effSkipDns = opts.skipDns !== undefined ? Boolean(opts.skipDns) : prevConfig.skipDns;
+    const effUseBaseline = opts.useBaseline !== undefined ? Boolean(opts.useBaseline) : prevConfig.useBaseline !== false;
+
+    this.secSaveConfig(
+      {
+        scope: effScopeMode,
+        liveUrl: validatedLiveUrl,
+        extraUrls: validatedExtraUrls,
+        runExternalTools: effRunExternal,
+        skipTls: effSkipTls,
+        skipDns: effSkipDns,
+        useBaseline: effUseBaseline,
+        confirmed: true,
+      },
+      effScope
+    );
+
+    const existingBaselineFile = path.join(dir, "baseline.json");
+    const baselinePath = effUseBaseline && isFile(existingBaselineFile) ? existingBaselineFile : "";
+
+    runWebsiteSecurityAudit({
+      pluginRoot: this.pluginRoot,
+      repoPath,
+      liveUrl: shouldScanUrl ? validatedLiveUrl : "",
+      extraUrls: shouldScanUrl ? validatedExtraUrls : [],
+      outDir: dir,
+      baselinePath,
+      saveBaseline: Boolean(opts.saveBaseline),
+      runExternalTools: effRunExternal,
+      skipTls: effSkipTls,
+      skipDns: effSkipDns,
+      timeoutSec: opts.timeoutSec,
+    });
+
+    if (opts.saveBaseline) {
+      this.secSaveBaseline(effScope);
+    }
+
+    const curAct = this.readActivity(effScope);
+    if (curAct?.active && curAct.tool === "security-audit" && curAct.kind === "launching") {
+      this.clearActivity(effScope);
+    }
+
+    const state = this.secReadState(effScope);
+    const openCriticalHigh = state.report
+      ? (state.report.summary_counts?.CRITICAL || 0) + (state.report.summary_counts?.HIGH || 0)
+      : 0;
+    return {
+      ...state,
+      handoff: {
+        securityAuditGrade: state.report?.overall_grade || null,
+        securityAuditScore: state.report?.overall_score ?? null,
+        securityAuditOpenCriticalHigh: openCriticalHigh,
+      },
+    };
+  }
+
+  secRecordFinding(input = {}, projectScope = null) {
+    const { effScope } = this._secRequireWebProject(projectScope);
+
+    const title = redactSecurityEvidence(input.title || "", 200);
+    if (!title) throw new Error("Finding title is required.");
+    const severity = String(input.severity || "MEDIUM").trim().toUpperCase();
+    if (!VALID_SEC_SEVERITIES.has(severity)) {
+      throw new Error(`Invalid finding severity "${input.severity}". Expected CRITICAL, HIGH, MEDIUM, LOW, or INFO.`);
+    }
+    const rawDomain = String(input.domain || "design_logic").trim().toLowerCase();
+    const domain = rawDomain in SEC_DOMAIN_LABELS ? rawDomain : slugify(rawDomain).replace(/-/g, "_") || "design_logic";
+    const location = redactSecurityEvidence(input.location || "", 240);
+    if (!location) throw new Error("Finding location (file:line or URL) is required.");
+    const evidence = redactSecurityEvidence(input.evidence || "", 400);
+    if (!evidence) throw new Error("Redacted finding evidence is required.");
+    const attackVector = redactSecurityEvidence(input.attack_vector || "", 600);
+    if (!attackVector) throw new Error("Finding attack_vector description is required.");
+    const remediation = redactSecurityEvidence(input.remediation || "", 800);
+    if (!remediation) throw new Error("Finding remediation guidance is required.");
+
+    const ruleId =
+      String(input.rule_id || "").trim().slice(0, 64) ||
+      `AGENTIC-${domain.toUpperCase().replace(/[^A-Z0-9]+/g, "_").slice(0, 14)}-${sha16(`${title}|${location}`).slice(0, 6).toUpperCase()}`;
+
+    const fingerprint = computeFindingFingerprint(ruleId, location, title);
+    const rawPhase = String(input.hardening_phase || "").trim().toUpperCase();
+    const defaultPhase =
+      severity === "CRITICAL" ? "P0" : severity === "HIGH" ? "P1" : severity === "MEDIUM" ? "P2" : "P3";
+    const hardeningPhase = VALID_SEC_PHASES.has(rawPhase) ? rawPhase : defaultPhase;
+
+    const now = utcNow();
+    const record = {
+      fingerprint,
+      rule_id: ruleId,
+      title,
+      severity,
+      confidence: "HIGH",
+      domain,
+      source: "agentic_review",
+      owasp_2025: redactSecurityEvidence(input.owasp_2025 || "A01:2025", 40),
+      asvs_5: redactSecurityEvidence(input.asvs_5 || "V1.1", 40),
+      cwe: redactSecurityEvidence(input.cwe || "CWE-200", 40),
+      location,
+      evidence,
+      attack_vector: attackVector,
+      remediation,
+      hardening_phase: hardeningPhase,
+      api_top10: input.api_top10 ? redactSecurityEvidence(input.api_top10, 40) : null,
+      llm_top10: input.llm_top10 ? redactSecurityEvidence(input.llm_top10, 40) : null,
+      references: Array.isArray(input.references)
+        ? input.references.map((r) => redactSecurityEvidence(r, 200)).filter(Boolean).slice(0, 8)
+        : [],
+      origin: "agentic",
+      status: "confirmed",
+      statusNote: "",
+      recordedAt: now,
+      updatedAt: now,
+    };
+
+    const notes = this._secReadVerifiedNotes(effScope);
+    const idx = notes.agenticFindings.findIndex((f) => f.fingerprint === fingerprint);
+    if (idx >= 0) {
+      notes.agenticFindings[idx] = {
+        ...notes.agenticFindings[idx],
+        ...record,
+        recordedAt: notes.agenticFindings[idx].recordedAt || now,
+      };
+    } else {
+      notes.agenticFindings.push(record);
+    }
+    this._secWriteVerifiedNotes(notes, effScope);
+
+    return {
+      finding: record,
+      state: this.secReadState(effScope),
+    };
+  }
+
+  secUpdateFinding({ fingerprint, status, note } = {}, projectScope = null) {
+    const { effScope } = this._secRequireWebProject(projectScope);
+
+    const fp = String(fingerprint || "").trim();
+    if (!fp || !/^[A-Za-z0-9_-]{4,64}$/.test(fp)) {
+      throw new Error("Invalid finding fingerprint.");
+    }
+    const cleanStatus = String(status || "").trim().toLowerCase();
+    if (!VALID_SEC_FINDING_STATUSES.has(cleanStatus)) {
+      throw new Error(`Invalid finding status "${status}". Expected open, confirmed, false-positive, or fixed.`);
+    }
+
+    const currentState = this.secReadState(effScope);
+    const exists = Boolean(currentState.report?.findings?.some((f) => f.fingerprint === fp));
+    if (!exists) {
+      throw new Error(`Security Audit finding with fingerprint "${fp}" was not found in this project's report.`);
+    }
+
+    const cleanNote = note !== undefined ? redactSecurityEvidence(note, 600) : undefined;
+    const notes = this._secReadVerifiedNotes(effScope);
+    const prevOverride = notes.statusOverrides[fp] || {};
+    notes.statusOverrides[fp] = {
+      status: cleanStatus,
+      note: cleanNote !== undefined ? cleanNote : prevOverride.note || "",
+      updatedAt: utcNow(),
+    };
+
+    const agenticIdx = notes.agenticFindings.findIndex((f) => f.fingerprint === fp);
+    if (agenticIdx >= 0) {
+      notes.agenticFindings[agenticIdx] = {
+        ...notes.agenticFindings[agenticIdx],
+        status: cleanStatus,
+        statusNote: notes.statusOverrides[fp].note,
+        updatedAt: utcNow(),
+      };
+    }
+
+    this._secWriteVerifiedNotes(notes, effScope);
+    return {
+      fingerprint: fp,
+      status: cleanStatus,
+      note: notes.statusOverrides[fp].note,
+      state: this.secReadState(effScope),
+    };
+  }
+
+  secSaveBaseline(projectScope = null) {
+    const { effScope, dir } = this._secRequireWebProject(projectScope);
+    const currentState = this.secReadState(effScope);
+    if (!currentState.hasReport || !currentState.report) {
+      throw new Error("No Security Audit report exists for this project yet. Run sec_run_audit before saving a baseline.");
+    }
+    const baselinePath = path.join(dir, "baseline.json");
+    const snapshot = {
+      ...currentState.report,
+      baseline_diff: null,
+      saved_as_baseline_at: utcNow(),
+    };
+    writeJsonAtomic(baselinePath, snapshot);
+    return {
+      baselinePath,
+      baselineTimestamp: snapshot.timestamp_utc,
+      state: this.secReadState(effScope),
+    };
+  }
+
+  // ==========================================================================
   // 7. FULL-SUITE ANONYMIZED DEMO SEEDER ("Kestrel Studio (Demo)")
   // ==========================================================================
   seedFullSuiteDemo() {
-    this.clearActivity();
+    this.clearActivity(this.ecDemoRoot);
 
     // 1. Seed Feature Builder demo contract with Before/After PNGs
     const sampleDir = path.join(this.dataDir, "demo", "fb-shots");
@@ -2730,7 +4985,9 @@ export class BuilderSuiteManager {
     makeDemoMockupPng(beforeShot, false);
     makeDemoMockupPng(afterShot, true);
 
-    const fbPath = path.join(this.fbContractsDir, "kestrel-studio-demo.json");
+    const demoScopeKey = this.projectScopeKey(this.ecDemoRoot);
+    const fbPath = path.join(this.fbContractsDir, demoScopeKey, "kestrel-studio-demo.json");
+    fs.mkdirSync(path.dirname(fbPath), { recursive: true });
     const fb = this.engines.fbLedger;
     fb.initLedger(fbPath, {
       title: "Kestrel Studio — Timeline Toolbar & Export Polish",
@@ -2847,12 +5104,12 @@ export class BuilderSuiteManager {
     this.fbUpsertContract(fbPath, { id: "kestrel-studio-demo", setActive: true, projectScope: this.ecDemoRoot });
 
     // 2. Seed Optimizer demo campaign via dd_campaign.py
-    const optDemoDir = path.join(this.dataDir, "demo", "kestrel-studio-opt");
+    const optDemoDir = this.optDemoDir;
     if (isDir(optDemoDir)) fs.rmSync(optDemoDir, { recursive: true, force: true });
     fs.mkdirSync(optDemoDir, { recursive: true });
-    const dummyRepo = path.join(this.dataDir, "demo", "kestrel-studio-repo");
+    const dummyRepo = path.join(this.demoDir, "kestrel-studio-repo");
     fs.mkdirSync(path.join(dummyRepo, "Sources", "Engine"), { recursive: true });
-    fs.writeFileSync(path.join(dummyRepo, "Sources", "Engine", "RenderLoop.swift"), "// baseline\n", "utf8");
+    writeTextAtomic(path.join(dummyRepo, "Sources", "Engine", "RenderLoop.swift"), "// baseline\n");
 
     const py = resolvePythonCommand();
     const runDd = (args) =>
@@ -2886,7 +5143,7 @@ export class BuilderSuiteManager {
       dependencies_audited: ["Swift 6.0", "Metal 3", "VideoToolbox", "AVFoundation", "Accelerate/vDSP"],
       lenses_covered: ["codebase", "internal-resource", "external-provider"],
       lens_notes: {
-        "external-provider": "Audited all Swift packages and network code; Kestrel Studio is fully local with zero metered external APIs.",
+        "external-provider": "Audited cloud preview sync & CDN paths: GCP Cloud Storage/Transcoder (~$420/mo) and Cloudflare Workers/R2 (~$85/mo).",
       },
       survey_summary:
         "Complete 94-file architectural audit across timeline compositing, hardware video export, background audio indexing, and dependency manifests to identify lossless optimization ceilings.",
@@ -2996,6 +5253,11 @@ export class BuilderSuiteManager {
         estimated_hours: 1.5,
         cost_or_resource_driver: "Per-frame texture reallocation during scrub seeks",
         may_affect_output_quality: false,
+        criteria_impacts: {
+          performance: "improves",
+          efficiency: "improves",
+          cost: "neutral",
+        },
       },
       {
         id: "export_encode_latency",
@@ -3014,23 +5276,52 @@ export class BuilderSuiteManager {
         estimated_hours: 1.25,
         cost_or_resource_driver: "Synchronous color-space copy on main render queue",
         may_affect_output_quality: false,
+        criteria_impacts: {
+          performance: "improves",
+          efficiency: "improves",
+          cost: "improves",
+        },
       },
       {
         id: "waveform_ram_energy",
         category: "internal-resource",
-        title: "Background Waveform Peak RAM & CPU Energy",
+        title: "Cloud Render Sync, Waveform RAM & Preview Egress",
         benchmark_metric: "energy_mj_per_clip",
         benchmark_unit: "mJ/clip",
         direction: "minimize",
-        benchmark_summary: "Peak unified memory (MB) and CPU energy (mJ) per imported clip with exact PCM samples.",
+        benchmark_summary: "Peak unified memory (MB), CPU energy (mJ), and Cloud Storage / R2 preview egress per imported clip.",
         researched_mechanisms: [
           "Aligned reusable PCM scratch slabs + Accelerate vDSP vectorized peak/RMS reduction",
+          "Batched Cloudflare R2 preview caching vs. warm GCP Transcoder prefetch pool",
         ],
         research_refs: ["res_vdsp_waveform"],
         files_involved: ["Sources/Engine/Waveform.c"],
         estimated_hours: 1.25,
-        cost_or_resource_driver: "Transient audio buffer allocations during batch import",
+        cost_or_resource_driver: "Transient audio buffer allocations & Cloud Storage egress on remote clips",
         may_affect_output_quality: true,
+        criteria_impacts: {
+          performance: "tradeoff",
+          efficiency: "improves",
+          cost: "improves",
+        },
+        tradeoff_summary:
+          "Speed vs. Cloud Bill trade-off: batching previews through Cloudflare R2 cuts GCP egress & transcoder spend by ~45%, whereas keeping warm transcoder instances speeds up remote preview loading by ~38%.",
+        tradeoff_options: [
+          {
+            id: "cost_first",
+            label: "Option A · Lower Cloud Bill",
+            favors: "cost",
+            gains: "-45% monthly GCP egress & transcoder spend (~$190/mo saved) + -18% peak RAM",
+            tradeoff: "Adds ~140ms cold-start latency on first uncached remote clip preview",
+          },
+          {
+            id: "speed_first",
+            label: "Option B · Faster Response",
+            favors: "performance",
+            gains: "-38% remote preview latency (<45ms p95) via warm edge prefetch pool",
+            tradeoff: "Keeps warm Cloud Run / Transcoder pool active (+$65/mo cloud bill, +80 MB RAM)",
+          },
+        ],
       },
     ];
     const optOptions = [
@@ -3065,6 +5356,7 @@ export class BuilderSuiteManager {
         modest_hours: 1.25,
         ambitious_hours: 2.5,
         fleet_size: 3,
+        criteria_impacts: { performance: "improves", efficiency: "improves", cost: "neutral" },
       },
       {
         id: "export_encode_latency",
@@ -3078,19 +5370,22 @@ export class BuilderSuiteManager {
         modest_hours: 1.0,
         ambitious_hours: 2.0,
         fleet_size: 2,
+        criteria_impacts: { performance: "improves", efficiency: "improves", cost: "improves" },
       },
       {
         id: "waveform_ram_energy",
-        title: "Background Waveform Peak RAM & CPU Energy",
-        baseline_display: "18.4 mJ/clip · 210 MB peak",
-        modest_display: "17.6 mJ/clip (-4.3%)",
-        ambitious_display: "16.9 mJ/clip (-8.2%)",
-        expected_gain_summary: "Already near disk read ceiling; skip to save weekly Ultra quota for high-ROI wins.",
-        roi_verdict: "Low ROI · Skip",
+        title: "Cloud Render Sync, Waveform RAM & Preview Egress",
+        baseline_display: "18.4 mJ/clip · $420/mo GCP egress",
+        modest_display: "-45% cloud egress (~$190/mo saved)",
+        ambitious_display: "-38% preview latency OR -$190/mo bill",
+        expected_gain_summary: "Speed vs. Cost trade-off: pick Option A (Lower Cloud Bill) or Option B (Faster Response) on the Targets card.",
+        roi_verdict: "Trade-Off Choice",
         recommended: false,
         modest_hours: 1.25,
         ambitious_hours: 2.25,
         fleet_size: 2,
+        criteria_impacts: { performance: "tradeoff", efficiency: "improves", cost: "improves" },
+        tradeoff_note: "Lower cloud egress bill (-$190/mo) trades ~140ms first-clip cold start vs. warm pool (+$65/mo).",
       },
     ];
     const optAsmAddon = {
@@ -3107,6 +5402,7 @@ export class BuilderSuiteManager {
       fleet_size: 2,
     };
 
+    let optDemoSeeded = false;
     try {
       runDd([
         "record-research", "--campaign-dir", optDemoDir, "--platform", "macos", "--scope", "entire-app",
@@ -3119,6 +5415,30 @@ export class BuilderSuiteManager {
         "--items", JSON.stringify(optItems), "--options", JSON.stringify(optOptions),
         "--assembly-addon", JSON.stringify(optAsmAddon),
       ]);
+      // Ensure optional criteria_impacts / tradeoff_options are present in demo catalog even on older dd_campaign builds
+      const demoDiscPath = path.join(optDemoDir, "discovery_catalog.json");
+      const demoDisc = readJson(demoDiscPath, null);
+      if (demoDisc && Array.isArray(demoDisc.items)) {
+        const byId = new Map(optItems.map((it) => [it.id, it]));
+        let patched = false;
+        for (const item of demoDisc.items) {
+          const src = byId.get(item.id);
+          if (!src) continue;
+          if (!item.criteria_impacts && src.criteria_impacts) {
+            item.criteria_impacts = src.criteria_impacts;
+            patched = true;
+          }
+          if (!item.tradeoff_options && src.tradeoff_options) {
+            item.tradeoff_options = src.tradeoff_options;
+            patched = true;
+          }
+          if (!item.tradeoff_summary && src.tradeoff_summary) {
+            item.tradeoff_summary = src.tradeoff_summary;
+            patched = true;
+          }
+        }
+        if (patched) writeJsonAtomic(demoDiscPath, demoDisc);
+      }
       runDd([
         "init", "--campaign-dir", optDemoDir, "--project-name", "Kestrel Studio (Demo)", "--platform", "macos",
         "--repo-root", dummyRepo, "--metric-name", "frames_per_sec", "--direction", "maximize",
@@ -3179,7 +5499,7 @@ export class BuilderSuiteManager {
         "Crossed the Ambitious Goal (86.1 fps, +94.8% lossless) on the Task-Area scope with 0 regressions. Ready to hand off to 3. Error Checker.",
         "status"
       );
-      this.optSetActiveCampaign(optDemoDir, { label: "Kestrel Studio (Demo)", projectPath: this.ecDemoRoot, setActive: true });
+      optDemoSeeded = true;
     } catch {
       // keep demo resilient even if python3 is unavailable
     }
@@ -3188,17 +5508,22 @@ export class BuilderSuiteManager {
     if (isDir(this.ecDemoRoot)) fs.rmSync(this.ecDemoRoot, { recursive: true, force: true });
     fs.mkdirSync(this.ecDemoRoot, { recursive: true });
     const ecDemo = this.engines.ecDemo.createDemoSession(this.ecDemoRoot, { includeRound1: true });
-    this.ecRememberTarget({
-      id: sha16(`session|${ecDemo.sessionDir}`),
-      label: "Kestrel Studio (Demo) · QA Loop",
-      isDemo: true,
-      mode: "session",
-      project: ecDemo.root,
-      session: ecDemo.sessionDir,
-      run: null,
-      against: null,
-      hasActiveMarker: false,
-    });
+    const demoRootCanon = canonicalPath(ecDemo.root);
+    const demoSessionCanon = canonicalPath(ecDemo.sessionDir);
+    this.ecRememberTarget(
+      {
+        id: sha16(`session|${demoSessionCanon}`),
+        label: "Kestrel Studio (Demo) · QA Loop",
+        isDemo: true,
+        mode: "session",
+        project: demoRootCanon,
+        session: demoSessionCanon,
+        run: null,
+        against: null,
+        hasActiveMarker: false,
+      },
+      demoRootCanon
+    );
 
     // 4. Confirm Demo Project & Full 1 -> 2 -> 3 Pipeline
     this.saveProjectState({
@@ -3207,7 +5532,7 @@ export class BuilderSuiteManager {
       confirmedAt: utcNow(),
       sourceType: "demo",
       projectName: "Kestrel Studio (Demo)",
-      localPath: ecDemo.root,
+      localPath: demoRootCanon,
       githubUrl: "https://github.com/wildwoodai/kestrel-studio-demo",
       githubSlug: "wildwoodai/kestrel-studio-demo",
       isGitRepo: true,
@@ -3223,6 +5548,64 @@ export class BuilderSuiteManager {
       ],
       existingArtifacts: { hasErrorCheckerConfig: true, hasOptimizerDir: true },
     });
+
+    if (optDemoSeeded) {
+      this.optSetActiveCampaign(optDemoDir, { label: "Kestrel Studio (Demo)", projectPath: demoRootCanon, setActive: true });
+    }
+
+    // 5. Seed Demo Optimization Criteria & Anonymized Cloud Usage Baselines (strictly per-project!)
+    this.optSaveCriteria(
+      {
+        confirmed: true,
+        goals: { performance: true, efficiency: true, cost: true },
+        tradeoffPriority: "pareto-choose",
+        notes: "Keep 60 fps scrubbing smooth while trimming cloud render & CDN costs.",
+        perTargetTradeoffs: {},
+      },
+      demoRootCanon
+    );
+    this.optSaveCloudBaselines(
+      {
+        confirmed: true,
+        checkedAt: utcNow(),
+        baselineMode: "live-cloud",
+        customMonthlyBudgetUsd: 550,
+        billingNotes: "Focus on trimming Cloud Storage egress and transcoder cold starts without slowing 4K scrub previews.",
+        providers: [
+          {
+            id: "gcp",
+            detectedInCode: true,
+            addedManually: false,
+            detectedServices: ["Cloud Storage", "Transcoder API", "Firestore"],
+            detectedCostDrivers: [
+              "Cloud Storage egress (180 GB/mo)",
+              "Transcoder API (12k jobs/mo)",
+              "Firestore enabled",
+            ],
+            evidence: ["firebase.json", "@google-cloud/storage in package.json"],
+            authStatus: "signed-in",
+            accountLabel: "kestrel-media-demo · dev@kestrel.demo",
+            monthlySpendUsd: 420,
+            usageSummary: "180 GB/mo Cloud Storage egress · 12k transcoder jobs/mo",
+            skipped: false,
+          },
+          {
+            id: "cloudflare",
+            detectedInCode: true,
+            addedManually: false,
+            detectedServices: ["Workers", "R2"],
+            detectedCostDrivers: ["Workers requests (4.2M/mo)", "R2 buckets (preview-cache)"],
+            evidence: ["wrangler.toml", "wrangler in package.json"],
+            authStatus: "signed-in",
+            accountLabel: "kestrel-cdn-demo · dev@kestrel.demo",
+            monthlySpendUsd: 85,
+            usageSummary: "4.2M Workers requests/mo · R2 preview cache",
+            skipped: false,
+          },
+        ],
+      },
+      demoRootCanon
+    );
 
     this.confirmWorkflow({
       featureBuilder: true,
@@ -3269,17 +5652,29 @@ export class BuilderSuiteManager {
       }
     }
     const resolvedScope = project.localPath || project.githubSlug || project.githubUrl || project.projectName || effectiveScope || null;
+    project.contextMapSummary = resolvedScope ? this.readContextMapSummary(resolvedScope) : null;
     const workflow = this.readWorkflowState(resolvedScope);
     let activity = this.readActivity(resolvedScope);
     const lastCompletedActivity = this.readLastCompletedActivity(resolvedScope);
     const agentNote = this.readAgentNote(resolvedScope);
     const featureBuilder = this.fbBuildState(null, resolvedScope);
     const optimizer = this.optBuildState(optOpts?.campaignDir || "", resolvedScope);
+    workflow.optimizationCriteria = {
+      confirmed: Boolean(optimizer?.criteria?.confirmed),
+      confirmedAt: optimizer?.criteria?.confirmedAt || null,
+      goals: optimizer?.criteria?.goals || { performance: true, efficiency: false, cost: false },
+      tradeoffPriority: optimizer?.criteria?.tradeoffPriority || "pareto-choose",
+      cloudConfirmed: Boolean(optimizer?.cloudBaselines?.confirmed),
+      cloudProviderCount: Array.isArray(optimizer?.cloudBaselines?.providers)
+        ? optimizer.cloudBaselines.providers.filter((p) => !p.skipped).length
+        : 0,
+    };
     const errorChecker = this.ecBuildState(
       { ...(ecOpts || {}), project: ecOpts?.project || project.localPath || undefined },
       validRoots,
       resolvedScope
     );
+    const securityAudit = this.secReadState(resolvedScope);
 
     // Truthfulness guards: detect when an OLDER Optimizer assessment is being displayed while a fresh run is underway or unconfirmed
     if (optimizer?.has_campaign && project.sourceType !== "demo") {
@@ -3339,6 +5734,19 @@ export class BuilderSuiteManager {
         activity = null;
       }
     }
+    if (
+      activity?.active &&
+      activity.tool === "security-audit" &&
+      activity.kind === "launching" &&
+      securityAudit?.hasReport &&
+      securityAudit.report?.timestamp_utc
+    ) {
+      const actTs = Date.parse(activity.startedAt || activity.updatedAt || "");
+      const repTs = Date.parse(securityAudit.report.timestamp_utc);
+      if (!Number.isNaN(actTs) && !Number.isNaN(repTs) && repTs >= actTs - 5000) {
+        activity = null;
+      }
+    }
 
     // Determine sensible default screen if not explicitly forced
     let recommendedScreen = "setup-project";
@@ -3368,6 +5776,12 @@ export class BuilderSuiteManager {
       featureGatesPassed: featureBuilder.evaluation?.passed || false,
       optimizerWinsCount: (optimizer.wins || []).length,
       errorCheckerVerdict: errorChecker.state?.status?.exit_status || errorChecker.state?.status?.gate_status || null,
+      securityAuditGrade: securityAudit.supported && securityAudit.report ? securityAudit.report.overall_grade : null,
+      securityAuditScore: securityAudit.supported && securityAudit.report ? securityAudit.report.overall_score : null,
+      securityAuditOpenCriticalHigh:
+        securityAudit.supported && securityAudit.report
+          ? (securityAudit.report.summary_counts?.CRITICAL || 0) + (securityAudit.report.summary_counts?.HIGH || 0)
+          : 0,
     };
 
     return {
@@ -3387,6 +5801,7 @@ export class BuilderSuiteManager {
       featureBuilder,
       optimizer,
       errorChecker,
+      securityAudit,
     };
   }
 }

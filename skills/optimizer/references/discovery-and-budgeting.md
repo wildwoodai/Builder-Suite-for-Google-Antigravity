@@ -1,10 +1,11 @@
 # 3-Stage Research-Backed, Benchmark-First Discovery, Expected ROI Forecasting, Lossless Quality & Gemini Ultra Quota Budgeting
 
-Before writing a single optimization edit — and **BEFORE presenting any candidate optimization list to the user** — Builder Suite **2. Optimizer** follows a **3-Stage Research-Backed, Benchmark-First Flow** inside the native **Builder Suite MCP App (`open_builder_suite`)**:
+Before writing a single optimization edit — and **BEFORE running discovery or presenting any candidate optimization list to the user** — Builder Suite **2. Optimizer** follows a **Goals-First, Research-Backed, Benchmark-First Flow** inside the native **Builder Suite MCP App (`open_builder_suite`)**:
+0. **Phase 00-Pre (Optimization Goals, Trade-Offs & Cloud Usage Baselines — BEFORE Discovery):** Confirm the user's criteria (`performance`, `efficiency`, `cost`) and tie-breaker (`tradeoffPriority`) on **`1. Goals`** (`subview: "criteria"`, saved via `opt_save_criteria`). When **`Lower Costs`** is selected, advance to **`2. Cloud`** (`subview: "cloud"`, powered by `opt_detect_cloud_providers` / `opt_save_cloud_baselines`) to inspect signed-in cloud providers and pull real read-only usage baselines (`baselineMode: "live-cloud"`) or explicitly agree to modeled code/pricing estimates (`baselineMode: "estimates-only"`).
 1. **Stage 1 (Phase 00A → 00B → 00C — Deep Codebase Study, Mandatory Deep External Research & Scope Selection):**
-   - **Phase 00A (Exhaustive Codebase Study):** Study the entire scoped codebase, runtime configs, dependencies, build/compiler flags, memory/GPU/I/O hot paths, and external SDK/API clients across all 3 lenses (`codebase`, `internal-resource`, `external-provider`).
+   - **Phase 00A (Exhaustive Codebase Study):** Study the entire scoped codebase, runtime configs, dependencies, build/compiler flags, memory/GPU/I/O hot paths, and external SDK/API clients across all 3 lenses (`codebase`, `internal-resource`, `external-provider`), tailored to the confirmed `optimization_criteria`.
    - **Phase 00B (Mandatory Very Deep External Research):** After finishing the codebase study, run deep multi-source external research (`search_web`, official platform/runtime/compiler docs, papers, engineering benchmarks, release notes, and provider caching/pricing docs — using parallel read-only `research` subagents with `Model: "inherit"` on large stacks) specifically tailored to the bottlenecks and versions discovered in Phase 00A. Persist the complete survey & cited findings via **`dd_campaign.py record-research`**.
-   - **Phase 00C (Evidence-Backed Target Menu):** Call **`dd_campaign.py record-discovery`** (mechanically gated on `research_dossier.json` and valid `research_refs` + `researched_mechanisms` per item!). Present *everything worthwhile, researched, and benchmarkable* inside **2. Optimizer → Targets** with the collapsible Research Dossier right above the targets. **Do NOT ask for budget/RL confirmation yet!** The user inspects the research & checks which options to benchmark, then clicks **`Run Baselines & Forecast ROI →`** — saving `benchmark_scope.json` AND immediately messaging the active Antigravity thread via `app.sendMessage()`.
+   - **Phase 00C (Evidence-Backed Target Menu):** Call **`dd_campaign.py record-discovery`** (mechanically gated on `research_dossier.json` and valid `research_refs` + `researched_mechanisms` per item, with `criteria_impacts` and explicit `tradeoff_options` wherever selected criteria oppose each other!). Present *everything worthwhile, researched, and benchmarkable* inside **2. Optimizer → Targets** with the collapsible Research Dossier right above the targets. **Do NOT ask for budget/RL confirmation yet!** The user inspects the research, picks any per-target trade-offs, checks which options to benchmark, and clicks **`Run Baselines & Forecast ROI →`** — saving `benchmark_scope.json` (including `perTargetTradeoffs`) AND immediately messaging the active Antigravity thread via `app.sendMessage()`.
 2. **Stage 2 (Phase 0 & 0.5 — Measure Baselines & Forecast Expected ROI):** Run untouched $x_0$ baselines (`≥ 4×` repeats for `< 30s` evals so `df ≥ 3` avoids `15.95×` noise-floor blowup) ONLY on the user's selected options, stream `dd_campaign.py baseline-progress` + `bs_update_progress`, compute honest per-project expected ROI forecasts (`--project-forecasts`, explicitly flagging low-ROI items to skip) + Modest vs. Ambitious goals via `dd_campaign.py set-goals`, and refresh `open_builder_suite({ screen: "optimizer", subview: "roi" })`.
 3. **Stage 3 (Phase 0.75 — Review ROI, Set Budget & Launch RL):** ONLY AFTER seeing real measured baselines and expected ROI does the user choose their Modest/Ambitious/Custom goal, optionally tune per-project Time Budgets (`0.25h` steps), Neon Worker sliders, Hard Caps, Lossless Quality policy, and Assembly opt-in on Budget Tuning, and click **`Confirm Budget & Launch Optimizer →`** — saving `user_selection.json` AND immediately notifying the active Antigravity thread via `app.sendMessage()`.
 
@@ -17,6 +18,112 @@ Before writing a single optimization edit — and **BEFORE presenting any candid
 - This skill runs **exclusively on Gemini 4 Neon** (passing `Model: "inherit"` on every subagent/teamwork invocation so all workers, orchestrators, critics, evaluators, and auditors inherit the active Gemini 4 Neon model & effort level).
 - **Never** downgrade workers to Flash, Hydrogen, Lite, or any other model tier.
 - If the active session is not currently on Gemini 4 Neon, inform the user to switch to **Gemini 4 Neon** before starting optimization.
+
+---
+
+## 1.5. Phase 00-Pre — Optimization Criteria, Honest Trade-Offs & Cloud Usage Baselines
+
+Never start Phase 00A/00B discovery or invent benchmark metrics before `optimization_criteria` is confirmed via `opt_save_criteria` (and mirrored into the campaign via `dd_campaign.py record-criteria --campaign-dir "$CAMPAIGN_DIR" --goals <csv> --tradeoff-priority <priority>`).
+
+### Tailoring Phase 00A/00B Lenses to Confirmed `optimization_criteria`
+
+| Confirmed Criterion | Primary Discovery Lenses | Primary Benchmark Metrics & Phase 00B Research Focus |
+|---|---|---|
+| **`performance`** *(Improve Speed)* | `codebase` (primary), `internal-resource` | Latency (`p50`/`p95`/`p99` ms), cold start, LCP/INP, throughput (`ops/s`), frame pacing/FPS; research SOTA lossless algorithms, SIMD/GPU offload, concurrency, zero-copy pipelines, compiler/JIT flags. |
+| **`efficiency`** *(Less Hardware)* | `internal-resource` (primary), `codebase` | Peak & steady-state RAM/VRAM MB, CPU utilization/wattage, battery/thermal draw, disk read/write amplification, binary/bundle KB, thread/pool footprint; research compact layouts (SoA/arenas), streaming I/O, backpressure, idle eviction. |
+| **`cost`** *(Lower Cloud Bills)* | `external-provider` (primary), `internal-resource` | Metered \$ per 1k requests/jobs or projected \$/month across cloud compute, DB reads/writes, storage egress, and AI/API tokens (with **same or better** service & quality); research prompt/context caching, batch APIs, deduplication, query/egress elimination, zero-egress tiers, right-sized serverless/caching. |
+
+- **When 2 or all 3 criteria are checked (Honest Trade-Off Rule):**
+  - **You can usually maximize 1 criterion — sometimes 2 — at once.** Never pretend an optimization is a "free win" across all 3 when it trades one against another (e.g., always-warm replicas or larger RAM caches speed up responses while raising monthly cloud bills or memory footprint; request batching or heavier compression cuts bills while adding tail latency).
+  - Always check `tradeoffPriority`:
+    - `pareto-choose` *(Recommended)*: Present explicit side-by-side `tradeoff_options` on conflicting targets so the user picks Option A vs. Option B case-by-case.
+    - `performance` / `efficiency` / `cost`: Favor that winning criterion on ties, while still surfacing explicit `tradeoff_options` whenever a high-impact alternative exists in the opposite direction.
+  - Record per-target `criteria_impacts` and `tradeoff_options` in `dd_campaign.py record-discovery`, and propagate the user's `perTargetTradeoffs` into `dd_campaign.py set-goals` (`criteria_impacts`, `tradeoff_note`, and `--tradeoff-summary`).
+
+### Concrete `record-discovery` JSON Example (`criteria_impacts` & `tradeoff_options`)
+
+```json
+{
+  "id": "api_inference_tier",
+  "title": "Document Enrichment Pipeline — Caching, Batching & Provisioning",
+  "category": "external-provider",
+  "benchmarkable": true,
+  "benchmark_metric": "cost_usd_per_1k_docs_and_p95_ms",
+  "benchmark_unit": "USD/1k docs & ms",
+  "benchmark_direction": "lower_is_better",
+  "benchmark_summary": "Measures metered API + cloud compute USD per 1,000 documents alongside end-to-end p95 response latency (ms) on a fixed 200-document fixture asserting byte-identical structured JSON outputs.",
+  "researched_mechanisms": [
+    "Content-hash deduplication + provider prompt/context caching for shared system prefixes",
+    "Async micro-batching on provider batch endpoint vs. always-warm low-latency pool"
+  ],
+  "research_refs": ["res_provider_caching_01"],
+  "criteria_impacts": {
+    "performance": "tradeoff",
+    "efficiency": "improves",
+    "cost": "improves"
+  },
+  "tradeoff_summary": "Batching + scale-to-zero cuts monthly cloud & API bills by ~55%, whereas keeping warm workers + synchronous calls cuts p95 latency by ~45% at higher monthly spend.",
+  "tradeoff_options": [
+    {
+      "id": "opt_lower_bill",
+      "label": "Option A · Lower Cloud Bill",
+      "favors": "cost",
+      "gains": "Cuts metered API + compute spend ~55% via prompt caching, batch endpoint, and scale-to-zero workers with identical output quality.",
+      "tradeoff": "Adds ~400–900 ms cold/batch wait time on uncached requests."
+    },
+    {
+      "id": "opt_faster_speed",
+      "label": "Option B · Faster Speed",
+      "favors": "performance",
+      "gains": "Cuts p95 latency ~45% via warm worker instances, in-memory prefix cache, and parallel fan-out.",
+      "tradeoff": "Keeps warm-instance billing active (+~$90/mo vs. Option A) and increases steady-state RAM."
+    }
+  ]
+}
+```
+*(Schema constraints enforced by `dd_campaign.py`: `criteria_impacts` keys must be in `{"performance", "efficiency", "cost"}` and values in `{"improves", "neutral", "tradeoff"}`; each entry in `tradeoff_options` requires unique non-empty `id`, `label`, `favors` in `{"performance", "efficiency", "cost", "balanced"}`, `gains`, and `tradeoff`.)*
+
+### Safe, Read-Only Cloud Usage Baseline Commands & Zero-Secret Hygiene
+
+When **`Lower Costs`** is selected and `baselineMode === "live-cloud"`:
+1. **Check connected Antigravity plugins first:** Call `list_plugin_accounts` to see which cloud/SaaS providers are already authenticated via Plugins Manager OAuth (e.g., Cloudflare, Stripe, Google Cloud).
+2. **Inspect project providers via `opt_detect_cloud_providers`**, then run ONLY official **read-only** CLI queries for signed-in providers to gather real 30-day usage & spend telemetry before proposing cost benchmarks:
+   - **GCP / Firebase (Cloud Billing, BigQuery, Firestore, Cloud Storage):**
+     ```bash
+     gcloud auth list --filter=status:ACTIVE --format="value(account)"
+     gcloud config get-value project
+     gcloud beta billing projects describe "<PROJECT_ID>" --format="yaml(billingAccountName,billingEnabled)"
+     # If BigQuery Billing Export is configured (read-only query on user's export table):
+     bq query --use_legacy_sql=false --nouse_cache \
+       'SELECT service.description, ROUND(SUM(cost), 2) AS usd_30d FROM `<PROJECT_ID>.<BILLING_DATASET>.gcp_billing_export_v1_*` WHERE usage_start_time >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 30 DAY) GROUP BY 1 ORDER BY 2 DESC LIMIT 15'
+     # Read-only service usage metrics (e.g. Firestore reads, Storage egress, Cloud Run requests):
+     gcloud monitoring time-series list --project="<PROJECT_ID>" --filter='metric.type="firestore.googleapis.com/document/read_count"' --interval-start-time="<ISO8601_30D_AGO>" --format=json
+     ```
+   - **Cloudflare (Workers, R2, D1, KV):**
+     ```bash
+     wrangler whoami
+     # For Workers/R2/D1 analytics & request volumes, prefer the connected Cloudflare MCP plugin (if signed in via list_plugin_accounts) or read-only Wrangler inspection (`wrangler deployments list`, `wrangler d1 info <DB>`).
+     ```
+   - **AWS (Cost Explorer & STS):**
+     ```bash
+     aws sts get-caller-identity --output json
+     aws ce get-cost-and-usage \
+       --time-period Start=YYYY-MM-DD,End=YYYY-MM-DD \
+       --granularity MONTHLY \
+       --metrics UnblendedCost UsageQuantity \
+       --group-by Type=DIMENSION,Key=SERVICE
+     ```
+   - **Vercel / Supabase / Metered AI & SaaS APIs (OpenAI, Anthropic, Gemini API, Stripe, etc.):**
+     ```bash
+     vercel whoami && vercel ls --limit 10
+     supabase projects list
+     # For metered AI/SaaS APIs without a read-only billing CLI, combine codebase call-site/token-volume instrumentation + published per-token/per-call pricing + user-entered monthly spend notes from `2. Cloud`.
+     ```
+3. **If a provider is NOT signed in:** Never bypass auth or read credential files. Guide the user cleanly through the official login flow (`gcloud auth login`, `aws sso login`, `wrangler login`, `vercel login`, `supabase login`, or Plugins Manager OAuth), then re-verify with `opt_detect_cloud_providers`.
+4. **If `baselineMode === "estimates-only"`:** Compute cost baselines transparently from code call counts + published provider pricing + user monthly spend notes from `opt_save_cloud_baselines`, and state explicitly in Targets & ROI that dollar figures are **modeled estimates** rather than live invoice telemetry.
+5. **Strict Zero-Secret Hygiene:**
+   - **NEVER** read `.env`, `.env.local`, service-account JSON keys, `~/.aws/credentials`, or OAuth tokens to pull billing data.
+   - **NEVER** print, log, or persist API keys, bearer tokens, cookies, full account secrets, or raw credentials into `cloud_baselines.json`, `MEMORY.md`, or chat replies. Record only safe public labels (e.g., masked AWS account `****1234`, GCP project ID, service names, aggregate counts, and monthly USD totals).
 
 ---
 
@@ -148,9 +255,11 @@ open_builder_suite({
 
 *(Optional standalone browser fallback only when running outside an MCP App host: `PYTHONDONTWRITEBYTECODE=1 python3 "$HOME/.gemini/config/plugins/builder-suite/engines/optimizer/pm_server.py" --campaign-dir "$CAMPAIGN_DIR" --port 0`.)*
 
-- **5-Subview Workflow, Deep Research Dossier & Two-Way Thread Messaging:**
-  - **Targets (`subview: "targets"`):** Displays the **Phase 00A/00B Deep Codebase Survey & Research Dossier** (files scanned, subsystems mapped, dependencies audited, expandable researched techniques with cited URLs, and rejected ideas) right above the selectable benchmarkable targets (each showing its linked researched mechanisms). Zero budget slider clutter; user checks which targets to benchmark and clicks **`Run Baselines & Forecast ROI →`**, saving `benchmark_scope.json` and messaging the active thread directly!
-  - **ROI & Goals (`subview: "roi"`):** Streams live **`Running Untouched 4× Clean-Room Baselines…`** progress, then renders the **Measured Baselines & Expected Lossless ROI Table** + Modest vs. Ambitious Goal cards + optional Assembly-Level Optimization Explainer (compiled native executables only — never web JS/TS — OFF by default).
+- **Multi-Screen Goals-First Workflow, Deep Research Dossier & Two-Way Thread Messaging:**
+  - **1. Goals (`subview: "criteria"`):** Clean, dedicated outset screen where the user picks 1, 2, or all 3 optimization criteria (**Improve Performance**, **Improve Efficiency**, **Lower Costs**), sees the honest multi-goal trade-off warning when criteria conflict, chooses `tradeoffPriority` (`pareto-choose`, `performance`, `efficiency`, `cost`), and adds optional guardrails (`opt_save_criteria`).
+  - **2. Cloud (`subview: "cloud"` — shown when `Lower Costs` is checked):** Dedicated cloud provider screen showing auto-detected services, live CLI/plugin sign-in status (`opt_detect_cloud_providers`), guided official sign-in actions, monthly spend/usage notes, and `live-cloud` vs. `estimates-only` baseline selection (`opt_save_cloud_baselines`).
+  - **Targets (`subview: "targets"`):** Displays the active Goals & Cloud strip + **Phase 00A/00B Deep Codebase Survey & Research Dossier** (files scanned, subsystems mapped, dependencies audited, expandable researched techniques with cited URLs, and rejected ideas) right above the selectable benchmarkable targets — including `criteria_impacts` pills and interactive **Choose Your Trade-Off** (`Option A` vs. `Option B`) pickers on conflicting targets. Zero budget slider clutter; user checks which targets to benchmark and clicks **`Run Baselines & Forecast ROI →`**, saving `benchmark_scope.json` (with `perTargetTradeoffs`) and messaging the active thread directly!
+  - **ROI & Goals (`subview: "roi"`):** Streams live **`Running Untouched 4× Clean-Room Baselines…`** progress, then renders the **Measured Baselines & Expected Lossless ROI Table** (with `criteria_impacts` & `tradeoff_note`) + Modest vs. Ambitious Goal cards + optional Assembly-Level Optimization Explainer (compiled native executables only — never web JS/TS — OFF by default).
   - **Budget Tuning (`subview: "budget"`):** Optional fine-tuning of per-target `0.25h` Time Budgets, `1–8` Neon Worker counts, Hard Caps (`Max Wall-Clock Hours`, `Max Weekly Ultra Quota %`), and lossless quality policy.
   - **Live Benchmarks (`subview: "benchmarks"`):** Active Goal Progress Banner, KPI cards, clean-room SVG trajectory chart, Co-Discovered Yardsticks (`Eq. 1 Kendall's τ`), Bandit Directives, and the Regression-Repair Loop tracker.
   - **Wins & Thread (`subview: "wins"`):** Live Thread Steering box (persists directly to `MEMORY.md` AND calls `app.sendMessage()`), documented lossless optimization cards (`dd_campaign.py document-win`), and confirmed `LESSONS.md`.

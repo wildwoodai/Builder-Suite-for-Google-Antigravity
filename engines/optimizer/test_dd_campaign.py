@@ -893,6 +893,265 @@ class TestEndToEndCLIAndRepairLoop(unittest.TestCase):
                 if plat == "web":
                     self.assertIsNone(cat.get("assembly_addon"))
 
+    def test_discovery_criteria_impacts_and_tradeoff_options_validation_and_preservation(self) -> None:
+        base_item = {
+            "id": "api_batching",
+            "category": "external-provider",
+            "title": "Cloud API Batching & Warm Cache",
+            "benchmark_metric": "api_cost_per_1k_usd",
+            "benchmark_unit": "USD/1k",
+            "direction": "minimize",
+            "benchmark_summary": "Billable API spend and p95 latency across 1,000 production replay requests.",
+            "researched_mechanisms": ["Dynamic request coalescing + cached system prompt"],
+            "research_refs": ["res_primary"],
+            "estimated_hours": 1.5,
+            "may_affect_output_quality": False,
+        }
+
+        # 1. Valid criteria_impacts + tradeoff_options (cost_first vs speed_first) + tradeoff_summary accepted & normalized
+        valid_item = {
+            **base_item,
+            "criteria_impacts": {
+                "Performance": " Tradeoff ",
+                "efficiency": "IMPROVES",
+                "cost": "improves",
+            },
+            "tradeoff_summary": "Batching slashes cloud API bills by ~45% at the expense of +110ms p95 wait time.",
+            "tradeoff_options": [
+                {
+                    "id": "cost_first",
+                    "label": "Option A · Lower Cloud Bill",
+                    "favors": "Cost",
+                    "gains": "-45% monthly cloud API bill",
+                    "tradeoff": "+110ms p95 latency during batch window",
+                },
+                {
+                    "id": "speed_first",
+                    "label": "Option B · Faster Speed",
+                    "favors": "performance",
+                    "gains": "-50% p95 latency via warm concurrent fan-out",
+                    "tradeoff": "+20% cloud API bill compared to Option A",
+                },
+            ],
+        }
+        ok, errs, norm = dd.validate_discovery_items([valid_item], valid_research_ids=["res_primary"])
+        self.assertTrue(ok, errs)
+        self.assertEqual(len(norm), 1)
+        self.assertEqual(
+            norm[0]["criteria_impacts"],
+            {"performance": "tradeoff", "efficiency": "improves", "cost": "improves"},
+        )
+        self.assertEqual(
+            norm[0]["tradeoff_summary"],
+            "Batching slashes cloud API bills by ~45% at the expense of +110ms p95 wait time.",
+        )
+        self.assertEqual([o["id"] for o in norm[0]["tradeoff_options"]], ["cost_first", "speed_first"])
+        self.assertEqual(norm[0]["tradeoff_options"][0]["favors"], "cost")
+        self.assertEqual(norm[0]["tradeoff_options"][1]["favors"], "performance")
+
+        # 2. Backwards compatibility: items omitting criteria_impacts / tradeoff_options / tradeoff_summary pass unchanged
+        ok_legacy, errs_legacy, norm_legacy = dd.validate_discovery_items([base_item], valid_research_ids=["res_primary"])
+        self.assertTrue(ok_legacy, errs_legacy)
+        self.assertNotIn("criteria_impacts", norm_legacy[0])
+        self.assertNotIn("tradeoff_options", norm_legacy[0])
+        self.assertNotIn("tradeoff_summary", norm_legacy[0])
+
+        # 3. Invalid criteria_impacts key, invalid value, and non-dict rejected
+        for bad_impacts, expected_substr in [
+            ({"speed": "improves"}, "invalid key"),
+            ({"performance": "much_faster"}, "invalid value"),
+            ({"cost": True}, "invalid value"),
+            (["performance"], "must be a JSON object"),
+        ]:
+            ok_bad, errs_bad, _ = dd.validate_discovery_items([{**base_item, "criteria_impacts": bad_impacts}])
+            self.assertFalse(ok_bad, f"Expected failure for criteria_impacts={bad_impacts!r}")
+            self.assertTrue(any(expected_substr in e for e in errs_bad), errs_bad)
+
+        # 4. Malformed tradeoff_options & duplicate option IDs rejected
+        bad_tradeoff_cases = [
+            ("not-a-list", "must be a list"),
+            (["not-an-object"], "must be an object"),
+            (
+                [{"id": "", "label": "Opt A", "favors": "cost", "gains": "cheaper", "tradeoff": "slower"}],
+                "missing non-empty string 'id'",
+            ),
+            (
+                [{"id": "opt_a", "label": "Opt A", "favors": "magic", "gains": "cheaper", "tradeoff": "slower"}],
+                "invalid favors",
+            ),
+            (
+                [{"id": "opt_a", "label": "Opt A", "favors": "balanced", "gains": "", "tradeoff": "slower"}],
+                "missing non-empty string 'gains'",
+            ),
+            (
+                [{"id": "opt_a", "label": "Opt A", "favors": "efficiency", "gains": "less RAM", "tradeoff": ""}],
+                "missing non-empty string 'tradeoff'",
+            ),
+            (
+                [
+                    {"id": "dup_opt", "label": "A", "favors": "cost", "gains": "g1", "tradeoff": "t1"},
+                    {"id": "dup_opt", "label": "B", "favors": "performance", "gains": "g2", "tradeoff": "t2"},
+                ],
+                "duplicate option id 'dup_opt'",
+            ),
+        ]
+        for bad_opts, expected_substr in bad_tradeoff_cases:
+            ok_bad, errs_bad, _ = dd.validate_discovery_items([{**base_item, "tradeoff_options": bad_opts}])
+            self.assertFalse(ok_bad, f"Expected failure for tradeoff_options={bad_opts!r}")
+            self.assertTrue(any(expected_substr in e for e in errs_bad), errs_bad)
+
+        ok_bad_sum, errs_bad_sum, _ = dd.validate_discovery_items([{**base_item, "tradeoff_summary": 123}])
+        self.assertFalse(ok_bad_sum)
+        self.assertTrue(any("tradeoff_summary must be a string" in e for e in errs_bad_sum), errs_bad_sum)
+
+        # 5. End-to-end preservation through cmd_record_discovery & cmd_set_goals & cmd_schema
+        with tempfile.TemporaryDirectory() as tmp:
+            cdir = Path(tmp) / ".duodiscover"
+            self._record_sample_research(cdir, ["api_batching"])
+            rd = self._run_cli("record-discovery", "--campaign-dir", str(cdir), "--items", json.dumps([valid_item]))
+            self.assertEqual(rd.returncode, 0, rd.stderr)
+            catalog = json.loads(rd.stdout)
+            saved_item = catalog["items"][0]
+            self.assertEqual(
+                saved_item["criteria_impacts"],
+                {"performance": "tradeoff", "efficiency": "improves", "cost": "improves"},
+            )
+            self.assertEqual([o["id"] for o in saved_item["tradeoff_options"]], ["cost_first", "speed_first"])
+            self.assertEqual(saved_item["tradeoff_summary"], valid_item["tradeoff_summary"])
+
+            # set-goals preserves project_forecasts criteria_impacts + tradeoff_note and --tradeoff-summary
+            pf = [{
+                "id": "api_batching",
+                "title": "Cloud API Batching & Warm Cache",
+                "baseline_display": "$1.40 / 1k req",
+                "modest_display": "$0.95 / 1k req (-32%)",
+                "ambitious_display": "$0.72 / 1k req (-49%)",
+                "expected_gain_summary": "High ROI cost savings with bounded batch window.",
+                "roi_verdict": "high",
+                "recommended_action": "Include (1.5h)",
+                "modest_hours": 1.0,
+                "ambitious_hours": 1.5,
+                "fleet_size": 2,
+                "criteria_impacts": {"performance": "tradeoff", "efficiency": "improves", "cost": "improves"},
+                "tradeoff_note": "Batching saves ~$180/mo while adding ~110ms cold-path latency.",
+            }]
+            sg = self._run_cli(
+                "set-goals", "--campaign-dir", str(cdir),
+                "--metric-name", "api_cost_per_1k_usd", "--unit", "USD/1k", "--direction", "minimize",
+                "--baseline-value", "1.40", "--modest-target", "0.95", "--modest-hours", "1.0",
+                "--modest-rationale", "Prompt caching + dedup",
+                "--ambitious-target", "0.72", "--ambitious-hours", "1.5",
+                "--ambitious-rationale", "Request coalescing + batch endpoints",
+                "--project-forecasts", json.dumps(pf),
+                "--tradeoff-summary", "Prioritizing lower cloud bills with <150ms latency guardrail.",
+            )
+            self.assertEqual(sg.returncode, 0, sg.stderr)
+            goals_out = json.loads(sg.stdout)
+            self.assertEqual(
+                goals_out["tradeoff_summary"],
+                "Prioritizing lower cloud bills with <150ms latency guardrail.",
+            )
+            self.assertEqual(
+                goals_out["project_forecasts"][0]["criteria_impacts"],
+                {"performance": "tradeoff", "efficiency": "improves", "cost": "improves"},
+            )
+            self.assertEqual(
+                goals_out["project_forecasts"][0]["tradeoff_note"],
+                "Batching saves ~$180/mo while adding ~110ms cold-path latency.",
+            )
+
+            # Invalid criteria_impacts in set-goals --project-forecasts is rejected cleanly
+            bad_pf = [{**pf[0], "criteria_impacts": {"cost": "invalid_val"}}]
+            sg_bad = self._run_cli(
+                "set-goals", "--campaign-dir", str(cdir),
+                "--metric-name", "api_cost_per_1k_usd", "--unit", "USD/1k", "--direction", "minimize",
+                "--baseline-value", "1.40", "--modest-target", "0.95", "--modest-hours", "1.0",
+                "--modest-rationale", "r1",
+                "--ambitious-target", "0.72", "--ambitious-hours", "1.5",
+                "--ambitious-rationale", "r2",
+                "--project-forecasts", json.dumps(bad_pf),
+            )
+            self.assertEqual(sg_bad.returncode, 2)
+
+            # schema documents criteria_impacts, tradeoff_options, and tradeoff_note
+            sc_disc = json.loads(self._run_cli("schema", "record-discovery").stdout)
+            item_schema = sc_disc["record-discovery"]["--items"][0]
+            self.assertIn("criteria_impacts", item_schema)
+            self.assertIn("tradeoff_options", item_schema)
+            self.assertIn("tradeoff_summary", item_schema)
+
+            sc_goals = json.loads(self._run_cli("schema", "set-goals").stdout)
+            pf_schema = sc_goals["set-goals"]["--project-forecasts"][0]
+            self.assertIn("criteria_impacts", pf_schema)
+            self.assertIn("tradeoff_note", pf_schema)
+            self.assertIn("--tradeoff-summary", sc_goals["set-goals"])
+
+    def test_record_criteria_cli_and_pm_server_build_state_exposure(self) -> None:
+        import pm_server as pm
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cdir = Path(tmp) / ".duodiscover"
+
+            # Before saving criteria or cloud baselines, build_state returns None for both
+            empty_state = pm.build_state(cdir)
+            self.assertIsNone(empty_state["optimization_criteria"])
+            self.assertIsNone(empty_state["cloud_baselines"])
+
+            # Reject invalid / empty criteria
+            rc_bad = self._run_cli("record-criteria", "--campaign-dir", str(cdir), "--goals", "performance,bogus")
+            self.assertEqual(rc_bad.returncode, 2)
+            rc_all_false = self._run_cli(
+                "record-criteria", "--campaign-dir", str(cdir),
+                "--goals", json.dumps({"performance": False, "efficiency": False, "cost": False}),
+            )
+            self.assertEqual(rc_all_false.returncode, 2)
+
+            # Valid CSV --goals persists optimization_criteria.json
+            rc_csv = self._run_cli(
+                "record-criteria", "--campaign-dir", str(cdir),
+                "--goals", "performance,cost",
+                "--tradeoff-priority", "pareto-choose",
+                "--notes", "Keep p95 latency under 200ms while lowering monthly cloud bill.",
+                "--per-target-tradeoffs", json.dumps({"api_batching": "cost_first"}),
+            )
+            self.assertEqual(rc_csv.returncode, 0, rc_csv.stderr)
+            crit_out = json.loads(rc_csv.stdout)
+            self.assertTrue((cdir / "optimization_criteria.json").exists())
+            self.assertTrue(crit_out["confirmed"])
+            self.assertEqual(crit_out["goals"], {"performance": True, "efficiency": False, "cost": True})
+            self.assertEqual(crit_out["selected_goals"], ["performance", "cost"])
+            self.assertEqual(crit_out["tradeoffPriority"], "pareto-choose")
+            self.assertEqual(crit_out["tradeoff_priority"], "pareto-choose")
+            self.assertEqual(crit_out["perTargetTradeoffs"], {"api_batching": "cost_first"})
+
+            # Also verify JSON object --goals works
+            rc_json = self._run_cli(
+                "record-criteria", "--campaign-dir", str(cdir),
+                "--goals", json.dumps({"performance": True, "efficiency": True, "cost": True}),
+                "--tradeoff-priority", "cost",
+                "--notes", "Prefer cost savings on tie.",
+            )
+            self.assertEqual(rc_json.returncode, 0, rc_json.stderr)
+            crit_json = json.loads(rc_json.stdout)
+            self.assertEqual(crit_json["goals"], {"performance": True, "efficiency": True, "cost": True})
+            self.assertEqual(crit_json["tradeoff_priority"], "cost")
+
+            # Persist cloud_baselines.json and verify pm_server.build_state surfaces both cleanly
+            cloud_doc = {
+                "confirmed": True,
+                "baselineMode": "signed-in",
+                "providers": [
+                    {"id": "gcp", "name": "Google Cloud", "status": "signed-in", "monthlySpendUsd": 420}
+                ],
+            }
+            dd.save_json(dd.campaign_paths(cdir)["cloud_baselines"], cloud_doc)
+
+            state = pm.build_state(cdir)
+            self.assertEqual(state["optimization_criteria"]["goals"], {"performance": True, "efficiency": True, "cost": True})
+            self.assertEqual(state["optimization_criteria"]["tradeoffPriority"], "cost")
+            self.assertEqual(state["optimization_criteria"]["notes"], "Prefer cost savings on tie.")
+            self.assertEqual(state["cloud_baselines"], cloud_doc)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

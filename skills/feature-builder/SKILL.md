@@ -53,8 +53,14 @@ Treat every user request as a **scored acceptance benchmark** across **any platf
    - Read [references/PM-VERIFICATION-PLAYBOOK.md](./references/PM-VERIFICATION-PLAYBOOK.md).
    - Rebuild/restart the real app, server, or CLI; exercise every `REQ-XX` interactively (or end-to-end with realistic inputs); capture fresh **AFTER screenshots** (for UI) or raw runtime output/JSON evidence (for Backend/CLI), compare BEFORE vs AFTER, and log via `fb_record_check`.
    - If ANY item is `FAIL` or `PARTIAL`, diagnose root cause, fix, rebuild, re-capture, and re-verify until 100% of `REQ-XX` pass.
-6. **Phase 6 · UI / Output-Contract Drift (G5), Feature Regression (G6) & Hard Gate Sign-Off:**
+6. **Phase 6 · UI / Output-Contract Drift (G5), Feature Regression (G6), Layer 2 Security Pre-Check & Hard Gate Sign-Off:**
    - Record `fb_record_regression` checks for both `ui-drift` (visual/layout drift for GUI/Web apps, or unintended CLI/JSON/API output-format drift for Backend/CLI projects) and `feature` across all baseline protected areas.
+   - **Layer 2 Deterministic SAST/SCA Pre-Check (Zero LLM Cost):** Before calling `fb_evaluate_gate`, scan all touched files deterministically to catch hardcoded secret leaks, shell injection, unsafe `eval`/`javascript:`, or path-containment bugs:
+     ```bash
+     node "$HOME/.gemini/config/plugins/builder-suite/engines/error-checker/scripts/mqa.mjs" security-scan --project "<dir>" --files "<touchedFiles>" --json
+     ```
+     Fix any `critical` or `high` findings before evaluating gates.
    - Call `fb_evaluate_gate` and verify **6/6 Gates PASS** (`0` blockers).
+   - **Lock & Learn:** Whenever Gates G4–G6 or `mqa security-scan` catch a recurring blind spot or bug class, lock in a permanent regression test, `.qa/master-qa-loop/diff-rules.json` guardrail, or concise `AGENTS.md` / `/learn` rule instead of relying on a one-off prompt tweak.
    - Refresh `open_builder_suite({ screen: "feature-builder", subview: "verified" })`.
    - If **2. Optimizer** or **3. Error Checker** is queued next in the confirmed Builder Suite workflow, hand off the exact `touchedFiles` and `protectedAreas` cleanly!

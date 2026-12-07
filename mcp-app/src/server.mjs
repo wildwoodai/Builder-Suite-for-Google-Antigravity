@@ -10,6 +10,7 @@
  *   1. Feature Builder — 6-gate prompt adherence & live verification (`fb_*`)
  *   2. Optimizer — Gemini 4 Neon DuoDiscover RL optimization (`opt_*`)
  *   3. Error Checker — Anti-self-grading 4-pillar QA & guarded fix loop (`ec_*`)
+ *   4. Security Audit — Web Apps Only strictly defensive OWASP 2025 / ASVS 5.0 audit (`sec_*`)
  */
 
 import fs from "node:fs";
@@ -29,9 +30,13 @@ import { fileUriToPath, pickFolderNative } from "./project-detector.mjs";
 import {
   BuilderSuiteManager,
   REQUIRED_OPTIMIZER_MODEL,
+  canonicalPath,
   estimateSelectionTotals,
   loadEngines,
+  sameCanonicalPath,
   utcNow,
+  writeJsonAtomic,
+  writeTextAtomic,
 } from "./suite-state.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
@@ -105,6 +110,16 @@ function boundPayloadForTrajectory(payload) {
   if (copy.optimizer?.memory_md && copy.optimizer.memory_md.length > 4000) {
     copy.optimizer.memory_md = copy.optimizer.memory_md.slice(0, 4000) + "\n…[truncated]";
   }
+  if (Buffer.byteLength(JSON.stringify(copy), "utf8") > MAX_TRAJECTORY_BYTES && copy.securityAudit?.report) {
+    if (Array.isArray(copy.securityAudit.report.access_points) && copy.securityAudit.report.access_points.length > 120) {
+      copy.securityAudit.report.access_points = copy.securityAudit.report.access_points.slice(0, 120);
+      copy.securityAudit.truncated = true;
+    }
+    if (Array.isArray(copy.securityAudit.report.findings) && copy.securityAudit.report.findings.length > 150) {
+      copy.securityAudit.report.findings = copy.securityAudit.report.findings.slice(0, 150);
+      copy.securityAudit.truncated = true;
+    }
+  }
   return copy;
 }
 
@@ -117,14 +132,20 @@ function summarizeSuite(payload, prefix = "") {
   }
   const projDesc = `${p.projectName} (${p.platformLabel}${p.confirmed ? " · Confirmed" : " · Awaiting Confirmation"})`;
   if (!wf?.confirmed) {
-    return `${head}Builder Suite — ${projDesc}. Ready for tool selection (1. Feature Builder, 2. Optimizer, 3. Error Checker).`;
+    const toolList =
+      p.platform === "web"
+        ? "1. Feature Builder, 2. Optimizer, 3. Error Checker, 4. Security Audit (Web Apps Only)"
+        : "1. Feature Builder, 2. Optimizer, 3. Error Checker";
+    return `${head}Builder Suite — ${projDesc}. Ready for tool selection (${toolList}).`;
   }
   const names = wf.order.map((id) =>
     id === "feature-builder"
       ? "1. Feature Builder"
       : id === "optimizer"
         ? `2. Optimizer (${wf.optimizerScope})`
-        : `3. Error Checker (${wf.errorCheckerScope})`
+        : id === "error-checker"
+          ? `3. Error Checker (${wf.errorCheckerScope})`
+          : `4. Security Audit (${wf.securityAuditScope || "repo-only"})`
   );
   return `${head}Builder Suite — ${projDesc} · Active pipeline: ${names.join(" -> ")}.`;
 }
@@ -144,6 +165,16 @@ function slugify(str) {
       .replace(/^-+|-+$/g, "")
       .slice(0, 36) || "contract"
   );
+}
+
+function assertNotSymlink(filePath) {
+  try {
+    if (fs.lstatSync(filePath).isSymbolicLink()) {
+      throw new Error(`Forbidden: refusing to write through symlink: ${filePath}`);
+    }
+  } catch (err) {
+    if (err && err.code !== "ENOENT") throw err;
+  }
 }
 
 async function main() {
@@ -169,7 +200,7 @@ async function main() {
     APP_URI,
     {
       description:
-        "Wildwood Design System v2027.4 unified interactive MCP App for Builder Suite (Project/Platform Detection -> 1. Feature Builder -> 2. Optimizer -> 3. Error Checker)",
+        "Wildwood Design System v2027.4 unified interactive MCP App for Builder Suite (Project/Platform Detection -> 1. Feature Builder -> 2. Optimizer -> 3. Error Checker -> 4. Security Audit [Web Apps Only])",
       _meta: { ui: { prefersBorder: false } },
     },
     async () => {
@@ -232,16 +263,18 @@ async function main() {
     {
       title: "Builder Suite",
       description:
-        "Open or live-refresh the unified Builder Suite MCP App in Antigravity's Side Pane (or Global Sidebar). Automatically inspects attached workspace roots or a supplied folder/GitHub URL to detect the project and platform, walks the user through confirming the project/platform and choosing any combination of 1. Feature Builder, 2. Optimizer, and 3. Error Checker (with Task-Area vs. Entire-App scope), and live-renders all 3 workspaces.",
+        "Open or live-refresh the unified Builder Suite MCP App in Antigravity's Side Pane (or Global Sidebar). Automatically inspects attached workspace roots or a supplied folder/GitHub URL to detect the project and platform, walks the user through confirming the project/platform and choosing any combination of 1. Feature Builder, 2. Optimizer, 3. Error Checker, and 4. Security Audit (Web Apps Only), and live-renders all workspaces.",
       inputSchema: {
         screen: z
-          .enum(["setup-project", "setup-tools", "feature-builder", "optimizer", "error-checker"])
+          .enum(["setup-project", "setup-tools", "feature-builder", "optimizer", "error-checker", "security-audit"])
           .optional()
           .describe("Optional top-level screen to focus."),
         subview: z
           .string()
           .optional()
-          .describe("Optional inner tab/subview within the selected tool."),
+          .describe(
+            "Optional inner tab/subview within the selected tool (Optimizer: criteria, cloud, targets, roi, tuning, benchmarks, wins; Feature Builder: board, table, gates, verified; Error Checker: overview, checklist, matrix, ledger; Security Audit [Web Apps Only]: setup, findings, surface, posture, plan)."
+          ),
         projectPath: z
           .string()
           .optional()
@@ -285,7 +318,11 @@ async function main() {
       try {
         const attachedRoots = await listAttachedRoots(server);
         const resolvedFolder = projectPath || project || "";
-        const isToolScreen = screen === "feature-builder" || screen === "optimizer" || screen === "error-checker";
+        const isToolScreen =
+          screen === "feature-builder" ||
+          screen === "optimizer" ||
+          screen === "error-checker" ||
+          screen === "security-audit";
         const priorSessionScope = !resolvedFolder && !githubUrl && !attachedRoots.length ? resolveEffectiveScope(extra, "", []) : "";
         const detectedProject = await manager.detectProject({
           folderPath: resolvedFolder || (priorSessionScope && fs.existsSync(priorSessionScope) ? priorSessionScope : ""),
@@ -321,12 +358,14 @@ async function main() {
             projectPath: projectScope || attachedRoots[0] || undefined,
           });
         }
+        const normalizedSubview =
+          typeof subview === "string" && subview.trim() ? subview.trim().toLowerCase() : null;
         const payload = boundPayloadForTrajectory(
           manager.buildUnifiedPayload({
             attachedRoots,
             projectScope: projectScope || null,
             focusScreen: screen || null,
-            focusSubview: subview || null,
+            focusSubview: normalizedSubview,
             focusId: focusId || null,
             optOpts: { campaignDir: campaignDir || undefined },
             ecOpts: { project: projectScope || resolvedFolder || undefined, session: session || undefined },
@@ -423,14 +462,27 @@ async function main() {
     {
       title: "Confirm Tools & Scope Pipeline (Screen 2)",
       description:
-        "Confirms which tools to run (1. Feature Builder, 2. Optimizer, 3. Error Checker), whether Optimizer and Error Checker run on the Task-Related Area Only or the Entire App, and begins the ordered workflow.",
+        "Confirms which tools to run (1. Feature Builder, 2. Optimizer, 3. Error Checker, and 4. Security Audit for Web Apps Only), their scopes, and begins the ordered workflow.",
       inputSchema: {
         featureBuilder: z.boolean().default(true),
         optimizer: z.boolean().default(false),
         errorChecker: z.boolean().default(true),
+        securityAudit: z
+          .boolean()
+          .default(false)
+          .describe("Enable 4. Security Audit (Web Apps Only — forced false on non-Web projects)."),
         optimizerScope: z.enum(["task-area", "entire-app"]).optional(),
         errorCheckerScope: z.enum(["task-area", "entire-app"]).optional(),
         errorCheckerMode: z.enum(["loop", "check", "baseline"]).optional(),
+        errorCheckerMaxRounds: z.number().int().min(1).max(10).optional().describe("Maximum fix rounds cap for Error Checker loop mode (1-10, default 3)."),
+        securityAuditScope: z
+          .enum(["repo-only", "repo-and-url", "url-only"])
+          .optional()
+          .describe("Scope for 4. Security Audit (Web Apps Only): repo-only, repo-and-url, or url-only."),
+        securityAuditUrl: z
+          .string()
+          .optional()
+          .describe("Optional live website URL (https:// or http://localhost) for passive Security Audit checks."),
         taskBrief: z.string().optional(),
         customFocusArea: z.string().optional(),
         branchStrategy: z.enum(["new", "current", "existing"]).optional(),
@@ -466,8 +518,8 @@ async function main() {
       description:
         "Streams truthful plain-English progress (active tool, step/phase, detail/message, percentage, ETA, checklist) to the open Builder Suite Side Pane. When done=true, persists the completion summary, verdict, completed items, and recommended next steps so the user immediately sees what finished and what to do next.",
       inputSchema: {
-        tool: z.enum(["suite", "feature-builder", "optimizer", "error-checker"]).optional(),
-        stage: z.enum(["suite", "feature-builder", "optimizer", "error-checker"]).optional().describe("Alias for tool."),
+        tool: z.enum(["suite", "feature-builder", "optimizer", "error-checker", "security-audit"]).optional(),
+        stage: z.enum(["suite", "feature-builder", "optimizer", "error-checker", "security-audit"]).optional().describe("Alias for tool."),
         kind: z.string().optional(),
         title: z.string().optional(),
         phase: z.string().optional().describe("Alias for title/current phase."),
@@ -559,13 +611,48 @@ async function main() {
   );
 
   server.registerTool(
+    "bs_get_context_map",
+    {
+      title: "Get Shared Repo Context Map",
+      description:
+        "Generates or reads the cached concise (<=160 lines, <8 KB) per-project Markdown repository context map (identity, directories, exact build/test/lint/dev commands, key entrypoints, cloud services, and repo rules) stored under Builder Suite dataDir without dirtying git. Call once before /swarm or /teamwork so every worker loads one shared map instead of re-scanning the repo.",
+      inputSchema: {
+        projectPath: z.string().optional().describe("Optional local project folder path or scope."),
+        refresh: z.boolean().optional().describe("Set true to force regenerating the context map from disk."),
+      },
+      _meta: { ui: { visibility: ["model", "app"] } },
+    },
+    async (args = {}, extra) => {
+      try {
+        const attachedRoots = await listAttachedRoots(server);
+        const projectScope = resolveEffectiveScope(extra, args?.projectPath || "", attachedRoots);
+        const res = manager.bsGetContextMap({
+          projectScope,
+          refresh: Boolean(args?.refresh),
+        });
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Shared Repo Context Map (${res.lineCount} lines, ${res.bytes} bytes${res.cached ? ", cached" : ""}) at ${res.path}\n\n${res.markdown}`,
+            },
+          ],
+          structuredContent: res,
+        };
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+
+  server.registerTool(
     "bs_get_state",
     {
       title: "Get Unified Builder Suite State",
       description: "App-only fast state refresh for the Builder Suite MCP App.",
       inputSchema: {
         focusScreen: z
-          .enum(["setup-project", "setup-tools", "feature-builder", "optimizer", "error-checker"])
+          .enum(["setup-project", "setup-tools", "feature-builder", "optimizer", "error-checker", "security-audit"])
           .optional(),
         projectPath: z.string().optional(),
         campaignDir: z.string().optional(),
@@ -680,10 +767,40 @@ async function main() {
       try {
         const attachedRoots = await listAttachedRoots(server);
         const projectScope = resolveEffectiveScope(extra, projectPath || "", attachedRoots);
+        const effScope = projectScope || manager._resolveEffectiveProjectScope(null);
         const id = `${slugify(title)}-${crypto.randomBytes(2).toString("hex")}`;
-        const filePath = contractPath?.trim()
-          ? path.resolve(contractPath.trim())
-          : path.join(manager.fbContractsDir, `${id}.json`);
+        const defaultContractsDir = effScope
+          ? path.join(manager.fbContractsDir, manager.projectScopeKey(effScope))
+          : manager.fbContractsDir;
+        let filePath = path.join(defaultContractsDir, `${id}.json`);
+        if (contractPath?.trim()) {
+          const rawContractPath = contractPath.trim();
+          if (rawContractPath.includes("\0")) {
+            throw new Error("Invalid contractPath: NUL byte rejected.");
+          }
+          assertNotSymlink(path.resolve(rawContractPath));
+          filePath = canonicalPath(rawContractPath);
+          if (!filePath) {
+            throw new Error("Invalid contractPath: could not resolve canonical path.");
+          }
+          if (path.extname(filePath).toLowerCase() !== ".json") {
+            throw new Error(`Forbidden: contractPath must have a .json extension: ${filePath}`);
+          }
+          if (manager.isGlobalRegistryPath(filePath)) {
+            throw new Error(`Forbidden: contractPath cannot overwrite a Builder Suite registry file: ${filePath}`);
+          }
+          if (!manager.fbIsPathAllowed(filePath, projectScope)) {
+            throw new Error(
+              `Forbidden: contractPath must be inside the active project root or its scoped Builder Suite directory: ${filePath}`
+            );
+          }
+          const idx = manager.fbReadIndex();
+          const existing = idx.contracts.find((c) => sameCanonicalPath(c.filePath, filePath));
+          if (existing && effScope && !manager.fbContractMatchesScope(existing, effScope)) {
+            throw new Error("Forbidden: contractPath belongs to a different project scope.");
+          }
+        }
+        fs.mkdirSync(path.dirname(filePath), { recursive: true });
         engines.fbLedger.initLedger(filePath, { title, target });
         const entry = manager.fbUpsertContract(filePath, { id, setActive: true, projectScope });
         const payload = boundPayloadForTrajectory(
@@ -707,6 +824,7 @@ async function main() {
       inputSchema: {
         contractId: z.string().optional(),
         contractPath: z.string().optional(),
+        projectPath: z.string().optional(),
         ui: z.string().min(1),
         functionality: z.string().min(1),
         screenshots: z.array(z.string()).optional(),
@@ -714,20 +832,22 @@ async function main() {
       },
       _meta: { ui: { visibility: ["model", "app"] } },
     },
-    async ({ contractId, contractPath, ui, functionality, screenshots, protectedAreas }) => {
+    async ({ contractId, contractPath, projectPath, ui, functionality, screenshots, protectedAreas }, extra) => {
       try {
-        const entry = manager.fbResolveContract({ contractId, contractPath });
+        const attachedRoots = await listAttachedRoots(server);
+        const projectScope = resolveEffectiveScope(extra, projectPath || "", attachedRoots);
+        const entry = manager.fbResolveContract({ contractId, contractPath, projectScope });
         if (!entry) throw new Error("No active Feature Builder contract. Call fb_init_contract first.");
+        manager.fbValidateScreenshotPaths(screenshots || [], projectScope, "baseline screenshots");
         engines.fbLedger.recordBaseline(entry.filePath, {
           ui,
           functionality,
           screenshots: screenshots || [],
           protectedAreas: protectedAreas || [],
         });
-        manager.fbUpsertContract(entry.filePath, { id: entry.id, setActive: true });
-        const attachedRoots = await listAttachedRoots(server);
+        manager.fbUpsertContract(entry.filePath, { id: entry.id, setActive: true, projectScope });
         const payload = boundPayloadForTrajectory(
-          manager.buildUnifiedPayload({ attachedRoots, focusScreen: "feature-builder" })
+          manager.buildUnifiedPayload({ attachedRoots, projectScope, focusScreen: "feature-builder" })
         );
         return {
           content: [{ type: "text", text: `Recorded Phase 1 baseline (G1) on "${entry.title}".` }],
@@ -748,6 +868,7 @@ async function main() {
       inputSchema: {
         contractId: z.string().optional(),
         contractPath: z.string().optional(),
+        projectPath: z.string().optional(),
         id: z.string().optional(),
         title: z.string().optional(),
         quote: z.string().min(1),
@@ -761,10 +882,13 @@ async function main() {
       },
       _meta: { ui: { visibility: ["model", "app"] } },
     },
-    async (args) => {
+    async (args, extra) => {
       try {
-        const entry = manager.fbResolveContract({ contractId: args.contractId, contractPath: args.contractPath });
+        const attachedRoots = await listAttachedRoots(server);
+        const projectScope = resolveEffectiveScope(extra, args.projectPath || "", attachedRoots);
+        const entry = manager.fbResolveContract({ contractId: args.contractId, contractPath: args.contractPath, projectScope });
         if (!entry) throw new Error("No active Feature Builder contract. Call fb_init_contract first.");
+        manager.fbValidateScreenshotPaths(args.beforeScreenshots || [], projectScope, "beforeScreenshots");
         const { requirement } = engines.fbLedger.addRequirement(entry.filePath, {
           id: args.id,
           title: args.title,
@@ -777,10 +901,9 @@ async function main() {
           touchedFiles: args.touchedFiles || [],
           actor: args.actor || "agent",
         });
-        manager.fbUpsertContract(entry.filePath, { id: entry.id, setActive: true });
-        const attachedRoots = await listAttachedRoots(server);
+        manager.fbUpsertContract(entry.filePath, { id: entry.id, setActive: true, projectScope });
         const payload = boundPayloadForTrajectory(
-          manager.buildUnifiedPayload({ attachedRoots, focusScreen: "feature-builder" })
+          manager.buildUnifiedPayload({ attachedRoots, projectScope, focusScreen: "feature-builder" })
         );
         return {
           content: [{ type: "text", text: `Added ${requirement.id}: ${requirement.title}` }],
@@ -801,6 +924,7 @@ async function main() {
       inputSchema: {
         contractId: z.string().optional(),
         contractPath: z.string().optional(),
+        projectPath: z.string().optional(),
         id: z.string().min(1),
         status: z.enum(["PENDING", "IN_PROGRESS", "IN_REVIEW"]).optional(),
         title: z.string().optional(),
@@ -813,19 +937,21 @@ async function main() {
       },
       _meta: { ui: { visibility: ["model", "app"] } },
     },
-    async (args) => {
+    async (args, extra) => {
       try {
-        const entry = manager.fbResolveContract({ contractId: args.contractId, contractPath: args.contractPath });
+        const attachedRoots = await listAttachedRoots(server);
+        const projectScope = resolveEffectiveScope(extra, args.projectPath || "", attachedRoots);
+        const entry = manager.fbResolveContract({ contractId: args.contractId, contractPath: args.contractPath, projectScope });
         if (!entry) throw new Error("No active Feature Builder contract.");
+        manager.fbValidateScreenshotPaths(args.beforeScreenshots || [], projectScope, "beforeScreenshots");
         const { requirement, changes } = engines.fbLedger.updateRequirement(entry.filePath, {
           ...args,
           author: args.author || "agent",
           actor: args.author || "agent",
         });
-        manager.fbUpsertContract(entry.filePath, { id: entry.id, setActive: true });
-        const attachedRoots = await listAttachedRoots(server);
+        manager.fbUpsertContract(entry.filePath, { id: entry.id, setActive: true, projectScope });
         const payload = boundPayloadForTrajectory(
-          manager.buildUnifiedPayload({ attachedRoots, focusScreen: "feature-builder" })
+          manager.buildUnifiedPayload({ attachedRoots, projectScope, focusScreen: "feature-builder" })
         );
         return {
           content: [{ type: "text", text: `Updated ${requirement.id}: ${changes.join(", ")}` }],
@@ -845,6 +971,7 @@ async function main() {
       inputSchema: {
         contractId: z.string().optional(),
         contractPath: z.string().optional(),
+        projectPath: z.string().optional(),
         status: z.enum(["clear", "pending-user", "approved"]),
         questions: z.string().optional(),
         uiOptions: z.string().optional(),
@@ -854,15 +981,16 @@ async function main() {
       },
       _meta: { ui: { visibility: ["model", "app"] } },
     },
-    async (args) => {
+    async (args, extra) => {
       try {
-        const entry = manager.fbResolveContract({ contractId: args.contractId, contractPath: args.contractPath });
+        const attachedRoots = await listAttachedRoots(server);
+        const projectScope = resolveEffectiveScope(extra, args.projectPath || "", attachedRoots);
+        const entry = manager.fbResolveContract({ contractId: args.contractId, contractPath: args.contractPath, projectScope });
         if (!entry) throw new Error("No active Feature Builder contract.");
         engines.fbLedger.setAlignment(entry.filePath, { ...args, actor: args.actor || "agent" });
-        manager.fbUpsertContract(entry.filePath, { id: entry.id, setActive: true });
-        const attachedRoots = await listAttachedRoots(server);
+        manager.fbUpsertContract(entry.filePath, { id: entry.id, setActive: true, projectScope });
         const payload = boundPayloadForTrajectory(
-          manager.buildUnifiedPayload({ attachedRoots, focusScreen: "feature-builder" })
+          manager.buildUnifiedPayload({ attachedRoots, projectScope, focusScreen: "feature-builder" })
         );
         return {
           content: [{ type: "text", text: `Alignment gate set to "${args.status}".` }],
@@ -883,6 +1011,7 @@ async function main() {
       inputSchema: {
         contractId: z.string().optional(),
         contractPath: z.string().optional(),
+        projectPath: z.string().optional(),
         id: z.string().min(1),
         status: z.enum(["PASS", "FAIL", "PARTIAL"]),
         evidence: z.string().min(12),
@@ -893,20 +1022,22 @@ async function main() {
       },
       _meta: { ui: { visibility: ["model", "app"] } },
     },
-    async (args) => {
+    async (args, extra) => {
       try {
-        const entry = manager.fbResolveContract({ contractId: args.contractId, contractPath: args.contractPath });
+        const attachedRoots = await listAttachedRoots(server);
+        const projectScope = resolveEffectiveScope(extra, args.projectPath || "", attachedRoots);
+        const entry = manager.fbResolveContract({ contractId: args.contractId, contractPath: args.contractPath, projectScope });
         if (!entry) throw new Error("No active Feature Builder contract.");
+        manager.fbValidateScreenshotPaths(args.afterScreenshots || [], projectScope, "afterScreenshots");
         const { requirement, entry: checkEntry } = engines.fbLedger.recordCheck(entry.filePath, {
           ...args,
           beforeVsAfter: args.beforeVsAfter || "",
           afterScreenshots: args.afterScreenshots || [],
           actor: args.actor || "agent",
         });
-        manager.fbUpsertContract(entry.filePath, { id: entry.id, setActive: true });
-        const attachedRoots = await listAttachedRoots(server);
+        manager.fbUpsertContract(entry.filePath, { id: entry.id, setActive: true, projectScope });
         const payload = boundPayloadForTrajectory(
-          manager.buildUnifiedPayload({ attachedRoots, focusScreen: "feature-builder" })
+          manager.buildUnifiedPayload({ attachedRoots, projectScope, focusScreen: "feature-builder" })
         );
         return {
           content: [{ type: "text", text: `Recorded ${requirement.id} Round ${checkEntry.round}: ${checkEntry.status}.` }],
@@ -926,6 +1057,7 @@ async function main() {
       inputSchema: {
         contractId: z.string().optional(),
         contractPath: z.string().optional(),
+        projectPath: z.string().optional(),
         kind: z.enum(["ui-drift", "feature"]),
         area: z.string().min(1),
         status: z.enum(["PASS", "FAIL"]),
@@ -935,19 +1067,21 @@ async function main() {
       },
       _meta: { ui: { visibility: ["model", "app"] } },
     },
-    async (args) => {
+    async (args, extra) => {
       try {
-        const entry = manager.fbResolveContract({ contractId: args.contractId, contractPath: args.contractPath });
+        const attachedRoots = await listAttachedRoots(server);
+        const projectScope = resolveEffectiveScope(extra, args.projectPath || "", attachedRoots);
+        const entry = manager.fbResolveContract({ contractId: args.contractId, contractPath: args.contractPath, projectScope });
         if (!entry) throw new Error("No active Feature Builder contract.");
+        manager.fbValidateScreenshotPaths(args.screenshots || [], projectScope, "regression screenshots");
         engines.fbLedger.recordRegression(entry.filePath, {
           ...args,
           screenshots: args.screenshots || [],
           actor: args.actor || "agent",
         });
-        manager.fbUpsertContract(entry.filePath, { id: entry.id, setActive: true });
-        const attachedRoots = await listAttachedRoots(server);
+        manager.fbUpsertContract(entry.filePath, { id: entry.id, setActive: true, projectScope });
         const payload = boundPayloadForTrajectory(
-          manager.buildUnifiedPayload({ attachedRoots, focusScreen: "feature-builder" })
+          manager.buildUnifiedPayload({ attachedRoots, projectScope, focusScreen: "feature-builder" })
         );
         return {
           content: [{ type: "text", text: `Recorded regression [${args.kind}] "${args.area}": ${args.status}.` }],
@@ -967,6 +1101,7 @@ async function main() {
       inputSchema: {
         contractId: z.string().optional(),
         contractPath: z.string().optional(),
+        projectPath: z.string().optional(),
         id: z.string().min(1),
         note: z.string().min(1),
         author: z.enum(["agent", "user", "pm"]).default("agent"),
@@ -974,9 +1109,11 @@ async function main() {
       },
       _meta: { ui: { visibility: ["model", "app"] } },
     },
-    async ({ contractId, contractPath, id, note, author, status }) => {
+    async ({ contractId, contractPath, projectPath, id, note, author, status }, extra) => {
       try {
-        const entry = manager.fbResolveContract({ contractId, contractPath });
+        const attachedRoots = await listAttachedRoots(server);
+        const projectScope = resolveEffectiveScope(extra, projectPath || "", attachedRoots);
+        const entry = manager.fbResolveContract({ contractId, contractPath, projectScope });
         if (!entry) throw new Error("No active Feature Builder contract.");
         const { requirement } = status
           ? engines.fbLedger.updateRequirement(entry.filePath, {
@@ -987,10 +1124,9 @@ async function main() {
               actor: author || "agent",
             })
           : engines.fbLedger.addNote(entry.filePath, { id, note, author: author || "agent" });
-        manager.fbUpsertContract(entry.filePath, { id: entry.id, setActive: true });
-        const attachedRoots = await listAttachedRoots(server);
+        manager.fbUpsertContract(entry.filePath, { id: entry.id, setActive: true, projectScope });
         const payload = boundPayloadForTrajectory(
-          manager.buildUnifiedPayload({ attachedRoots, focusScreen: "feature-builder" })
+          manager.buildUnifiedPayload({ attachedRoots, projectScope, focusScreen: "feature-builder" })
         );
         return {
           content: [{ type: "text", text: `Posted ${author || "agent"} note on ${requirement.id}.` }],
@@ -1010,23 +1146,43 @@ async function main() {
       inputSchema: {
         contractId: z.string().optional(),
         contractPath: z.string().optional(),
+        projectPath: z.string().optional(),
         markdownPath: z.string().optional(),
       },
       _meta: { ui: { visibility: ["model", "app"] } },
     },
-    async ({ contractId, contractPath, markdownPath }) => {
+    async ({ contractId, contractPath, projectPath, markdownPath }, extra) => {
       try {
-        const entry = manager.fbResolveContract({ contractId, contractPath });
-        if (!entry) throw new Error("No active Feature Builder contract.");
         const attachedRoots = await listAttachedRoots(server);
+        const projectScope = resolveEffectiveScope(extra, projectPath || "", attachedRoots);
+        const entry = manager.fbResolveContract({ contractId, contractPath, projectScope });
+        if (!entry) throw new Error("No active Feature Builder contract.");
+        const fb = manager.fbBuildState(entry, projectScope);
         const payload = boundPayloadForTrajectory(
-          manager.buildUnifiedPayload({ attachedRoots, focusScreen: "feature-builder" })
+          manager.buildUnifiedPayload({ attachedRoots, projectScope, focusScreen: "feature-builder" })
         );
-        const fb = payload.featureBuilder;
         if (markdownPath?.trim()) {
-          const resolvedMd = path.resolve(markdownPath.trim());
-          fs.mkdirSync(path.dirname(resolvedMd), { recursive: true });
-          fs.writeFileSync(resolvedMd, fb.markdown, "utf8");
+          const rawMd = markdownPath.trim();
+          if (rawMd.includes("\0")) {
+            throw new Error("Invalid markdownPath: NUL byte rejected.");
+          }
+          assertNotSymlink(path.resolve(rawMd));
+          const resolvedMd = canonicalPath(rawMd);
+          if (!resolvedMd) {
+            throw new Error("Invalid markdownPath: could not resolve canonical path.");
+          }
+          if (path.extname(resolvedMd).toLowerCase() !== ".md") {
+            throw new Error(`Forbidden: markdownPath must have a .md extension: ${resolvedMd}`);
+          }
+          if (manager.isGlobalRegistryPath(resolvedMd)) {
+            throw new Error(`Forbidden: markdownPath cannot overwrite a Builder Suite registry file: ${resolvedMd}`);
+          }
+          if (!manager.fbIsPathAllowed(resolvedMd, projectScope)) {
+            throw new Error(
+              `Forbidden: markdownPath must be inside the active project root or its scoped Builder Suite directory: ${resolvedMd}`
+            );
+          }
+          writeTextAtomic(resolvedMd, fb.markdown);
         }
         const ev = fb.evaluation;
         const lines = [
@@ -1052,13 +1208,16 @@ async function main() {
       description: "App-only allowlisted local screenshot loader returning a base64 data URI.",
       inputSchema: {
         contractId: z.string().optional(),
+        projectPath: z.string().optional(),
         imagePath: z.string().min(1),
       },
       _meta: { ui: { visibility: ["app"] } },
     },
-    async ({ contractId, imagePath }) => {
+    async ({ contractId, projectPath, imagePath }, extra) => {
       try {
-        const res = manager.fbReadScreenshot({ contractId, imagePath });
+        const attachedRoots = await listAttachedRoots(server);
+        const projectScope = resolveEffectiveScope(extra, projectPath || "", attachedRoots);
+        const res = manager.fbReadScreenshot({ contractId, imagePath, projectScope });
         return {
           content: [{ type: "text", text: `Loaded ${res.filename}` }],
           structuredContent: res,
@@ -1081,15 +1240,15 @@ async function main() {
       try {
         const attachedRoots = await listAttachedRoots(server);
         const projectScope = resolveEffectiveScope(extra, projectPath || "", attachedRoots);
+        const effScope = projectScope || manager._resolveEffectiveProjectScope(null);
         const idx = manager.fbReadIndex();
         const found = idx.contracts.find((c) => c.id === contractId);
         if (!found) throw new Error(`Contract "${contractId}" not found.`);
-        idx.activeContractId = found.id;
-        manager.fbWriteIndex(idx);
-        if (projectScope) {
-          manager.fbUpsertContract(found.filePath, { id: found.id, setActive: true, projectScope });
+        if (!effScope || !manager.fbContractMatchesScope(found, effScope)) {
+          throw new Error(`Forbidden: Contract "${contractId}" does not belong to the active project scope.`);
         }
-        const payload = manager.buildUnifiedPayload({ attachedRoots, projectScope, focusScreen: "feature-builder" });
+        manager.fbUpsertContract(found.filePath, { id: found.id, setActive: true, projectScope: effScope });
+        const payload = manager.buildUnifiedPayload({ attachedRoots, projectScope: effScope, focusScreen: "feature-builder" });
         return {
           content: [{ type: "text", text: `Switched Feature Builder to "${found.title}".` }],
           structuredContent: payload,
@@ -1103,6 +1262,232 @@ async function main() {
   // ==========================================================================
   // 3. OPTIMIZER TOOLS (formerly Teamwork RL Optimization Suite — `opt_*`)
   // ==========================================================================
+  server.registerTool(
+    "opt_save_criteria",
+    {
+      title: "Optimizer: Save Optimization Goals & Trade-Off Priority",
+      description:
+        "Persists per-project Optimization Goals (performance, efficiency, lower costs), trade-off tie-breaker priority, optional guardrails note, and per-target trade-off choices before Phase 00A/00B discovery.",
+      inputSchema: {
+        projectPath: z.string().optional(),
+        performance: z.boolean().optional(),
+        efficiency: z.boolean().optional(),
+        cost: z.boolean().optional(),
+        goals: z
+          .object({
+            performance: z.boolean().optional(),
+            efficiency: z.boolean().optional(),
+            cost: z.boolean().optional(),
+          })
+          .optional(),
+        tradeoffPriority: z.enum(["pareto-choose", "performance", "efficiency", "cost"]).optional(),
+        notes: z.string().optional(),
+        perTargetTradeoffs: z.record(z.string(), z.string()).optional(),
+        confirmed: z.boolean().optional(),
+      },
+      _meta: { ui: { visibility: ["model", "app"] } },
+    },
+    async (args = {}, extra) => {
+      try {
+        const attachedRoots = await listAttachedRoots(server);
+        const projectScope = resolveEffectiveScope(extra, args.projectPath || "", attachedRoots);
+        const saved = manager.optSaveCriteria(args, projectScope);
+        const cloudState = manager.optReadCloudBaselines(projectScope);
+        const nextSubview = !saved.confirmed
+          ? "criteria"
+          : saved.goals.cost && !cloudState.confirmed
+            ? "cloud"
+            : "targets";
+        const payload = boundPayloadForTrajectory(
+          manager.buildUnifiedPayload({
+            attachedRoots,
+            projectScope,
+            focusScreen: "optimizer",
+            focusSubview: nextSubview,
+          })
+        );
+        const chosenGoals = [
+          saved.goals.performance ? "Performance" : null,
+          saved.goals.efficiency ? "Efficiency" : null,
+          saved.goals.cost ? "Lower Costs" : null,
+        ].filter(Boolean);
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Saved Optimizer criteria (${chosenGoals.join(" + ")}; trade-off priority: ${saved.tradeoffPriority}).`,
+            },
+          ],
+          structuredContent: payload,
+        };
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+
+  server.registerTool(
+    "opt_detect_cloud_providers",
+    {
+      title: "Optimizer: Detect Cloud Providers & Auth Status",
+      description:
+        "Read-only scan of the active project's config files, SDK dependencies, and .env.example variable names (zero secrets) plus optional read-only CLI sign-in status checks.",
+      inputSchema: {
+        projectPath: z.string().optional(),
+        extraProviderIds: z.array(z.string()).optional(),
+        probeAuth: z.boolean().optional(),
+      },
+      _meta: { ui: { visibility: ["model", "app"] } },
+    },
+    async (args = {}, extra) => {
+      try {
+        const attachedRoots = await listAttachedRoots(server);
+        const projectScope = resolveEffectiveScope(extra, args.projectPath || "", attachedRoots);
+        const cloud = manager.optDetectCloudProviders({
+          projectScope,
+          extraProviderIds: args.extraProviderIds || [],
+          probeAuth: args.probeAuth !== false,
+        });
+        const payload = boundPayloadForTrajectory(
+          manager.buildUnifiedPayload({
+            attachedRoots,
+            projectScope,
+            focusScreen: "optimizer",
+            focusSubview: "cloud",
+          })
+        );
+        const total = Array.isArray(cloud.providers) ? cloud.providers.length : 0;
+        const signedIn = (cloud.providers || []).filter((p) => !p.skipped && p.authStatus === "signed-in").length;
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Detected ${total} cloud/API provider(s) (${signedIn} signed in).`,
+            },
+          ],
+          structuredContent: payload,
+        };
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+
+  server.registerTool(
+    "opt_save_cloud_baselines",
+    {
+      title: "Optimizer: Save Cloud Usage Baselines & Spend Estimates",
+      description:
+        "Persists per-project cloud baseline mode (live-cloud vs. estimates-only), provider spend estimates, usage summaries, and billing notes (strictly stripping any secret/token fields).",
+      inputSchema: {
+        projectPath: z.string().optional(),
+        baselineMode: z.enum(["live-cloud", "estimates-only"]).optional(),
+        providers: z
+          .array(
+            z.object({
+              id: z.string().min(1),
+              name: z.string().optional(),
+              kind: z.enum(["cloud", "api"]).optional(),
+              authMethod: z.enum(["cli", "mcp", "env", "dashboard"]).optional(),
+              signInCommand: z.string().optional(),
+              pluginHint: z.string().optional(),
+              pluginInstallCmd: z.string().optional(),
+              liveDocsMcp: z.string().optional(),
+              detectedInCode: z.boolean().optional(),
+              addedManually: z.boolean().optional(),
+              detectedServices: z.array(z.string()).optional(),
+              detectedCostDrivers: z.array(z.string()).optional(),
+              evidence: z.array(z.string()).optional(),
+              authStatus: z
+                .enum(["signed-in", "not-signed-in", "cli-missing", "api-key-present", "dashboard-only"])
+                .optional(),
+              accountLabel: z.string().optional(),
+              monthlySpendUsd: z.number().min(0).nullable().optional(),
+              usageSummary: z.string().optional(),
+              baselineNote: z.string().optional(),
+              skipped: z.boolean().optional(),
+            })
+          )
+          .optional(),
+        customMonthlyBudgetUsd: z.number().min(0).nullable().optional(),
+        billingNotes: z.string().optional(),
+        confirmed: z.boolean().optional(),
+      },
+      _meta: { ui: { visibility: ["model", "app"] } },
+    },
+    async (args = {}, extra) => {
+      try {
+        const attachedRoots = await listAttachedRoots(server);
+        const projectScope = resolveEffectiveScope(extra, args.projectPath || "", attachedRoots);
+        const saved = manager.optSaveCloudBaselines(args, projectScope);
+        const payload = boundPayloadForTrajectory(
+          manager.buildUnifiedPayload({
+            attachedRoots,
+            projectScope,
+            focusScreen: "optimizer",
+            focusSubview: saved.confirmed ? "targets" : "cloud",
+          })
+        );
+        const activeCount = (saved.providers || []).filter((p) => !p.skipped).length;
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Saved cloud usage baselines (${saved.baselineMode}; ${activeCount} active provider(s)).`,
+            },
+          ],
+          structuredContent: payload,
+        };
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+
+  server.registerTool(
+    "opt_collect_cloud_baselines",
+    {
+      title: "Optimizer: Collect Live Cloud Usage Baselines",
+      description:
+        "Runs deterministic, strictly read-only cloud CLI telemetry and local config binding inspection for the active project's signed-in cloud providers (zero shell interpolation, zero secrets), merges usage summaries, cost drivers, and measured spend into per-project cloud baselines, and returns refreshed Builder Suite state.",
+      inputSchema: {
+        projectPath: z.string().optional().describe("Optional local project folder path or scope."),
+      },
+      _meta: { ui: { visibility: ["model", "app"] } },
+    },
+    async (args = {}, extra) => {
+      try {
+        const attachedRoots = await listAttachedRoots(server);
+        const projectScope = resolveEffectiveScope(extra, args?.projectPath || "", attachedRoots);
+        const collected = manager.optCollectCloudBaselines({ projectScope });
+        const payload = boundPayloadForTrajectory(
+          manager.buildUnifiedPayload({
+            attachedRoots,
+            projectScope,
+            focusScreen: "optimizer",
+            focusSubview: "cloud",
+          })
+        );
+        const results = Array.isArray(collected?.collection?.results) ? collected.collection.results : [];
+        const okCount = results.filter((r) => r.collected).length;
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Collected cloud usage baselines for ${okCount}/${results.length} provider(s).`,
+            },
+          ],
+          structuredContent: {
+            ...payload,
+            cloudCollection: collected.collection,
+          },
+        };
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+
   server.registerTool(
     "opt_select_goal",
     {
@@ -1142,8 +1527,8 @@ async function main() {
         }
         goals.selected_goal = choice;
         goals.selected_at = utcNow();
-        fs.writeFileSync(goalsPath, JSON.stringify(goals, null, 2) + "\n", "utf8");
-        fs.writeFileSync(path.join(resolved, "goal_selected.flag"), `${choice}\n`, "utf8");
+        writeJsonAtomic(goalsPath, goals);
+        writeTextAtomic(path.join(resolved, "goal_selected.flag"), `${choice}\n`);
         const payload = boundPayloadForTrajectory(
           manager.buildUnifiedPayload({
             attachedRoots,
@@ -1189,7 +1574,7 @@ async function main() {
         const next = existing.includes("## User Steering Notes")
           ? `${existing.trimEnd()}\n${line}`
           : `${existing.trimEnd()}\n\n## User Steering Notes\n${line}`;
-        fs.writeFileSync(memPath, next, "utf8");
+        writeTextAtomic(memPath, next);
         manager.optAppendThreadMessage(resolved, author, note.trim(), "steering");
         const payload = boundPayloadForTrajectory(
           manager.buildUnifiedPayload({
@@ -1254,6 +1639,7 @@ async function main() {
             benchmark_metric: z.string().optional(),
           })
         ),
+        perTargetTradeoffs: z.record(z.string(), z.string()).optional(),
       },
       _meta: { ui: { visibility: ["app"] } },
     },
@@ -1264,6 +1650,17 @@ async function main() {
         const resolved = manager.optResolveCampaignDir(args.campaignDir, projectScope);
         if (!resolved) throw new Error("No active Optimizer campaign directory.");
         if (!args.selected_projects.length) throw new Error("Select at least one optimization target first.");
+        const prevCriteria = manager.optReadCriteria(projectScope);
+        if (args.perTargetTradeoffs && Object.keys(args.perTargetTradeoffs).length > 0) {
+          manager.optSaveCriteria(
+            {
+              perTargetTradeoffs: args.perTargetTradeoffs,
+              confirmed: prevCriteria.confirmed,
+            },
+            projectScope
+          );
+        }
+        const effectiveTradeoffs = manager.optReadCriteria(projectScope).perTargetTradeoffs || {};
         const scopeRecord = {
           submitted_at: utcNow(),
           required_model: REQUIRED_OPTIMIZER_MODEL,
@@ -1271,28 +1668,21 @@ async function main() {
           preset_id: args.preset_id,
           optimize_everything: args.optimize_everything,
           selected_projects: args.selected_projects,
+          per_target_tradeoffs: effectiveTradeoffs,
         };
-        fs.writeFileSync(path.join(resolved, "benchmark_scope.json"), JSON.stringify(scopeRecord, null, 2) + "\n", "utf8");
+        writeJsonAtomic(path.join(resolved, "benchmark_scope.json"), scopeRecord);
         const initStatuses = Object.fromEntries(args.selected_projects.map((p) => [p.id, "pending"]));
-        fs.writeFileSync(
-          path.join(resolved, "baseline_progress.json"),
-          JSON.stringify(
-            {
-              status: "starting",
-              started_at: utcNow(),
-              updated_at: utcNow(),
-              completed: 0,
-              total: args.selected_projects.length,
-              current_project: args.selected_projects[0]?.id || "",
-              message: `Starting untouched baseline benchmarks on ${args.selected_projects.length} selected target(s)…`,
-              project_statuses: initStatuses,
-            },
-            null,
-            2
-          ) + "\n",
-          "utf8"
-        );
-        fs.writeFileSync(path.join(resolved, "benchmark_scope_ready.flag"), utcNow() + "\n", "utf8");
+        writeJsonAtomic(path.join(resolved, "baseline_progress.json"), {
+          status: "starting",
+          started_at: utcNow(),
+          updated_at: utcNow(),
+          completed: 0,
+          total: args.selected_projects.length,
+          current_project: args.selected_projects[0]?.id || "",
+          message: `Starting untouched baseline benchmarks on ${args.selected_projects.length} selected target(s)…`,
+          project_statuses: initStatuses,
+        });
+        writeTextAtomic(path.join(resolved, "benchmark_scope_ready.flag"), utcNow() + "\n");
         manager.optAppendThreadMessage(
           resolved,
           "user",
@@ -1419,28 +1809,35 @@ async function main() {
     "opt_save_launch_plan",
     {
       title: "Optimizer: Confirm Budget & Save Launch Plan",
-      description: "App-only persistence of confirmed per-target hours, Neon workers, lossless policy, assembly opt-in, and hard caps.",
+      description: "App-only persistence of confirmed per-target hours, Neon workers, lossless policy, assembly opt-in, pilotMode, and hard caps.",
       inputSchema: {
         campaignDir: z.string().optional(),
         projectPath: z.string().optional(),
         preset_id: z.string().default("custom"),
         optimize_everything: z.boolean().default(false),
         selected_goal: z.string().nullable().optional(),
-        selected_projects: z.array(
-          z.object({
-            id: z.string(),
-            title: z.string().optional(),
-            category: z.string().optional(),
-            benchmark_metric: z.string().optional(),
-            hours: z.number(),
-            fleet_size: z.number(),
-            allow_quality_degradation: z.boolean().default(false),
-          })
-        ),
+        goalChoice: z.string().nullable().optional(),
+        pilotMode: z.boolean().optional(),
+        pilotTargetId: z.string().optional(),
+        selectedItemIds: z.array(z.string()).optional(),
+        selected_projects: z
+          .array(
+            z.object({
+              id: z.string(),
+              title: z.string().optional(),
+              category: z.string().optional(),
+              benchmark_metric: z.string().optional(),
+              hours: z.number(),
+              fleet_size: z.number(),
+              allow_quality_degradation: z.boolean().default(false),
+            })
+          )
+          .optional(),
         assembly_addon: z.any().optional(),
         caps: z
           .object({ max_hours: z.number().nullable().optional(), max_ultra_pct: z.number().nullable().optional() })
           .optional(),
+        perTargetTradeoffs: z.record(z.string(), z.string()).optional(),
       },
       _meta: { ui: { visibility: ["app"] } },
     },
@@ -1448,38 +1845,23 @@ async function main() {
       try {
         const attachedRoots = await listAttachedRoots(server);
         const projectScope = resolveEffectiveScope(extra, args.projectPath || "", attachedRoots);
-        const resolved = manager.optResolveCampaignDir(args.campaignDir, projectScope);
-        if (!resolved) throw new Error("No active Optimizer campaign directory.");
-        if (!args.selected_projects.length) throw new Error("Select at least one target before launching.");
-        const totals = estimateSelectionTotals(args.selected_projects, args.assembly_addon);
-        const selRecord = {
-          submitted_at: utcNow(),
-          required_model: REQUIRED_OPTIMIZER_MODEL,
-          preset_id: args.preset_id,
-          optimize_everything: args.optimize_everything,
-          selected_goal: args.selected_goal || null,
-          selected_projects: args.selected_projects,
-          assembly_addon: args.assembly_addon || { enabled: false },
-          caps: args.caps || {},
-          totals,
-        };
-        fs.writeFileSync(path.join(resolved, "user_selection.json"), JSON.stringify(selRecord, null, 2) + "\n", "utf8");
-        fs.writeFileSync(path.join(resolved, "selection_ready.flag"), utcNow() + "\n", "utf8");
-        manager.optAppendThreadMessage(
-          resolved,
-          "user",
-          `Confirmed RL launch plan (${args.selected_projects.length} targets · ${totals.total_wall_hours}h · ~${totals.ultra_5x_weekly_pct.nominal}% U5x / ~${totals.ultra_20x_weekly_pct.nominal}% U20x · goal=${args.selected_goal || "default"}).`,
-          "launch"
-        );
+        const saved = manager.optSaveLaunchPlan(args, projectScope);
         const payload = manager.buildUnifiedPayload({
           attachedRoots,
           projectScope,
           focusScreen: "optimizer",
           focusSubview: "benchmarks",
-          optOpts: { campaignDir: resolved },
+          optOpts: { campaignDir: saved.campaignDir },
         });
         return {
-          content: [{ type: "text", text: `Saved user_selection.json (${totals.total_wall_hours}h).` }],
+          content: [
+            {
+              type: "text",
+              text: saved.selection.pilotMode
+                ? `Saved pilot launch plan (${saved.selection.pilotTargetId}, ${saved.totals.total_wall_hours}h).`
+                : `Saved user_selection.json (${saved.totals.total_wall_hours}h).`,
+            },
+          ],
           structuredContent: payload,
         };
       } catch (err) {
@@ -1528,6 +1910,7 @@ async function main() {
       inputSchema: {
         targetId: z.string().optional(),
         project: z.string().optional(),
+        projectPath: z.string().optional(),
         session: z.string().optional(),
         run: z.string().optional(),
         lastStateHash: z.string().optional(),
@@ -1537,7 +1920,7 @@ async function main() {
     async (args = {}, extra) => {
       try {
         const attachedRoots = await listAttachedRoots(server);
-        const projectScope = resolveEffectiveScope(extra, args.project || "", attachedRoots);
+        const projectScope = resolveEffectiveScope(extra, args.projectPath || args.project || "", attachedRoots);
         const ec = manager.ecBuildState(args, attachedRoots, projectScope);
         if (args.lastStateHash && args.lastStateHash === ec.stateHash) {
           return {
@@ -1591,16 +1974,219 @@ async function main() {
     {
       title: "Error Checker: List Discovered QA Sessions",
       description: "App-only discovery of `.qa/master-qa-loop/` runs and sessions.",
-      inputSchema: {},
+      inputSchema: {
+        projectPath: z.string().optional(),
+        project: z.string().optional(),
+      },
       _meta: { ui: { visibility: ["app"] } },
     },
-    async () => {
+    async (args = {}, extra) => {
       try {
         const attachedRoots = await listAttachedRoots(server);
-        const sessions = manager.ecListSessions({ rootPaths: attachedRoots });
+        const projectScope = resolveEffectiveScope(extra, args?.projectPath || args?.project || "", attachedRoots);
+        const sessions = manager.ecListSessions({ rootPaths: attachedRoots, projectScope });
         return {
           content: [{ type: "text", text: `Discovered ${sessions.length} Error Checker session(s).` }],
           structuredContent: { sessions },
+        };
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+
+  // ==========================================================================
+  // 5. SECURITY AUDIT TOOLS (Web Apps Only — Strictly Defensive `sec_*`)
+  // ==========================================================================
+  server.registerTool(
+    "sec_run_audit",
+    {
+      title: "Security Audit: Run Strictly Defensive Website Audit (Web Apps Only)",
+      description:
+        "Runs the bundled strictly defensive, non-exploitative Website Security Auditor (static codebase, access-point mapping, OWASP Top 10:2025 / ASVS 5.0 / API / LLM Top 10, and optional strictly passive HTTP/TLS/headers/cookies/CORS/DNS checks) strictly inside the active Web App project scope. Rejects non-Web projects and blocks SSRF/unsafe URLs.",
+      inputSchema: {
+        projectPath: z.string().optional().describe("Optional local project folder path or scope."),
+        scope: z
+          .enum(["repo-only", "repo-and-url", "url-only"])
+          .optional()
+          .describe("Audit scope: codebase only, codebase + passive live URL, or passive live URL only."),
+        scanRepo: z.boolean().optional().describe("Explicitly enable or disable static repository scanning."),
+        liveUrl: z
+          .string()
+          .optional()
+          .describe("Optional live website URL (https:// or http://localhost / http://127.0.0.1 for local dev preview)."),
+        extraUrls: z
+          .array(z.string())
+          .max(5)
+          .optional()
+          .describe("Up to 5 additional same-host URLs for strictly passive header/cookie inspection."),
+        runExternalTools: z
+          .boolean()
+          .optional()
+          .describe("Optionally run read-only local dependency audit (e.g. npm audit --omit=dev)."),
+        skipTls: z.boolean().optional().describe("Skip TLS handshake inspection."),
+        skipDns: z.boolean().optional().describe("Skip DNS CAA/SPF/DMARC/DNSSEC checks."),
+        useBaseline: z.boolean().optional().describe("Compare against saved baseline.json if present (default true)."),
+        saveBaseline: z.boolean().optional().describe("Save the audit result as baseline.json after scanning."),
+      },
+      _meta: { ui: { visibility: ["model", "app"] } },
+    },
+    async (args = {}, extra) => {
+      try {
+        const attachedRoots = await listAttachedRoots(server);
+        const projectScope = resolveEffectiveScope(extra, args?.projectPath || "", attachedRoots);
+        const result = manager.secRunAudit(args, projectScope);
+        const payload = boundPayloadForTrajectory(
+          manager.buildUnifiedPayload({
+            attachedRoots,
+            projectScope,
+            focusScreen: "security-audit",
+            focusSubview: "findings",
+          })
+        );
+        const rep = result.report;
+        const c = rep?.summary_counts || { CRITICAL: 0, HIGH: 0, MEDIUM: 0, LOW: 0, INFO: 0 };
+        const text = rep
+          ? `Security Audit complete — Grade ${rep.overall_grade} (${rep.overall_score}/100) | CRITICAL:${c.CRITICAL} HIGH:${c.HIGH} MEDIUM:${c.MEDIUM} LOW:${c.LOW} INFO:${c.INFO} | Access Points:${rep.access_points?.length || 0} | Files:${rep.files_scanned || 0}`
+          : "Security Audit completed.";
+        return {
+          content: [{ type: "text", text }],
+          structuredContent: payload,
+        };
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+
+  server.registerTool(
+    "sec_record_finding",
+    {
+      title: "Security Audit: Record Verified Agentic Security Finding",
+      description:
+        "Promotes a verified Phase 3 agentic security finding (e.g. IDOR/BOLA, BFLA, auth/session logic, concurrency, or architecture weakness) into the project's Security Audit workspace with automatic secret redaction.",
+      inputSchema: {
+        projectPath: z.string().optional().describe("Optional local project folder path or scope."),
+        rule_id: z.string().optional().describe("Optional rule identifier (auto-generated AGENTIC-* if omitted)."),
+        title: z.string().min(1).describe("Concise plain-English finding title."),
+        severity: z.enum(["CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"]),
+        domain: z.string().min(1).describe("Security domain key (e.g. access_control, auth_sessions, design_logic, injection_xss, ai_endpoints)."),
+        owasp_2025: z.string().optional().describe("OWASP Top 10:2025 tag (e.g. A01:2025)."),
+        asvs_5: z.string().optional().describe("OWASP ASVS 5.0 requirement tag (e.g. V8.2)."),
+        cwe: z.string().optional().describe("CWE identifier (e.g. CWE-639)."),
+        location: z.string().min(1).describe("File:line or URL/endpoint where the weakness resides."),
+        evidence: z.string().min(1).describe("Redacted code snippet or concrete observation (secrets are auto-redacted)."),
+        attack_vector: z.string().min(1).describe("Defensive conceptual explanation of how the weakness could be abused."),
+        remediation: z.string().min(1).describe("Concrete defensive fix and verification steps."),
+        hardening_phase: z.enum(["P0", "P1", "P2", "P3"]).optional().describe("Remediation phase (P0 Immediate through P3 Ongoing)."),
+        api_top10: z.string().optional().describe("Optional OWASP API Security Top 10 tag (e.g. API1:2023)."),
+        llm_top10: z.string().optional().describe("Optional OWASP LLM Top 10:2025 tag (e.g. LLM01:2025)."),
+      },
+      _meta: { ui: { visibility: ["model", "app"] } },
+    },
+    async (args, extra) => {
+      try {
+        const attachedRoots = await listAttachedRoots(server);
+        const projectScope = resolveEffectiveScope(extra, args?.projectPath || "", attachedRoots);
+        const recorded = manager.secRecordFinding(args, projectScope);
+        const payload = boundPayloadForTrajectory(
+          manager.buildUnifiedPayload({
+            attachedRoots,
+            projectScope,
+            focusScreen: "security-audit",
+            focusSubview: "findings",
+            focusId: recorded.finding.fingerprint,
+          })
+        );
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Recorded verified agentic finding [${recorded.finding.severity}] "${recorded.finding.title}" (${recorded.finding.fingerprint}) — Score: ${recorded.state.report?.overall_score ?? "n/a"}/100 (${recorded.state.report?.overall_grade || "n/a"}).`,
+            },
+          ],
+          structuredContent: payload,
+        };
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+
+  server.registerTool(
+    "sec_update_finding",
+    {
+      title: "Security Audit: Update Finding Verification Status",
+      description:
+        "Marks a Security Audit finding as open, confirmed, false-positive, or fixed (with optional note), preserving original automated details while recomputing live posture score and grade.",
+      inputSchema: {
+        projectPath: z.string().optional().describe("Optional local project folder path or scope."),
+        fingerprint: z.string().min(4).max(64).describe("16-character finding fingerprint."),
+        status: z.enum(["open", "confirmed", "false-positive", "fixed"]),
+        note: z.string().optional().describe("Optional verification or remediation note."),
+      },
+      _meta: { ui: { visibility: ["model", "app"] } },
+    },
+    async (args, extra) => {
+      try {
+        const attachedRoots = await listAttachedRoots(server);
+        const projectScope = resolveEffectiveScope(extra, args?.projectPath || "", attachedRoots);
+        const updated = manager.secUpdateFinding(args, projectScope);
+        const payload = boundPayloadForTrajectory(
+          manager.buildUnifiedPayload({
+            attachedRoots,
+            projectScope,
+            focusScreen: "security-audit",
+            focusSubview: "findings",
+          })
+        );
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Updated Security Audit finding ${updated.fingerprint} -> "${updated.status}" (Score: ${updated.state.report?.overall_score ?? "n/a"}/100 · Grade ${updated.state.report?.overall_grade || "n/a"}).`,
+            },
+          ],
+          structuredContent: payload,
+        };
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+
+  server.registerTool(
+    "sec_save_baseline",
+    {
+      title: "Security Audit: Save Current Report as Baseline",
+      description:
+        "Atomically locks the active Web App project's current merged Security Audit report to baseline.json for future regression diffing.",
+      inputSchema: {
+        projectPath: z.string().optional().describe("Optional local project folder path or scope."),
+      },
+      _meta: { ui: { visibility: ["model", "app"] } },
+    },
+    async (args = {}, extra) => {
+      try {
+        const attachedRoots = await listAttachedRoots(server);
+        const projectScope = resolveEffectiveScope(extra, args?.projectPath || "", attachedRoots);
+        const saved = manager.secSaveBaseline(projectScope);
+        const payload = boundPayloadForTrajectory(
+          manager.buildUnifiedPayload({
+            attachedRoots,
+            projectScope,
+            focusScreen: "security-audit",
+            focusSubview: "findings",
+          })
+        );
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Saved Security Audit baseline (${saved.baselineTimestamp}) at ${saved.baselinePath}.`,
+            },
+          ],
+          structuredContent: payload,
         };
       } catch (err) {
         return errorResult(err);

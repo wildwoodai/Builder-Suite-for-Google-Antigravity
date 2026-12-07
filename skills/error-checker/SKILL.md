@@ -49,6 +49,7 @@ Check the confirmed `workflow.errorCheckerScope` and `workflow.errorCheckerMode`
 - **`entire-app` (Entire App):**
   - Execute full-app verification across all pillars applicable to this project type.
 - **Modes:** `loop` (Full QA + Guarded Fix Loop), `check` (Check-only sweep, zero edits), `baseline` (Map & lock Round 0 baseline for owner approval).
+- **Explicit Max Fix Rounds Cap (`workflow.errorCheckerMaxRounds`):** In `loop` mode, strictly honor `workflow.errorCheckerMaxRounds` (default `3`, range `1–10`). If unresolved issues remain after reaching the cap, stop cleanly, report exact remaining root causes and ledger evidence, and ask the user before continuing.
 
 ---
 
@@ -67,20 +68,43 @@ Check the confirmed `workflow.errorCheckerScope` and `workflow.errorCheckerMode`
 ```bash
 MQA="$HOME/.gemini/config/plugins/builder-suite/engines/error-checker/scripts/mqa.mjs"
 MANIFEST="$HOME/.gemini/config/plugins/builder-suite/engines/error-checker/MANIFEST.sha256"
+WEB_SUITE="$HOME/.gemini/config/plugins/builder-suite/engines/error-checker/scripts/run-web-suite.mjs"
 ```
 
-1. **Preflight & Open Side Pane:**
+1. **Preflight, Layer 2 Security Pre-Scan & Open Side Pane:**
    - Run `node "$MQA" manifest --verify --file "$MANIFEST" --json` and `node "$MQA" driver-preflight --platform <macos|web|ios|windows|backend> --json`.
+   - **Layer 2 Deterministic SAST/SCA Pre-Review (Before Spawning LLM Reviewers):** Run:
+     ```bash
+     node "$MQA" security-scan --project "<dir>" [--files "<csv>"] [--sca] --json
+     ```
+     Catch secret leaks, shell/command injection, unsafe `eval`/`javascript:`, and path-containment bugs deterministically at zero LLM cost before invoking `ec-checker` or `ec-patch-reviewer`.
    - Initialize Round 0 (`mqa init --project "<dir>" --run "<sessionDir>/round-0"` — add `--build-id "<git-sha>"` for URL artifacts).
    - Call `open_builder_suite({ screen: "error-checker", subview: "overview" })` and stream live progress via `bs_update_progress(tool="error-checker", ...)`.
 2. **Round 0 Baseline & Applicable-Pillar Evidence Capture:**
+   - **Deterministic Web Runner (`run-web-suite.mjs`):** For Web apps (`platform: web`), run `node "$WEB_SUITE" --project "<dir>" --run "<roundDir>" --url "<baseUrl>" [--routes-file "<json>"] [--variants "desktop,narrow,mobile"] --json` to execute `mqa ui-lint`, headless Chrome CDP `measureDom` + `record-ui`, declarative feature steps (`record-feature` + `record-reading`), and `ui-infer` deterministically — do NOT rewrite bespoke CDP harness glue from scratch.
    - Execute Features/Contracts (`record-feature` + blind `record-reading`), applicable UI Adherence (`record-ui`, `ui-lint`, `ui-infer`, `ui-note` — skipped for headless backend/CLI), applicable State/PBT (`record-state`), and opt-in Real-World 60fps Video (`record-realworld` — ONLY when `real-world.json` defines media/video cases).
    - Run fresh non-forked `ec-checker` → lock Round 0 working items via `mqa baseline` → run `mqa triage`.
-3. **Guarded Fix Loop (if mode is `loop`):**
+3. **Guarded Fix Loop (if mode is `loop`, capped at `workflow.errorCheckerMaxRounds`, default `3`):**
    - Load [references/FIX-LOOP-AND-OSCILLATION.md](./references/FIX-LOOP-AND-OSCILLATION.md) and [references/SWARM-TOPOLOGY.md](./references/SWARM-TOPOLOGY.md).
-   - Record `fix-plan` & `record-f2p-proof`, produce isolated `.patch` files audited by Layer-A `mqa patch-audit` + Layer-B `ec-patch-reviewer`, apply serially via `git apply` (reversing on any protected regression), and query `mqa loop-status` after each attempt.
+   - **Round 1 (Single Targeted Fix per Disjoint Root Cause):** Record `fix-plan` & `record-f2p-proof`, produce isolated `.patch` files audited by Layer-2 `mqa security-scan` + Layer-A `mqa patch-audit` + fresh Layer-B `ec-patch-reviewer`, apply serially via `git apply` (reversing on any protected regression), verify via fresh blind `ec-checker`, and query `mqa loop-status` after each attempt.
+   - **Round 2+ Stubborn Bug Parallel Worktree Tournament:** If a root cause survives Round 1 (fails blind `ec-checker` re-run or causes a regression), escalate in Round 2+ to **2–3 parallel `workspace: "share"` fixer workers** via `swarm(action="add", ...)` — always **omitting `model`** (`model: inherit`) and sharing `bs_get_context_map` — each exploring a distinct competing root-cause hypothesis and exporting a clean `.patch` before `swarm(action="kill")`. Invoke fresh non-forked **`ec-patch-reviewer`** in **Multi-Candidate Tournament Judging Mode** (locked issue record + candidate `.patch` files ONLY, ZERO fixer rationales) to disqualify hacks and pick ONE winning patch (or `REJECT_ALL`), then apply the winner serially via `git apply` and verify live with fresh blind `ec-checker`.
+   - **Cap Enforcement:** Stop cleanly when `workflow.errorCheckerMaxRounds` is reached and ask the user how to proceed on any remaining unresolved causes.
+   - **Mandatory "Lock & Learn" Closure (After Every Verified Fix):** Once a fix passes blind `ec-checker`, run:
+     ```bash
+     node "$MQA" lock-and-learn --project "<dir>" --run "<roundDir>" --json
+     ```
+     Ensure every fixed root-cause bug class is locked with a regression test (closing any `regressionTestAudit` gaps), a `.qa/master-qa-loop/diff-rules.json` guardrail, and a concise `AGENTS.md` / `/learn` rule.
 4. **Final Verification & Honest Report:**
    - Run `mqa verify-ledger`, `mqa check`, `mqa report`, clear live activity with `bs_update_progress(tool="error-checker", done=true, ...)`, and refresh `open_builder_suite({ screen: "error-checker", note: "<clear plain-English summary and next step>" })`.
+
+---
+
+## Optional Proactive Recipe · Recurring QA Smoke Watch (`/schedule`)
+
+Pair Error Checker with Antigravity's native **`/schedule`** command (e.g., nightly or pre-release) in strictly read-only **`check` mode** (zero file edits, zero commits):
+1. Run `node "$MQA" security-scan --project "<dir>" --json`.
+2. Run `node "$WEB_SUITE" --project "<dir>" --run "<roundDir>" --url "<baseUrl>" --json` (for web apps) or the project's platform smoke checks + `node "$MQA" check`.
+3. Report a concise pass/regression alert with exact evidence paths whenever a flow, UI rule, or security check regresses.
 
 ### References & Blind Verifier Agents (Load On Demand)
 - [references/CHECKER-BRIEF.md](./references/CHECKER-BRIEF.md)

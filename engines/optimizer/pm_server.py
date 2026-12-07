@@ -46,6 +46,8 @@ UI_HTML_PATH = SCRIPT_DIR / "pm_ui.html"
 
 def build_dashboard_state(campaign_dir: Path) -> Dict[str, Any]:
     paths = dd.campaign_paths(campaign_dir)
+    optimization_criteria = dd.load_json(paths["optimization_criteria"], default=None)
+    cloud_baselines = dd.load_json(paths["cloud_baselines"], default=None)
     research_dossier = dd.load_json(paths["research_dossier"], default=None)
     discovery = dd.load_json(paths["discovery"], default={"items": [], "options": []})
     benchmark_scope = dd.load_json(paths["benchmark_scope"], default=None)
@@ -308,6 +310,8 @@ def build_dashboard_state(campaign_dir: Path) -> Dict[str, Any]:
         "required_model": dd.REQUIRED_MODEL,
         "workflow_stage": workflow_stage,
         "has_baselines_and_roi": has_baselines_and_roi,
+        "optimization_criteria": optimization_criteria,
+        "cloud_baselines": cloud_baselines,
         "research_dossier": research_dossier,
         "discovery": discovery,
         "benchmark_scope": benchmark_scope,
@@ -337,6 +341,9 @@ def build_dashboard_state(campaign_dir: Path) -> Dict[str, Any]:
         "memory_md": memory_md,
         "lessons_md": lessons_md,
     }
+
+
+build_state = build_dashboard_state
 
 
 def make_handler(campaign_dir: Path):

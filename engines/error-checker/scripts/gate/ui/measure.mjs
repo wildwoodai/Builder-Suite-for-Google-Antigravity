@@ -265,6 +265,71 @@ function resolveEffectiveBackground(el, byId, variantBackground) {
   return bg;
 }
 
+function parseOverflowAxes(overflowVal) {
+  const raw = String(overflowVal || '').trim().toLowerCase();
+  if (!raw) return { x: '', y: '' };
+  const parts = raw.split(/\s+/).filter(Boolean);
+  if (parts.length === 1) return { x: parts[0], y: parts[0] };
+  return { x: parts[0], y: parts[1] };
+}
+
+function isVerticalScrollContainer(el) {
+  if (!el) return false;
+  const { y } = parseOverflowAxes(el.props?.overflow?.value);
+  if (y === 'auto' || y === 'scroll') return true;
+  const tag = (el.tag || '').toLowerCase();
+  const isRootScroller =
+    el.id === 'window'
+    || el.role === 'window'
+    || tag === 'body'
+    || tag === 'html'
+    || ((el.id === 'app' || el.id === 'root' || el.id === '__next') && (!el.parent || el.parent === 'window'));
+  return isRootScroller && y !== 'hidden' && y !== 'clip';
+}
+
+function isSidebarOrAsidePane(el) {
+  if (!el) return false;
+  const tag = (el.tag || '').toLowerCase();
+  const role = (el.role || '').toLowerCase();
+  if (tag === 'aside' || tag === 'nav') return true;
+  if (role === 'complementary' || role === 'navigation') return true;
+  const id = String(el.id || '');
+  const atIdx = id.lastIndexOf('@');
+  if (atIdx !== -1) {
+    const domPath = id.slice(atIdx + 1);
+    if (/(?:^|\/)(?:aside|nav)(?:\[\d+\])?(?:~\d+)?$/i.test(domPath)) return true;
+  } else if (/(?:^|[-_])(?:sidebar|aside)(?:$|[-_\d])/i.test(id)) {
+    return true;
+  }
+  return false;
+}
+
+function hasHorizontalSiblingInBand(el, siblings) {
+  if (!el || !Array.isArray(siblings) || siblings.length < 2) return false;
+  const f = el.frame;
+  for (const other of siblings) {
+    if (other.id === el.id) continue;
+    const of = other.frame;
+    const vOverlap = Math.min(f.y + f.h, of.y + of.h) - Math.max(f.y, of.y);
+    if (vOverlap <= 1) continue;
+    if (of.x >= f.x + f.w - 1 || f.x >= of.x + of.w - 1) return true;
+  }
+  return false;
+}
+
+function hasVerticalSiblingInColumn(el, siblings) {
+  if (!el || !Array.isArray(siblings) || siblings.length < 2) return false;
+  const f = el.frame;
+  for (const other of siblings) {
+    if (other.id === el.id) continue;
+    const of = other.frame;
+    const hOverlap = Math.min(f.x + f.w, of.x + of.w) - Math.max(f.x, of.x);
+    if (hOverlap <= 1) continue;
+    if (of.y >= f.y + f.h - 1 || f.y >= of.y + of.h - 1) return true;
+  }
+  return false;
+}
+
 /**
  * Derive geometric and contrast properties from element frames and props.
  * Adds `width`, `height`, `inset_*`, `horizontal_symmetry_diff`, `vertical_symmetry_diff`,
@@ -301,7 +366,8 @@ export function withGeometry(elements, opts = {}) {
     el.props.height = { value: round2(f.h), how: 'frame' };
 
     if (el.parent !== undefined && el.parent !== null && byId.has(el.parent)) {
-      const pf = byId.get(el.parent).frame;
+      const parentEl = byId.get(el.parent);
+      const pf = parentEl.frame;
       const insetLeft = round2(f.x - pf.x);
       const insetTop = round2(f.y - pf.y);
       const insetRight = round2((pf.x + pf.w) - (f.x + f.w));
@@ -310,14 +376,29 @@ export function withGeometry(elements, opts = {}) {
       el.props.inset_top = { value: insetTop, how: 'frame' };
       el.props.inset_right = { value: insetRight, how: 'frame' };
       el.props.inset_bottom = { value: insetBottom, how: 'frame' };
-      el.props.horizontal_symmetry_diff = { value: round2(Math.abs(insetLeft - insetRight)), how: 'frame' };
-      el.props.vertical_symmetry_diff = { value: round2(Math.abs(insetTop - insetBottom)), how: 'frame' };
+
+      const siblings = byParent.get(el.parent) || [];
+      if (!isSidebarOrAsidePane(el) && !hasHorizontalSiblingInBand(el, siblings)) {
+        el.props.horizontal_symmetry_diff = { value: round2(Math.abs(insetLeft - insetRight)), how: 'frame' };
+      }
+      if (!hasVerticalSiblingInColumn(el, siblings)) {
+        el.props.vertical_symmetry_diff = { value: round2(Math.abs(insetTop - insetBottom)), how: 'frame' };
+      }
+
+      const { y: parentOvY } = parseOverflowAxes(parentEl.props?.overflow?.value);
+      const parentExplicitVertScroll = parentOvY === 'auto' || parentOvY === 'scroll';
+      const parentVertScroll = isVerticalScrollContainer(parentEl);
+      const horizOverflow = Math.max(0, -insetLeft, -insetRight);
+      const vertOverflow = parentExplicitVertScroll
+        ? 0
+        : parentVertScroll
+          ? Math.max(0, -insetTop)
+          : Math.max(0, -insetTop, -insetBottom);
       el.props.parent_overflow = {
-        value: round2(Math.max(0, -insetLeft, -insetRight, -insetTop, -insetBottom)),
+        value: round2(Math.max(horizOverflow, vertOverflow)),
         how: 'frame',
       };
 
-      const siblings = byParent.get(el.parent) || [];
       let minGapRight = Infinity;
       let minGapBelow = Infinity;
       let overlapCount = 0;
@@ -675,8 +756,20 @@ function evaluateCraftRule(design, m, rule, elements, byId) {
       const axis = params.axis || 'horizontal'; // 'horizontal' | 'vertical' | 'both'
       const source = params.source || 'auto';   // 'padding' | 'inset' | 'auto'
 
+      // Index ALL measured siblings by parent so multi-column flex/grid shells (e.g. sidebar + main)
+      // are recognized even when rule.select filters to only one component type.
+      const allByParent = new Map();
+      for (const el of elements) {
+        if (el.parent !== undefined && el.parent !== null) {
+          if (!allByParent.has(el.parent)) allByParent.set(el.parent, []);
+          allByParent.get(el.parent).push(el);
+        }
+      }
+
       for (const el of matchedEls) {
         let checked = false;
+        const siblings = el.parent ? (allByParent.get(el.parent) || []) : [];
+
         if (axis === 'horizontal' || axis === 'both') {
           const hasPad = el.props.padding_left && el.props.padding_right;
           const hasInset = el.props.inset_left && el.props.inset_right;
@@ -696,7 +789,12 @@ function evaluateCraftRule(design, m, rule, elements, byId) {
                 detail: `asymmetric horizontal padding: left=${pL}, right=${pR} (diff ${diff})`,
               }));
             }
-          } else if ((source === 'inset' || (source === 'auto' && !hasPad)) && hasInset) {
+          } else if (
+            (source === 'inset' || (source === 'auto' && !hasPad))
+            && hasInset
+            && !isSidebarOrAsidePane(el)
+            && !hasHorizontalSiblingInBand(el, siblings)
+          ) {
             checked = true;
             const iL = el.props.inset_left.value;
             const iR = el.props.inset_right.value;
@@ -734,7 +832,11 @@ function evaluateCraftRule(design, m, rule, elements, byId) {
                 detail: `asymmetric vertical padding: top=${pT}, bottom=${pB} (diff ${diff})`,
               }));
             }
-          } else if ((source === 'inset' || (source === 'auto' && !hasPadV)) && hasInsetV) {
+          } else if (
+            (source === 'inset' || (source === 'auto' && !hasPadV))
+            && hasInsetV
+            && !hasVerticalSiblingInColumn(el, siblings)
+          ) {
             checked = true;
             const iT = el.props.inset_top.value;
             const iB = el.props.inset_bottom.value;
@@ -928,6 +1030,7 @@ function evaluateCraftRule(design, m, rule, elements, byId) {
     case 'no_overflow_clipping': {
       const tol = toleranceFor(design, rule, 'frame');
       const checkOverlap = params.check_overlap === true;
+      const viewportWidth = m.viewport?.width ?? byId.get('window')?.frame?.w ?? null;
       const hasExplicitSelect = rule.select && Object.keys(rule.select).some((k) => !['screen', 'variant'].includes(k));
       const targets = hasExplicitSelect
         ? matchedEls
@@ -936,15 +1039,14 @@ function evaluateCraftRule(design, m, rule, elements, byId) {
           || (el.props.scroll_width && el.props.client_width)
           || (el.props.scroll_height && el.props.client_height)
           || el.props.parent_overflow !== undefined
+          || (viewportWidth > 0 && el.id !== 'window' && el.role !== 'window')
           || (checkOverlap && el.props.sibling_overlap !== undefined)
         ));
 
       for (const el of targets) {
-        const overflowMode = (el.props.overflow?.value || '').toLowerCase();
-        const isScrollable = overflowMode === 'scroll' || overflowMode === 'auto';
-        const parent = el.parent ? byId.get(el.parent) : null;
-        const parentOverflowMode = (parent?.props?.overflow?.value || '').toLowerCase();
-        const parentScrollable = parentOverflowMode === 'scroll' || parentOverflowMode === 'auto';
+        const { x: ovX, y: ovY } = parseOverflowAxes(el.props.overflow?.value);
+        const isScrollableX = ovX === 'scroll' || ovX === 'auto';
+        const isScrollableY = ovY === 'scroll' || ovY === 'auto';
 
         let checked = false;
 
@@ -963,7 +1065,7 @@ function evaluateCraftRule(design, m, rule, elements, byId) {
           }
         }
 
-        if (!isScrollable && el.props.scroll_width && el.props.client_width) {
+        if (!isScrollableX && el.props.scroll_width && el.props.client_width) {
           checked = true;
           const overW = round2(el.props.scroll_width.value - el.props.client_width.value);
           if (overW > tol + FP_EPS) {
@@ -979,7 +1081,7 @@ function evaluateCraftRule(design, m, rule, elements, byId) {
           }
         }
 
-        if (!isScrollable && el.props.scroll_height && el.props.client_height) {
+        if (!isScrollableY && el.props.scroll_height && el.props.client_height) {
           checked = true;
           const overH = round2(el.props.scroll_height.value - el.props.client_height.value);
           if (overH > tol + FP_EPS) {
@@ -995,10 +1097,15 @@ function evaluateCraftRule(design, m, rule, elements, byId) {
           }
         }
 
-        if (!parentScrollable && el.props.parent_overflow !== undefined) {
+        // Note: `withGeometry` already exempts vertical overflow inside intentional vertical scroll
+        // containers (overflow-y: auto|scroll or root window/app scroller) while retaining strict
+        // horizontal overflow and non-scrollable vertical overflow in `parent_overflow`.
+        let flaggedParentOverflow = false;
+        if (el.props.parent_overflow !== undefined) {
           checked = true;
           const overP = el.props.parent_overflow.value;
           if (overP > tol + FP_EPS) {
+            flaggedParentOverflow = true;
             deviations.push(makeDeviation(m, rule, el, {
               property: 'parent_overflow',
               expected: 0,
@@ -1007,6 +1114,22 @@ function evaluateCraftRule(design, m, rule, elements, byId) {
               difference: overP,
               how: 'frame',
               detail: `child escapes parent ${el.parent} bounds by ${overP}`,
+            }));
+          }
+        }
+
+        if (!flaggedParentOverflow && viewportWidth > 0 && el.id !== 'window' && el.role !== 'window') {
+          checked = true;
+          const vpOver = round2((el.frame.x + el.frame.w) - viewportWidth);
+          if (vpOver > tol + FP_EPS) {
+            deviations.push(makeDeviation(m, rule, el, {
+              property: 'parent_overflow',
+              expected: 0,
+              tolerance: tol,
+              actual: vpOver,
+              difference: vpOver,
+              how: 'frame',
+              detail: `element extends past viewport width (${viewportWidth}) by ${vpOver}`,
             }));
           }
         }

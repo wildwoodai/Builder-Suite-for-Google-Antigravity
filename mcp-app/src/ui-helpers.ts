@@ -66,6 +66,10 @@ export interface PlatformToolCopy {
   ecHeadline: string;
   ecEmptyDesc: string;
   ecPillarLabels: Record<string, string>;
+  secSetupBadge?: string;
+  secSetupDesc?: string;
+  secHeadline?: string;
+  secEmptyDesc?: string;
 }
 
 export function getPlatformToolCopy(platform: string): PlatformToolCopy {
@@ -90,6 +94,12 @@ export function getPlatformToolCopy(platform: string): PlatformToolCopy {
           "state-pbt": "Async & State / PBT",
           "ui-adherence": "DOM UI Adherence",
         },
+        secSetupBadge: "OWASP 2025 + ASVS 5.0 · Defensive",
+        secSetupDesc:
+          "Strictly non-exploitative 360° security wrap-around: maps every route & API access point, checks OWASP Top 10:2025, ASVS 5.0, redacted secrets, passive TLS/headers/CSP/cookies/CORS/DNS, and generates a phased P0–P3 hardening plan.",
+        secHeadline: "Run Defensive 360° Web Security Audit",
+        secEmptyDesc:
+          "Inspects your local web codebase and optional live HTTPS perimeter passively (zero exploit payloads or state mutations) across OWASP Top 10:2025, ASVS 5.0, API/LLM endpoints, HTTP headers, TLS, cookies, CORS, and DNS.",
       };
     case "ios":
       return {
@@ -397,6 +407,8 @@ export const ICONS = {
   feature: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>`,
   optimizer: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>`,
   checker: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></svg>`,
+  lock: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>`,
+  security: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><rect x="9" y="11" width="6" height="5" rx="1"/><path d="M10 11V9.5a2 2 0 1 1 4 0V11"/></svg>`,
   folder: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>`,
   github: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M9 19c-5 1.5-5-2.5-7-3m14 6v-3.87a3.37 3.37 0 0 0-.94-2.61c3.14-.35 6.44-1.54 6.44-7A5.44 5.44 0 0 0 20 4.77 5.07 5.07 0 0 0 19.91 1S18.73.65 16 2.48a13.38 13.38 0 0 0-7 0C6.27.65 5.09 1 5.09 1A5.07 5.07 0 0 0 5 4.77a5.44 5.44 0 0 0-1.5 3.78c0 5.42 3.3 6.61 6.44 7A3.37 3.37 0 0 0 9 18.13V22"/></svg>`,
   menu: `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>`,

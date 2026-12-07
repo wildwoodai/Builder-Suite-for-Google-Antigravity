@@ -2,12 +2,13 @@
   "name": "builder-suite",
   "displayName": "Builder Suite for Google Antigravity",
   "version": "1.0.0",
-  "description": "Unified native Antigravity MCP App plugin combining 1. Feature Builder (6-gate prompt adherence & live visual/runtime verification), 2. Optimizer (Gemini 4 Neon lossless DuoDiscover RL with Performance Gains ROI tables, Modest vs. Ambitious goal cards, and opt-in Lean 4 arm64 assembly proofs), and 3. Error Checker (app-type-adaptive 4-pillar blind QA & guarded patch fix loop). Features collapsible auto-detected project/platform setup, a Screen 2 Git branch picker, native /swarm + /teamwork multi-agent execution by default, and Triple-Lock per-project isolation.",
+  "description": "Unified native Antigravity MCP App plugin combining 1. Feature Builder (6-gate prompt adherence & live visual/runtime verification), 2. Optimizer (Gemini 4 Neon lossless DuoDiscover RL with Performance Gains ROI tables, Modest vs. Ambitious goal cards, and opt-in Lean 4 arm64 assembly proofs), 3. Error Checker (app-type-adaptive 4-pillar blind QA & guarded patch fix loop), and 4. Security Audit (Web Apps Only — strictly defensive 360-degree OWASP Top 10:2025, ASVS 5.0, access-point mapping, passive TLS/headers/DNS & phased P0-P3 hardening). Features collapsible auto-detected project/platform setup, a Screen 2 Git branch picker, native /swarm + /teamwork multi-agent execution by default, and Triple-Lock per-project isolation.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
-    "Open Builder Suite, detect my project and platform, and let me choose Feature Builder, Optimizer, and Error Checker",
+    "Open Builder Suite, detect my project and platform, and let me choose Feature Builder, Optimizer, Error Checker, and Security Audit (Web Apps)",
     "Run Feature Builder then Error Checker on just the feature area I'm updating in this project",
-    "Run the full Builder Suite pipeline (Feature Builder -> Optimizer -> Error Checker) on my active workspace"
+    "Run Builder Suite's 4. Security Audit (OWASP Top 10:2025, ASVS 5.0, access-point mapping, passive TLS/headers/DNS & phased hardening) on my web app",
+    "Run the full Builder Suite pipeline (Feature Builder -> Optimizer -> Error Checker -> Security Audit) on my active workspace"
   ],
   "author": {
     "name": "Wildwood AI",

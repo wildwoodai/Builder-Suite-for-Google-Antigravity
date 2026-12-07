@@ -4,6 +4,7 @@ import type {
   OrchestrationMode,
   PlatformId,
   ScopeChoice,
+  SecScopeMode,
   SuitePayload,
 } from "../types";
 import { type ActionGuardState, EMPTY_GUARD, esc, getPlatformToolCopy, guardedBtn, ICONS } from "../ui-helpers";
@@ -19,9 +20,13 @@ export interface SetupDraft {
   featureBuilder: boolean;
   optimizer: boolean;
   errorChecker: boolean;
+  securityAudit: boolean;
   optimizerScope: ScopeChoice;
   errorCheckerScope: ScopeChoice;
   errorCheckerMode: ErrorCheckerMode;
+  errorCheckerMaxRounds: number;
+  securityAuditScope: SecScopeMode;
+  securityAuditUrl: string;
   branchStrategy: BranchStrategy;
   newBranchName: string;
   existingBranch: string;
@@ -35,7 +40,11 @@ export interface SetupDraft {
   detecting: boolean;
 }
 
-export function suggestDefaultBranchName(draft: Pick<SetupDraft, "featureBuilder" | "optimizer" | "errorChecker" | "errorCheckerMode">): string {
+export function suggestDefaultBranchName(
+  draft: Pick<SetupDraft, "featureBuilder" | "optimizer" | "errorChecker" | "errorCheckerMode"> & {
+    securityAudit?: boolean;
+  }
+): string {
   const now = new Date();
   const y = now.getFullYear();
   const m = String(now.getMonth() + 1).padStart(2, "0");
@@ -51,13 +60,18 @@ export function suggestDefaultBranchName(draft: Pick<SetupDraft, "featureBuilder
       ? `builder-suite/qa-baseline-${stamp}`
       : `builder-suite/qa-fix-${stamp}`;
   }
+  if (draft.securityAudit) return `builder-suite/security-audit-${stamp}`;
   return `builder-suite/work-${stamp}`;
 }
 
 export function isReadOnlyWorkflowDraft(
-  draft: Pick<SetupDraft, "featureBuilder" | "optimizer" | "errorChecker" | "errorCheckerMode">
+  draft: Pick<SetupDraft, "featureBuilder" | "optimizer" | "errorChecker" | "errorCheckerMode"> & {
+    securityAudit?: boolean;
+  }
 ): boolean {
-  return !draft.featureBuilder && !draft.optimizer && draft.errorChecker && draft.errorCheckerMode === "check";
+  if (draft.featureBuilder || draft.optimizer) return false;
+  if (draft.errorChecker) return draft.errorCheckerMode === "check";
+  return Boolean(draft.securityAudit);
 }
 
 export function renderSetupProjectScreen(
@@ -196,7 +210,7 @@ export function renderSetupProjectScreen(
                 ${quickSources
                   .map(
                     (qs) => `
-                    <button type="button" class="mf-btn mf-btn-frosted" style="height:28px;padding:0 10px;font-size:11.5px;" data-quick-folder="${esc(qs.path)}">
+                    <button type="button" class="mf-btn mf-btn-frosted mf-btn-compact" data-quick-folder="${esc(qs.path)}">
                       ${qs.kind === "attached" ? "Attached: " : ""}${esc(qs.label)}
                     </button>
                   `
@@ -343,13 +357,30 @@ export function renderSetupToolsScreen(
   guard: ActionGuardState = EMPTY_GUARD
 ): string {
   const p = payload.project;
-  const copy = getPlatformToolCopy(p.platform || draft.platform);
-  const confirmWfBtn = guardedBtn("confirm-workflow", guard, "Confirm Tools &amp; Begin Workflow →", {
-    busyText: "Launching Workflow…",
-    sentText: "Workflow Sent",
-    sendsPrompt: true,
-  });
-  const order: Array<{ num: number; id: "feature-builder" | "optimizer" | "error-checker"; label: string; scope?: string }> = [];
+  const effectivePlatform = p.platform || draft.platform;
+  const isWebApp = effectivePlatform === "web";
+  const secEnabled = isWebApp && draft.securityAudit;
+  const copy = getPlatformToolCopy(effectivePlatform);
+  const optCriteriaConfirmed = Boolean(
+    payload.optimizer?.criteria?.confirmed || payload.workflow?.optimizationCriteria?.confirmed
+  );
+  const optGoalsNext = !draft.featureBuilder && draft.optimizer && !optCriteriaConfirmed;
+  const confirmWfBtn = guardedBtn(
+    "confirm-workflow",
+    guard,
+    optGoalsNext ? "Confirm Tools &amp; Pick Goals →" : "Confirm Tools &amp; Begin Workflow →",
+    {
+      busyText: optGoalsNext ? "Saving Tools…" : "Launching Workflow…",
+      sentText: optGoalsNext ? "Saved" : "Workflow Sent",
+      sendsPrompt: !optGoalsNext,
+    }
+  );
+  const order: Array<{
+    num: number;
+    id: "feature-builder" | "optimizer" | "error-checker" | "security-audit";
+    label: string;
+    scope?: string;
+  }> = [];
   if (draft.featureBuilder) {
     order.push({ num: 1, id: "feature-builder", label: "Feature Builder" });
   }
@@ -374,29 +405,48 @@ export function renderSetupToolsScreen(
             : "Focused Area",
     });
   }
+  if (secEnabled) {
+    order.push({
+      num: 4,
+      id: "security-audit",
+      label: "Security Audit",
+      scope:
+        draft.securityAuditScope === "repo-and-url"
+          ? "Codebase + Live URL"
+          : draft.securityAuditScope === "url-only"
+            ? "Live URL Only"
+            : "Codebase Only",
+    });
+  }
 
   const activePreset =
-    draft.featureBuilder && draft.optimizer && draft.errorChecker
-      ? "all"
-      : draft.featureBuilder && !draft.optimizer && draft.errorChecker
-        ? "build-qa"
-        : !draft.featureBuilder && draft.optimizer && draft.errorChecker
-          ? "opt-qa"
-          : draft.featureBuilder && !draft.optimizer && !draft.errorChecker
-            ? "only-fb"
-            : !draft.featureBuilder && draft.optimizer && !draft.errorChecker
-              ? "only-opt"
-              : !draft.featureBuilder && !draft.optimizer && draft.errorChecker
-                ? "only-ec"
-                : null;
+    isWebApp && draft.featureBuilder && draft.optimizer && draft.errorChecker && secEnabled
+      ? "all-web"
+      : isWebApp && !draft.featureBuilder && !draft.optimizer && !draft.errorChecker && secEnabled
+        ? "only-sec"
+        : draft.featureBuilder && draft.optimizer && draft.errorChecker && !secEnabled
+          ? "all"
+          : draft.featureBuilder && !draft.optimizer && draft.errorChecker && !secEnabled
+            ? "build-qa"
+            : !draft.featureBuilder && draft.optimizer && draft.errorChecker && !secEnabled
+              ? "opt-qa"
+              : draft.featureBuilder && !draft.optimizer && !draft.errorChecker && !secEnabled
+                ? "only-fb"
+                : !draft.featureBuilder && draft.optimizer && !draft.errorChecker && !secEnabled
+                  ? "only-opt"
+                  : !draft.featureBuilder && !draft.optimizer && draft.errorChecker && !secEnabled
+                    ? "only-ec"
+                    : null;
 
   const presets: Array<{ id: string; label: string }> = [
+    ...(isWebApp ? [{ id: "all-web", label: "All 4 (Web Suite)" }] : []),
     { id: "all", label: "Full Suite (1→2→3)" },
     { id: "build-qa", label: "Build & Check (1→3)" },
     { id: "opt-qa", label: "Optimize & Check (2→3)" },
     { id: "only-fb", label: "Feature Builder Only" },
     { id: "only-opt", label: "Optimizer Only" },
     { id: "only-ec", label: "Error Checker Only" },
+    ...(isWebApp ? [{ id: "only-sec", label: "Security Audit Only" }] : []),
   ];
 
   const ecModeHint =
@@ -439,7 +489,9 @@ export function renderSetupToolsScreen(
             Choose where Gemini should work before making any changes.
             ${
               readOnlyOnly
-                ? "Because you selected Check Only (read-only), staying on your current branch is recommended."
+                ? secEnabled && !draft.errorChecker
+                  ? "Because Security Audit starts read-only, staying on your current branch is recommended (or create a hardening branch if you plan to apply fixes)."
+                  : "Because you selected Check Only (read-only), staying on your current branch is recommended."
                 : "Creating a dedicated branch is recommended so your main branch stays clean and easy to review or revert."
             }
           </p>
@@ -570,8 +622,16 @@ export function renderSetupToolsScreen(
       </div>
       <div class="mf-action-now-box mf-action-now-box--royal">
         <div class="mf-action-now-label">What You Should Do Right Now · Setup Step 2 of 2</div>
-        <div class="mf-action-now-title">Pick a preset or toggle tools below, then click "Confirm Tools &amp; Begin Workflow →"</div>
-        <div class="mf-action-now-text">Clicking Confirm sends your workflow directly to Gemini in your chat thread and immediately opens your first selected tool — no second confirmation needed.</div>
+        <div class="mf-action-now-title">${
+          optGoalsNext
+            ? 'Pick a preset or toggle tools below, then click "Confirm Tools &amp; Pick Goals →"'
+            : 'Pick a preset or toggle tools below, then click "Confirm Tools &amp; Begin Workflow →"'
+        }</div>
+        <div class="mf-action-now-text">${
+          optGoalsNext
+            ? "Next screen: you'll choose your Optimization Goals (Speed, Hardware Efficiency, and/or Lower Costs) and connect cloud usage baselines if lowering costs — before any code study or benchmarks start."
+            : "Clicking Confirm sends your workflow directly to Gemini in your chat thread and immediately opens your first selected tool — no second confirmation needed."
+        }</div>
       </div>
     </div>
 
@@ -580,7 +640,11 @@ export function renderSetupToolsScreen(
         <div>
           <h3 class="mf-section-title">Choose Which Tools to Run</h3>
           <p class="mf-section-sub">
-            Pick a quick preset or toggle individual tools below. Selected tools always run in canonical order: <strong>1. Feature Builder → 2. Optimizer → 3. Error Checker</strong>.
+            Pick a quick preset or toggle individual tools below. Selected tools always run in canonical order: <strong>${
+              isWebApp
+                ? "1. Feature Builder → 2. Optimizer → 3. Error Checker → 4. Security Audit"
+                : "1. Feature Builder → 2. Optimizer → 3. Error Checker"
+            }</strong>.
           </p>
         </div>
       </div>
@@ -766,6 +830,36 @@ export function renderSetupToolsScreen(
             <div class="mf-mode-hint"><strong>Selected mode:</strong> ${esc(ecModeHint)}</div>
 
             ${
+              draft.errorChecker && draft.errorCheckerMode === "loop"
+                ? (() => {
+                    const maxRounds =
+                      typeof draft.errorCheckerMaxRounds === "number" &&
+                      Number.isFinite(draft.errorCheckerMaxRounds) &&
+                      draft.errorCheckerMaxRounds >= 1
+                        ? Math.round(draft.errorCheckerMaxRounds)
+                        : 3;
+                    return `
+                    <div class="mf-max-rounds-row" id="ec-max-rounds-selector">
+                      <div class="mf-max-rounds-head">
+                        <div class="mf-max-rounds-copy">
+                          <div class="mf-max-rounds-label">Max Fix Rounds</div>
+                          <div class="mf-max-rounds-hint">Stops automatically after ${maxRounds} fix round${maxRounds === 1 ? "" : "s"} and checks in with you so loops stay bounded.</div>
+                        </div>
+                        <div class="mf-pill-track mf-max-rounds-track" role="group" aria-label="Max Fix Rounds">
+                          ${[1, 2, 3, 5]
+                            .map(
+                              (n) => `<button type="button" class="mf-pill-item" data-ec-max-rounds="${n}" data-active="${maxRounds === n}" aria-pressed="${maxRounds === n}" aria-label="${n} fix round${n === 1 ? "" : "s"}${n === 3 ? " (default)" : ""}">${n}</button>`
+                            )
+                            .join("")}
+                        </div>
+                      </div>
+                    </div>
+                  `;
+                  })()
+                : ""
+            }
+
+            ${
               !draft.featureBuilder && !draft.optimizer && draft.errorCheckerScope === "task-area"
                 ? `
                 <div>
@@ -780,6 +874,67 @@ export function renderSetupToolsScreen(
           : ""
       }
     </div>
+
+    ${
+      isWebApp
+        ? `
+    <!-- 4. SECURITY AUDIT (Web Apps Only — Strictly Hidden on Non-Web Platforms) -->
+    <div class="mf-tool-select-card" id="tool-card-sec" data-enabled="${secEnabled}">
+      <div class="mf-tool-head">
+        <div style="display:flex;align-items:flex-start;gap:12px;">
+          <span class="mf-tool-order-badge" data-muted="${!secEnabled}">4</span>
+          <div>
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+              <h3 class="mf-section-title">Security Audit</h3>
+              <span class="mf-status-pill mf-pill-royal">Web Apps Only</span>
+              <span class="mf-status-pill">${esc(copy.secSetupBadge || "OWASP 2025 + ASVS 5.0 · Defensive")}</span>
+            </div>
+            <p class="mf-section-sub">
+              ${esc(copy.secSetupDesc || "Strictly non-exploitative 360° web security wrap-around across OWASP Top 10:2025, ASVS 5.0, access points, passive TLS/headers/DNS, and a phased P0–P3 hardening plan.")}
+            </p>
+          </div>
+        </div>
+        <label style="display:inline-flex;align-items:center;gap:8px;cursor:pointer;font-size:12.5px;font-weight:700;color:var(--mf-ink-strong);">
+          <input type="checkbox" class="mf-checkbox" id="chk-tool-sec" ${secEnabled ? "checked" : ""} />
+          <span class="mf-status-pill ${secEnabled ? "mf-pill-success" : ""}">${secEnabled ? "✓ Enabled" : "Off"}</span>
+        </label>
+      </div>
+
+      ${
+        secEnabled
+          ? `
+          <div class="mf-scope-box">
+            <div class="mf-section-head">
+              <div>
+                <div style="font-size:12.5px;font-weight:700;color:var(--mf-ink-strong);">Defensive Audit Scope</div>
+                <div style="font-size:11.5px;color:var(--mf-ink-secondary);">
+                  Choose static codebase inspection, full codebase + passive live HTTPS URL, or passive URL perimeter only.
+                </div>
+              </div>
+              <div class="mf-pill-track" data-soft-refract="true" data-radius="9999" data-blur="14" data-disp="6">
+                <button type="button" class="mf-pill-item" data-setup-sec-scope="repo-only" data-active="${draft.securityAuditScope === "repo-only"}">Codebase Only</button>
+                <button type="button" class="mf-pill-item" data-setup-sec-scope="repo-and-url" data-active="${draft.securityAuditScope === "repo-and-url"}">Codebase + Live URL</button>
+                <button type="button" class="mf-pill-item" data-setup-sec-scope="url-only" data-active="${draft.securityAuditScope === "url-only"}">Live URL Only</button>
+              </div>
+            </div>
+            ${
+              draft.securityAuditScope !== "repo-only"
+                ? `
+                <div>
+                  <label class="mf-label" for="bs-setup-sec-url" style="margin-bottom:4px;">Live HTTPS URL <span style="font-weight:400;color:var(--mf-ink-muted);">(Optional now — can also be set on 4. Security Audit → 1. Scope)</span></label>
+                  <input type="url" class="mf-input mf-input-compact" id="bs-setup-sec-url" placeholder="https://your-site.com" value="${esc(draft.securityAuditUrl)}" />
+                </div>
+              `
+                : ""
+            }
+          </div>
+        `
+          : ""
+      }
+    </div>
+        `
+        : ""
+    }
 
     ${gitBranchCard}
 
@@ -908,7 +1063,11 @@ export function renderSetupToolsScreen(
       </div>
       ${
         order.length > 0
-          ? `<div class="mf-mode-hint"><strong>What happens next when you click Confirm:</strong> ${branchSummaryPhrase || "Gemini will "}immediately begin <strong>${order[0].num}. ${esc(order[0].label)}</strong> in your thread${order.length > 1 ? ` and hand off automatically through ${order.slice(1).map((n) => `${n.num}. ${esc(n.label)}`).join(" → ")}` : ""}.</div>`
+          ? `<div class="mf-mode-hint"><strong>What happens next when you click Confirm:</strong> ${
+              optGoalsNext
+                ? `Builder Suite saves your tool selection and opens Optimizer's <strong>1. Goals</strong> screen so you choose Speed, Hardware Efficiency, and/or Lower Costs before discovery starts${order.length > 1 ? ` (then continues to ${order.slice(1).map((n) => `${n.num}. ${esc(n.label)}`).join(" → ")})` : ""}.`
+                : `${branchSummaryPhrase || "Gemini will "}immediately begin <strong>${order[0].num}. ${esc(order[0].label)}</strong> in your thread${order.length > 1 ? ` and hand off automatically through ${order.slice(1).map((n) => `${n.num}. ${esc(n.label)}`).join(" → ")}` : ""}.`
+            }</div>`
           : ""
       }
 

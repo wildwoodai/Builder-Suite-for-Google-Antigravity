@@ -74,6 +74,8 @@ export function parseCssColor(str) {
   if (!str || typeof str !== 'string') return null;
   const s = str.trim().toLowerCase();
   if (!s || s === 'none' || s === 'transparent') return { r: 0, g: 0, b: 0, a: 0 };
+  if (s === 'white') return { r: 255, g: 255, b: 255, a: 1 };
+  if (s === 'black') return { r: 0, g: 0, b: 0, a: 1 };
 
   if (s.startsWith('#')) {
     const h = s.slice(1);
@@ -165,6 +167,102 @@ export function compositeRgba(fg, bg) {
   };
 }
 
+/** Split a CSS value list by top-level commas, respecting nested parentheses and quotes. */
+function splitTopLevelCommas(str) {
+  const parts = [];
+  let depth = 0;
+  let quote = null;
+  let start = 0;
+  for (let i = 0; i < str.length; i++) {
+    const ch = str[i];
+    if (quote) {
+      if (ch === '\\') { i++; continue; }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === '(') {
+      depth++;
+    } else if (ch === ')') {
+      if (depth > 0) depth--;
+    } else if (ch === ',' && depth === 0) {
+      parts.push(str.slice(start, i).trim());
+      start = i + 1;
+    }
+  }
+  const tail = str.slice(start).trim();
+  if (tail) parts.push(tail);
+  return parts;
+}
+
+/**
+ * Parse a single CSS gradient expression (`linear-gradient(...)`, `radial-gradient(...)`,
+ * `conic-gradient(...)`, or `repeating-*` variants) and average its color stops in
+ * CSS Images 4 premultiplied RGBA space into an effective `{ r, g, b, a }` layer.
+ */
+export function parseCssGradient(expr) {
+  if (!expr || typeof expr !== 'string') return null;
+  const match = expr.trim().match(/^(?:repeating-)?(?:linear|radial|conic)-gradient\(([\s\S]*)\)$/i);
+  if (!match) return null;
+
+  const args = splitTopLevelCommas(match[1]);
+  const stops = [];
+  for (const arg of args) {
+    if (!arg) continue;
+    const fnMatch = arg.match(/\b(?:rgba?|color)\([^)]*\)/i);
+    let parsed = fnMatch ? parseCssColor(fnMatch[0]) : null;
+    if (!parsed) {
+      const hexMatch = arg.match(/#(?:[0-9a-f]{8}|[0-9a-f]{6}|[0-9a-f]{4}|[0-9a-f]{3})\b/i);
+      if (hexMatch) parsed = parseCssColor(hexMatch[0]);
+    }
+    if (!parsed) {
+      const kwMatch = arg.match(/\b(transparent|white|black)\b/i);
+      if (kwMatch) parsed = parseCssColor(kwMatch[1]);
+    }
+    if (parsed) stops.push(parsed);
+  }
+
+  if (stops.length === 0) return null;
+
+  let sumA = 0;
+  let sumRA = 0;
+  let sumGA = 0;
+  let sumBA = 0;
+  for (const s of stops) {
+    sumA += s.a;
+    sumRA += s.r * s.a;
+    sumGA += s.g * s.a;
+    sumBA += s.b * s.a;
+  }
+  const avgA = Math.max(0, Math.min(1, sumA / stops.length));
+  if (sumA <= 0) return { r: 0, g: 0, b: 0, a: 0 };
+  return {
+    r: clampByte(sumRA / sumA),
+    g: clampByte(sumGA / sumA),
+    b: clampByte(sumBA / sumA),
+    a: avgA,
+  };
+}
+
+/**
+ * Parse all gradient layers from a CSS `background-image` string and return them in
+ * bottom-to-top paint order (reverse of CSS list order, since CSS paints the last layer first).
+ */
+export function parseBackgroundImageLayers(bgImage) {
+  if (!bgImage || typeof bgImage !== 'string') return [];
+  const trimmed = bgImage.trim();
+  if (!trimmed || trimmed.toLowerCase() === 'none' || !/gradient\(/i.test(trimmed)) return [];
+
+  const layers = splitTopLevelCommas(trimmed).reverse();
+  const out = [];
+  for (const layer of layers) {
+    const rgba = parseCssGradient(layer);
+    if (rgba && rgba.a > 0) out.push(rgba);
+  }
+  return out;
+}
+
 /** Compute exact WCAG 2.1 contrast ratio between foreground and background RGBA. */
 export function wcagContrastRatio(fgRgba, bgRgba) {
   if (!fgRgba || !bgRgba) return null;
@@ -237,8 +335,29 @@ function browserDomSweep(opts) {
     return false;
   };
 
+  const isInsideClosedDetails = (el) => {
+    let cur = el;
+    let prev = null;
+    while (cur && cur.nodeType === 1) {
+      if (cur.tagName.toLowerCase() === 'details' && !cur.open) {
+        // Closed <details> hides every descendant except the <details> itself
+        // and its first direct child <summary> (per HTML spec).
+        if (prev) {
+          const firstDirectSummary = Array.from(cur.children).find(
+            (ch) => ch.tagName && ch.tagName.toLowerCase() === 'summary',
+          );
+          if (prev !== firstDirectSummary) return true;
+        }
+      }
+      prev = cur;
+      cur = cur.parentElement;
+    }
+    return false;
+  };
+
   const isVisible = (el) => {
     if (!el || el.nodeType !== 1) return false;
+    if (el.hasAttribute('hidden') || isInsideClosedDetails(el)) return false;
     const cs = getComputedStyle(el);
     if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity) === 0) return false;
     const r = el.getBoundingClientRect();
@@ -509,16 +628,27 @@ function browserDomSweep(opts) {
     included.push({ el, id, cs, rect, role, component, label });
   }
 
-  // Build ancestor background color stack per element for accurate alpha compositing & WCAG contrast
+  // Build bottom-up ancestor background stack per element (html -> body -> ... -> el),
+  // capturing both backgroundColor and translucent gradient backgroundImage layers
   const getBgStack = (el) => {
-    const stack = [];
+    const chain = [];
     let cur = el;
     while (cur && cur.nodeType === 1) {
-      const c = getComputedStyle(cur).backgroundColor;
-      if (!isTransparentCss(c)) stack.push(c);
+      chain.push(cur);
       cur = cur.parentElement;
     }
-    return stack.reverse(); // root-most first
+    chain.reverse(); // root-most (canvas/html/body) first, target element last
+    const stack = [];
+    for (const node of chain) {
+      const ncs = getComputedStyle(node);
+      if (!isTransparentCss(ncs.backgroundColor)) {
+        stack.push(ncs.backgroundColor);
+      }
+      if (ncs.backgroundImage && ncs.backgroundImage !== 'none' && /gradient\(/i.test(ncs.backgroundImage)) {
+        stack.push(ncs.backgroundImage);
+      }
+    }
+    return stack;
   };
 
   const rawElements = included.map(({ el, id, cs, rect, role, component, label }) => {
@@ -566,8 +696,9 @@ function browserDomSweep(opts) {
     const overflowY = cs.overflowY || cs.overflow || 'visible';
     const isScrollableX = overflowX === 'auto' || overflowX === 'scroll';
     const isScrollableY = overflowY === 'auto' || overflowY === 'scroll';
-    const clippedX = el !== document.body && !isScrollableX && el.clientWidth > 0 && el.scrollWidth > el.clientWidth + 1;
-    const clippedY = el !== document.body && !isScrollableY && el.clientHeight > 0 && el.scrollHeight > el.clientHeight + 1;
+    const isClosedDetails = el.tagName.toLowerCase() === 'details' && !el.open;
+    const clippedX = el !== document.body && !isClosedDetails && !isScrollableX && el.clientWidth > 0 && el.scrollWidth > el.clientWidth + 1;
+    const clippedY = el !== document.body && !isClosedDetails && !isScrollableY && el.clientHeight > 0 && el.scrollHeight > el.clientHeight + 1;
 
     const minSide = Math.min(rect.width, rect.height);
     const isCapsule = minSide > 0 && tl >= minSide / 2 - 1.5 && tl >= 10;
@@ -771,15 +902,37 @@ export function assembleDomMeasurement(rawSweep, options = {}) {
   for (const raw of rawSweep.elements || []) {
     const st = raw.styles || {};
 
-    // Composite effective background color over ancestor stack
+    // Composite effective background color bottom-up over ancestor stack (colors + gradient layers)
     let effectiveBg = defaultCanvasRgba;
-    for (const cssColor of st.bgStack || []) {
-      const parsed = parseCssColor(cssColor);
-      if (parsed && parsed.a > 0) effectiveBg = compositeRgba(parsed, effectiveBg);
+    const bgStack = Array.isArray(st.bgStack) ? st.bgStack : [];
+    for (const cssLayer of bgStack) {
+      if (typeof cssLayer !== 'string') continue;
+      if (/gradient\(/i.test(cssLayer)) {
+        for (const gradLayer of parseBackgroundImageLayers(cssLayer)) {
+          if (gradLayer && gradLayer.a > 0) effectiveBg = compositeRgba(gradLayer, effectiveBg);
+        }
+      } else {
+        const parsed = parseCssColor(cssLayer);
+        if (parsed && parsed.a > 0) effectiveBg = compositeRgba(parsed, effectiveBg);
+      }
+    }
+    // Fallback for synthetic rawSweeps where element's own gradient backgroundImage wasn't placed in bgStack
+    if (st.backgroundImage && /gradient\(/i.test(st.backgroundImage) && !bgStack.includes(st.backgroundImage)) {
+      for (const gradLayer of parseBackgroundImageLayers(st.backgroundImage)) {
+        if (gradLayer && gradLayer.a > 0) effectiveBg = compositeRgba(gradLayer, effectiveBg);
+      }
     }
 
     const textRgba = parseCssColor(st.color);
-    const fillRgba = parseCssColor(st.backgroundColor);
+    let fillRgba = parseCssColor(st.backgroundColor);
+    if (fillRgba && fillRgba.a <= 0.01) fillRgba = null;
+    if (st.backgroundImage && /gradient\(/i.test(st.backgroundImage)) {
+      for (const gradLayer of parseBackgroundImageLayers(st.backgroundImage)) {
+        if (gradLayer && gradLayer.a > 0.01) {
+          fillRgba = fillRgba ? compositeRgba(gradLayer, fillRgba) : gradLayer;
+        }
+      }
+    }
     const borderRgba = st.borderColor ? parseCssColor(st.borderColor) : null;
 
     const textHex = textRgba && textRgba.a > 0 ? rgbaToHex(textRgba) : null;
@@ -828,18 +981,30 @@ export function assembleDomMeasurement(rawSweep, options = {}) {
         bottom: round2((pFrame.y + pFrame.h) - (cFrame.y + cFrame.h)),
       };
 
-      // Child protruding past non-scrollable parent
-      if (parentRaw.id !== 'window' && !parentRaw.overflow?.isScrollableX && !parentRaw.overflow?.isScrollableY) {
-        const protrusion = Math.max(
-          0,
-          -parentInsets.left,
-          -parentInsets.right,
-          -parentInsets.top,
-          -parentInsets.bottom,
-        );
-        if (protrusion > 1.5 && st.position !== 'fixed' && st.position !== 'absolute') {
-          childOverflow = { parentId: parentRaw.id, protrusionPx: round2(protrusion), insets: parentInsets };
-        }
+      // Child protruding past parent bounds:
+      // Exempt vertical overflow inside intentional vertical scroll containers (overflow-y: auto|scroll or root window),
+      // while strictly catching horizontal overflow, non-scrollable vertical clipping, and viewport horizontal overflow.
+      const parentIsVertScroller =
+        parentRaw.id === 'window' ||
+        parentRaw.tag === 'body' ||
+        parentRaw.tag === 'html' ||
+        Boolean(parentRaw.overflow?.isScrollableY);
+      const horizProtrusion = Math.max(0, -parentInsets.left, -parentInsets.right);
+      const vertProtrusion = parentRaw.overflow?.isScrollableY
+        ? 0
+        : parentIsVertScroller
+          ? Math.max(0, -parentInsets.top)
+          : Math.max(0, -parentInsets.top, -parentInsets.bottom);
+      const viewportRightOver = raw.viewportRect ? Math.max(0, raw.viewportRect.right - vp.width) : 0;
+      const protrusion = Math.max(horizProtrusion, vertProtrusion, viewportRightOver);
+      if (protrusion > 1.5 && st.position !== 'fixed' && st.position !== 'absolute') {
+        childOverflow = {
+          parentId: Math.max(horizProtrusion, vertProtrusion) >= viewportRightOver ? parentRaw.id : 'viewport',
+          protrusionPx: round2(protrusion),
+          horizontalPx: round2(Math.max(horizProtrusion, viewportRightOver)),
+          verticalPx: round2(vertProtrusion),
+          insets: parentInsets,
+        };
       }
 
       // Concentricity check when nested styled box sits inside rounded styled parent
@@ -925,7 +1090,14 @@ export function assembleDomMeasurement(rawSweep, options = {}) {
 
     // Build Plan-1B strict element props (NO derived width/height/inset_*/gap_*!)
     const props = {};
-    if (raw.id !== 'window') {
+    const ovX = st.overflowX || 'visible';
+    const ovY = st.overflowY || 'visible';
+    const overflowStr = ovX === ovY ? ovX : `${ovX} ${ovY}`;
+    if (raw.id === 'window') {
+      if (!strictPlan1B && overflowStr && overflowStr !== 'visible') {
+        props.overflow = { value: overflowStr, how: 'style' };
+      }
+    } else {
       if (raw.hasText && textHex) {
         props.text_colour = {
           value: textHex,
@@ -955,6 +1127,9 @@ export function assembleDomMeasurement(rawSweep, options = {}) {
         props.padding_right = { value: padR, how: 'style' };
         props.padding_top = { value: padT, how: 'style' };
         props.padding_bottom = { value: padB, how: 'style' };
+      }
+      if (!strictPlan1B && overflowStr && overflowStr !== 'visible') {
+        props.overflow = { value: overflowStr, how: 'style' };
       }
 
       if (includeExtendedProps && !strictPlan1B) {
@@ -994,6 +1169,7 @@ export function assembleDomMeasurement(rawSweep, options = {}) {
       ...(raw.component ? { component: raw.component } : {}),
       ...(raw.label ? { label: raw.label } : {}),
       ...(raw.parent ? { parent: raw.parent } : {}),
+      ...(!strictPlan1B && raw.tag ? { tag: raw.tag } : {}),
       ...(!strictPlan1B && INTERACTIVE_ROLES.has(raw.role) ? { interactive: true } : {}),
       frame: raw.frame,
       ...(Object.keys(props).length > 0 ? { props } : {}),

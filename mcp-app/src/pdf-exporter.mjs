@@ -7,10 +7,91 @@
  * print-ready standalone HTML file if no Chromium binary is installed.
  */
 
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync, spawn } from "node:child_process";
+import { pathToFileURL } from "node:url";
+
+const MAX_SYMLINK_HOPS = 16;
+
+function canonicalPath(p) {
+  if (!p || typeof p !== "string") return "";
+  const trimmed = p.trim();
+  if (!trimmed || trimmed.includes("\0")) return "";
+
+  let current = path.resolve(trimmed);
+  let symlinkCount = 0;
+
+  while (true) {
+    const parsed = path.parse(current);
+    const root = parsed.root;
+    const rest = current.slice(root.length);
+    const segments = rest.split(/[\\/]+/).filter(Boolean);
+
+    let built = root;
+    let restarted = false;
+
+    for (let i = 0; i < segments.length; i++) {
+      const next = path.join(built, segments[i]);
+      let lst = null;
+      try {
+        lst = fs.lstatSync(next);
+      } catch (err) {
+        if (err && err.code === "ELOOP") return "";
+        return path.normalize(path.join(next, ...segments.slice(i + 1)));
+      }
+
+      if (lst.isSymbolicLink()) {
+        symlinkCount += 1;
+        if (symlinkCount > MAX_SYMLINK_HOPS) return "";
+        let linkTarget;
+        try {
+          linkTarget = fs.readlinkSync(next);
+        } catch {
+          return "";
+        }
+        const resolvedTarget = path.resolve(path.dirname(next), linkTarget);
+        const remaining = segments.slice(i + 1);
+        current = remaining.length > 0 ? path.join(resolvedTarget, ...remaining) : resolvedTarget;
+        restarted = true;
+        break;
+      }
+
+      built = next;
+    }
+
+    if (!restarted) {
+      try {
+        return fs.realpathSync(built);
+      } catch {
+        return path.normalize(built);
+      }
+    }
+  }
+}
+
+function assertNotSymlink(filePath) {
+  try {
+    if (fs.lstatSync(filePath).isSymbolicLink()) {
+      throw new Error(`Forbidden: refusing to write through symlink: ${filePath}`);
+    }
+  } catch (err) {
+    if (err && err.code !== "ENOENT") throw err;
+  }
+}
+
+function isInsideRoot(targetPath, rootDir) {
+  if (!targetPath || !rootDir) return false;
+  const root = canonicalPath(rootDir);
+  const target = canonicalPath(targetPath);
+  if (!root || !target) return false;
+  const cmpRoot = process.platform === "win32" || process.platform === "darwin" ? root.toLowerCase() : root;
+  const cmpTarget = process.platform === "win32" || process.platform === "darwin" ? target.toLowerCase() : target;
+  const rel = path.relative(cmpRoot, cmpTarget);
+  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+}
 
 function esc(val) {
   return String(val ?? "")
@@ -99,6 +180,43 @@ function findChromeBinary() {
   return null;
 }
 
+function formatTradeoffPriorityLabel(priority) {
+  switch (String(priority || "pareto-choose")) {
+    case "performance":
+      return "Speed Wins Ties";
+    case "efficiency":
+      return "Hardware Efficiency Wins Ties";
+    case "cost":
+      return "Lower Cloud Bills Win Ties";
+    case "pareto-choose":
+    default:
+      return "Show Side-by-Side Trade-Offs (Decide Per Target)";
+  }
+}
+
+function formatCloudAuthBadge(authStatus) {
+  switch (String(authStatus || "")) {
+    case "signed-in":
+      return { label: "Signed In ✓", cls: "pill-success" };
+    case "api-key-present":
+      return { label: "API Key Present", cls: "pill-royal" };
+    case "not-signed-in":
+      return { label: "Not Signed In", cls: "pill-warning" };
+    case "cli-missing":
+      return { label: "CLI Not Installed", cls: "pill-warning" };
+    case "dashboard-only":
+    default:
+      return { label: "Dashboard Billing", cls: "" };
+  }
+}
+
+function formatUsdMonthly(val) {
+  if (val === null || val === undefined || val === "") return "—";
+  const n = Number(val);
+  if (!Number.isFinite(n) || n < 0) return "—";
+  return `$${n.toLocaleString("en-US", { maximumFractionDigits: n % 1 === 0 ? 0 : 2 })}/mo`;
+}
+
 export function buildOptimizerReportHtml({ project, workflow, optimizer }) {
   const projectName = optimizer?.contract?.project_name || project?.projectName || "Project";
   const platformLabel = project?.platformLabel || project?.platform || "App";
@@ -109,6 +227,9 @@ export function buildOptimizerReportHtml({ project, workflow, optimizer }) {
         ? "Task-Related Area Scope"
         : "Focused Module Scope";
 
+  const criteria = optimizer?.criteria || null;
+  const cloudBaselines = optimizer?.cloudBaselines || null;
+  const cloudProviders = Array.isArray(cloudBaselines?.providers) ? cloudBaselines.providers : [];
   const dossier = optimizer?.research_dossier || null;
   const survey = dossier?.codebase_survey || null;
   const findings = Array.isArray(dossier?.research_findings) ? dossier.research_findings : [];
@@ -119,6 +240,167 @@ export function buildOptimizerReportHtml({ project, workflow, optimizer }) {
   const goals = optimizer?.goals || null;
   const forecasts = Array.isArray(goals?.project_forecasts) ? goals.project_forecasts : [];
   const wins = Array.isArray(optimizer?.wins) ? optimizer.wins : [];
+
+  const activeGoalLabels = [];
+  if (criteria?.goals?.performance) activeGoalLabels.push("Improve Performance");
+  if (criteria?.goals?.efficiency) activeGoalLabels.push("Improve Efficiency");
+  if (criteria?.goals?.cost) activeGoalLabels.push("Lower Costs");
+
+  const showCriteriaOrCloud = Boolean(criteria?.confirmed || cloudProviders.length > 0);
+  const perTargetPicks =
+    criteria?.perTargetTradeoffs && typeof criteria.perTargetTradeoffs === "object"
+      ? Object.entries(criteria.perTargetTradeoffs).filter(([k, v]) => k && v)
+      : [];
+  const totalTrackedMonthlySpend = cloudProviders
+    .filter((p) => !p?.skipped && Number.isFinite(Number(p?.monthlySpendUsd)))
+    .reduce((sum, p) => sum + Number(p.monthlySpendUsd), 0);
+  const hasAnyMonthlySpend = cloudProviders.some(
+    (p) => !p?.skipped && p?.monthlySpendUsd !== null && p?.monthlySpendUsd !== undefined && Number.isFinite(Number(p.monthlySpendUsd))
+  );
+
+  const criteriaAndCloudHtml = showCriteriaOrCloud
+    ? `
+    <section class="section">
+      <h2>Optimization Goals, Trade-Off Priority &amp; Cloud Usage Baselines</h2>
+      <div class="card avoid-break" style="gap:9px;">
+        <div class="card-head">
+          <div>
+            <div class="mini-label">Confirmed Optimization Criteria</div>
+            <div class="chip-row" style="margin-top:4px;">
+              ${
+                activeGoalLabels.length
+                  ? activeGoalLabels
+                      .map((lbl) => `<span class="pill ${lbl === "Lower Costs" ? "pill-success" : "pill-royal"}">${esc(lbl)}</span>`)
+                      .join("")
+                  : `<span class="pill">Performance (Default)</span>`
+              }
+            </div>
+          </div>
+          <div style="text-align:right;">
+            <div class="mini-label">Trade-Off Tie-Breaker</div>
+            <span class="pill pill-royal">${esc(formatTradeoffPriorityLabel(criteria?.tradeoffPriority))}</span>
+          </div>
+        </div>
+        ${
+          criteria?.notes
+            ? `
+            <div class="sub-box">
+              <div class="mini-label">Guardrails &amp; Constraints</div>
+              <div class="small-text">${esc(criteria.notes)}</div>
+            </div>
+          `
+            : ""
+        }
+        ${
+          perTargetPicks.length
+            ? `
+            <div class="sub-box">
+              <div class="mini-label">Per-Target Trade-Off Selections</div>
+              <div class="chip-row" style="margin-top:3px;">
+                ${perTargetPicks
+                  .map(([tid, optId]) => {
+                    const matchedItem = items.find((it) => it.id === tid);
+                    const matchedOpt = Array.isArray(matchedItem?.tradeoff_options)
+                      ? matchedItem.tradeoff_options.find((o) => o.id === optId)
+                      : null;
+                    const itemLabel = matchedItem?.title || tid;
+                    const optLabel = matchedOpt?.label || optId;
+                    return `<span class="pill pill-royal">${esc(itemLabel)}: ${esc(optLabel)}</span>`;
+                  })
+                  .join("")}
+              </div>
+            </div>
+          `
+            : ""
+        }
+        ${
+          cloudProviders.length > 0 || cloudBaselines?.customMonthlyBudgetUsd != null || cloudBaselines?.billingNotes
+            ? `
+            <div style="margin-top:2px;">
+              <div class="card-head" style="margin-bottom:6px;align-items:center;">
+                <div class="mini-label" style="margin:0;">Cloud &amp; Metered API Usage Baselines</div>
+                <div class="chip-row">
+                  <span class="pill ${cloudBaselines?.baselineMode === "live-cloud" ? "pill-success" : "pill-warning"}">${esc(
+                    cloudBaselines?.baselineMode === "live-cloud"
+                      ? "Live Cloud Telemetry"
+                      : "Code & Spend Estimates Only"
+                  )}</span>
+                  ${hasAnyMonthlySpend ? `<span class="pill pill-royal">Tracked Spend: ${esc(formatUsdMonthly(totalTrackedMonthlySpend))}</span>` : ""}
+                  ${
+                    cloudBaselines?.customMonthlyBudgetUsd != null
+                      ? `<span class="pill">Budget Target: ${esc(formatUsdMonthly(cloudBaselines.customMonthlyBudgetUsd))}</span>`
+                      : ""
+                  }
+                </div>
+              </div>
+              ${
+                cloudProviders.length > 0
+                  ? `
+                <table class="roi-table">
+                  <thead>
+                    <tr>
+                      <th style="width:24%;">Provider</th>
+                      <th style="width:24%;">Detected Services</th>
+                      <th style="width:24%;">Sign-In Status</th>
+                      <th style="width:28%;">Est. Monthly Spend &amp; Usage</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    ${cloudProviders
+                      .map((p) => {
+                        const badge = formatCloudAuthBadge(p?.authStatus);
+                        const services = Array.isArray(p?.detectedServices) ? p.detectedServices : [];
+                        return `
+                        <tr class="avoid-break"${p?.skipped ? ` style="opacity:0.65;"` : ""}>
+                          <td>
+                            <div class="td-title">${esc(p?.name || p?.id || "Provider")}</div>
+                            <div class="chip-row" style="margin-top:3px;">
+                              <span class="pill">${p?.detectedInCode ? "Auto-detected" : "Added manually"}</span>
+                              ${p?.skipped ? `<span class="pill pill-warning">Skipped</span>` : ""}
+                            </div>
+                          </td>
+                          <td>
+                            ${
+                              services.length
+                                ? `<div class="chip-row">${services.map((s) => `<span class="pill">${esc(s)}</span>`).join("")}</div>`
+                                : `<span class="td-sub">—</span>`
+                            }
+                          </td>
+                          <td>
+                            <span class="pill ${badge.cls}">${esc(badge.label)}</span>
+                            ${p?.accountLabel ? `<div class="td-sub" style="margin-top:3px;">${esc(p.accountLabel)}</div>` : ""}
+                          </td>
+                          <td>
+                            <div class="td-title mono">${esc(formatUsdMonthly(p?.monthlySpendUsd))}</div>
+                            ${p?.usageSummary ? `<div class="td-sub">${esc(p.usageSummary)}</div>` : ""}
+                          </td>
+                        </tr>
+                      `;
+                      })
+                      .join("")}
+                  </tbody>
+                </table>
+              `
+                  : ""
+              }
+              ${
+                cloudBaselines?.billingNotes
+                  ? `
+                  <div class="sub-box" style="margin-top:8px;">
+                    <div class="mini-label">Billing &amp; Usage Notes</div>
+                    <div class="small-text">${esc(cloudBaselines.billingNotes)}</div>
+                  </div>
+                `
+                  : ""
+              }
+            </div>
+          `
+            : ""
+        }
+      </div>
+    </section>
+  `
+    : "";
 
   const unit = String(goals?.unit || "").trim();
   const isComposite = isCompositeIndexUnit(unit, goals?.metric_name);
@@ -174,6 +456,31 @@ export function buildOptimizerReportHtml({ project, workflow, optimizer }) {
         ${items
           .map((it, idx) => {
             const mechs = Array.isArray(it.researched_mechanisms) ? it.researched_mechanisms : [];
+            const impacts = it.criteria_impacts && typeof it.criteria_impacts === "object" ? it.criteria_impacts : null;
+            const impactPills = impacts
+              ? [
+                  impacts.performance === "improves"
+                    ? `<span class="pill pill-royal">+Speed</span>`
+                    : impacts.performance === "tradeoff"
+                      ? `<span class="pill pill-warning">Speed Trade-Off</span>`
+                      : "",
+                  impacts.efficiency === "improves"
+                    ? `<span class="pill pill-royal">+Efficiency</span>`
+                    : impacts.efficiency === "tradeoff"
+                      ? `<span class="pill pill-warning">Efficiency Trade-Off</span>`
+                      : "",
+                  impacts.cost === "improves"
+                    ? `<span class="pill pill-success">-Cloud Bill</span>`
+                    : impacts.cost === "tradeoff"
+                      ? `<span class="pill pill-warning">Cost Trade-Off</span>`
+                      : "",
+                ].filter(Boolean)
+              : [];
+            const chosenOptId = criteria?.perTargetTradeoffs?.[it.id] || "";
+            const chosenOpt =
+              chosenOptId && Array.isArray(it.tradeoff_options)
+                ? it.tradeoff_options.find((o) => o.id === chosenOptId)
+                : null;
             return `
             <article class="card avoid-break">
               <div class="card-head">
@@ -181,6 +488,12 @@ export function buildOptimizerReportHtml({ project, workflow, optimizer }) {
                 <span class="pill pill-royal">${esc(it.category || "codebase")}</span>
               </div>
               <p class="body-text">${esc(it.benchmark_summary || "")}</p>
+              ${impactPills.length ? `<div class="chip-row">${impactPills.join("")}</div>` : ""}
+              ${
+                chosenOpt
+                  ? `<div class="sub-box"><div class="mini-label">Chosen Trade-Off Direction</div><div class="small-text"><strong>${esc(chosenOpt.label)}:</strong> ${esc(chosenOpt.gains || "")}${chosenOpt.tradeoff ? ` (Trade-off: ${esc(chosenOpt.tradeoff)})` : ""}</div></div>`
+                  : ""
+              }
               ${
                 mechs.length
                   ? `
@@ -338,7 +651,13 @@ export function buildOptimizerReportHtml({ project, workflow, optimizer }) {
             ${
               Array.isArray(f.sources) && f.sources.length
                 ? `<div class="sources-row"><span class="mini-label" style="margin:0;">Sources:</span> ${f.sources
-                    .map((s) => `<a class="source-link" href="${esc(s.url || "#")}">${esc(s.title || s.url)}</a>`)
+                    .map((s) => {
+                      const rawUrl = typeof s?.url === "string" ? s.url.trim() : "";
+                      const label = esc(s?.title || rawUrl || "Source");
+                      return /^https?:\/\//i.test(rawUrl)
+                        ? `<a class="source-link" href="${esc(rawUrl)}">${label}</a>`
+                        : `<span class="source-link">${label}</span>`;
+                    })
                     .join(" · ")}</div>`
                 : ""
             }
@@ -726,6 +1045,7 @@ export function buildOptimizerReportHtml({ project, workflow, optimizer }) {
     </div>
     <div class="hero-pills">
       <span class="hero-pill">Lossless &amp; Zero-Regression Locked ✓</span>
+      ${activeGoalLabels.length && criteria?.confirmed ? `<span class="hero-pill">Goals: ${esc(activeGoalLabels.join(" · "))}</span>` : ""}
       <span class="hero-pill">${items.length} Optimization Target${items.length === 1 ? "" : "s"}</span>
       ${findings.length ? `<span class="hero-pill">${findings.length} Deep Research Finding${findings.length === 1 ? "" : "s"}</span>` : ""}
       ${wins.length ? `<span class="hero-pill">${wins.length} Verified Win${wins.length === 1 ? "" : "s"}</span>` : ""}
@@ -756,6 +1076,7 @@ export function buildOptimizerReportHtml({ project, workflow, optimizer }) {
     </div>
   </section>
 
+  ${criteriaAndCloudHtml}
   ${targetsHtml}
   ${roiHtml}
   ${dossierHtml}
@@ -774,17 +1095,65 @@ export function exportOptimizerReportPdf({
   workflow,
   optimizer,
   outputPath = "",
+  scopedDataDir = "",
+  scopedDataDirs = [],
+  dataDir = "",
+  demoDir = "",
   openAfterExport = true,
 }) {
   const projectName = optimizer?.contract?.project_name || project?.projectName || "project";
   const now = new Date();
   const stamp = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}-${String(now.getHours()).padStart(2, "0")}${String(now.getMinutes()).padStart(2, "0")}`;
   const downloadsDir = path.join(os.homedir(), "Downloads");
-  const baseDir = outputPath
-    ? path.dirname(path.resolve(outputPath))
+  const extraScoped = [
+    ...(Array.isArray(scopedDataDirs) ? scopedDataDirs : []),
+    ...(scopedDataDir ? [scopedDataDir] : []),
+    ...(project?.sourceType === "demo" && demoDir ? [demoDir] : []),
+  ].filter(Boolean);
+  const allowedRoots = [
+    project?.localPath || "",
+    downloadsDir,
+    os.tmpdir(),
+    ...extraScoped,
+  ].filter(Boolean);
+  const isAllowedOutput = (candidatePath) => {
+    if (!candidatePath) return false;
+    if (dataDir && isInsideRoot(candidatePath, dataDir)) {
+      return extraScoped.some((root) => isInsideRoot(candidatePath, root));
+    }
+    return allowedRoots.some((root) => isInsideRoot(candidatePath, root));
+  };
+
+  let requestedOutput = "";
+  if (outputPath && String(outputPath).trim()) {
+    const rawOut = String(outputPath).trim();
+    if (rawOut.includes("\0")) {
+      throw new Error("Invalid export outputPath: NUL byte rejected.");
+    }
+    const resolvedRaw = path.resolve(rawOut);
+    assertNotSymlink(resolvedRaw);
+    const canonOut = canonicalPath(rawOut);
+    if (!canonOut) {
+      throw new Error("Invalid export outputPath: could not resolve canonical path.");
+    }
+    const outExt = path.extname(canonOut).toLowerCase();
+    if (outExt !== ".pdf" && outExt !== ".html") {
+      throw new Error("Export outputPath must have a .pdf or .html extension.");
+    }
+    const allowed = isAllowedOutput(canonOut);
+    if (!allowed) {
+      throw new Error(
+        "Forbidden: export outputPath must be inside the active project directory, ~/Downloads, the temp directory, or the active project's scoped data directory."
+      );
+    }
+    requestedOutput = canonOut;
+  }
+
+  const baseDir = requestedOutput
+    ? path.dirname(requestedOutput)
     : fs.existsSync(downloadsDir)
-      ? downloadsDir
-      : os.tmpdir();
+      ? canonicalPath(downloadsDir)
+      : canonicalPath(os.tmpdir());
   fs.mkdirSync(baseDir, { recursive: true });
 
   const html = buildOptimizerReportHtml({ project, workflow, optimizer });
@@ -792,13 +1161,18 @@ export function exportOptimizerReportPdf({
 
   let targetFile = "";
   let format = "pdf";
+  const wantsHtml = requestedOutput ? path.extname(requestedOutput).toLowerCase() === ".html" : false;
 
-  if (chromeBin) {
-    targetFile = outputPath
-      ? path.resolve(outputPath)
-      : path.join(baseDir, `${slugify(projectName)}-optimizations-${stamp}.pdf`);
-    const tmpHtml = path.join(os.tmpdir(), `bs-opt-pdf-${process.pid}-${Date.now()}.html`);
-    fs.writeFileSync(tmpHtml, html, "utf8");
+  if (chromeBin && !wantsHtml) {
+    targetFile = requestedOutput || path.join(baseDir, `${slugify(projectName)}-optimizations-${stamp}.pdf`);
+    if (!isAllowedOutput(targetFile)) {
+      throw new Error("Forbidden: resolved export targetFile escaped allowed roots.");
+    }
+    assertNotSymlink(targetFile);
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "bs-pdf-"));
+    const tmpHtml = path.join(tmpDir, "report.html");
+    const tmpOut = `${targetFile}.${process.pid}.${crypto.randomBytes(8).toString("hex")}.tmp`;
+    fs.writeFileSync(tmpHtml, html, { encoding: "utf8", flag: "wx", mode: 0o600 });
     try {
       execFileSync(
         chromeBin,
@@ -807,32 +1181,70 @@ export function exportOptimizerReportPdf({
           "--disable-gpu",
           "--no-sandbox",
           "--no-pdf-header-footer",
-          `--print-to-pdf=${targetFile}`,
-          `file://${tmpHtml}`,
+          `--print-to-pdf=${tmpOut}`,
+          pathToFileURL(tmpHtml).href,
         ],
         { timeout: 30000, stdio: ["ignore", "pipe", "pipe"] }
       );
+      assertNotSymlink(targetFile);
+      if (!fs.existsSync(tmpOut)) {
+        throw new Error("Headless browser did not produce temporary PDF output.");
+      }
+      fs.renameSync(tmpOut, targetFile);
+    } catch (err) {
+      try {
+        fs.rmSync(tmpOut, { force: true });
+      } catch {
+        // ignore cleanup error
+      }
+      throw err;
     } finally {
       try {
-        fs.rmSync(tmpHtml, { force: true });
+        fs.rmSync(tmpDir, { recursive: true, force: true });
       } catch {
         // ignore
       }
     }
   } else {
     format = "html";
-    targetFile = outputPath
-      ? path.resolve(outputPath).replace(/\.pdf$/i, ".html")
+    targetFile = requestedOutput
+      ? requestedOutput.replace(/\.pdf$/i, ".html")
       : path.join(baseDir, `${slugify(projectName)}-optimizations-${stamp}.html`);
-    fs.writeFileSync(targetFile, html, "utf8");
+    if (!isAllowedOutput(targetFile)) {
+      throw new Error("Forbidden: resolved export targetFile escaped allowed roots.");
+    }
+    assertNotSymlink(targetFile);
+    const tmpOut = `${targetFile}.${process.pid}.${crypto.randomBytes(8).toString("hex")}.tmp`;
+    try {
+      fs.writeFileSync(tmpOut, html, { encoding: "utf8", flag: "wx", mode: 0o600 });
+      assertNotSymlink(targetFile);
+      fs.renameSync(tmpOut, targetFile);
+    } catch (err) {
+      try {
+        fs.rmSync(tmpOut, { force: true });
+      } catch {
+        // ignore cleanup error
+      }
+      throw err;
+    }
   }
 
   let opened = false;
-  if (openAfterExport && fs.existsSync(targetFile)) {
+  const finalExt = path.extname(targetFile).toLowerCase();
+  const canAutoOpen =
+    openAfterExport &&
+    fs.existsSync(targetFile) &&
+    (finalExt === ".pdf" || finalExt === ".html") &&
+    isAllowedOutput(targetFile);
+  if (canAutoOpen) {
     try {
-      const cmd = process.platform === "darwin" ? "open" : process.platform === "win32" ? "cmd" : "xdg-open";
-      const args = process.platform === "win32" ? ["/c", "start", "", targetFile] : [targetFile];
-      const child = spawn(cmd, args, { detached: true, stdio: "ignore" });
+      const child =
+        process.platform === "win32"
+          ? spawn("explorer.exe", [targetFile], { detached: true, stdio: "ignore", windowsHide: true })
+          : spawn(process.platform === "darwin" ? "open" : "xdg-open", [targetFile], {
+              detached: true,
+              stdio: "ignore",
+            });
       child.unref();
       opened = true;
     } catch {

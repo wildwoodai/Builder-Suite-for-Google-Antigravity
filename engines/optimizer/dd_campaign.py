@@ -358,6 +358,8 @@ def campaign_paths(campaign_dir: Path) -> Dict[str, Path]:
         "baseline_progress": campaign_dir / "baseline_progress.json",
         "user_selection": campaign_dir / "user_selection.json",
         "goals": campaign_dir / "goals.json",
+        "optimization_criteria": campaign_dir / "optimization_criteria.json",
+        "cloud_baselines": campaign_dir / "cloud_baselines.json",
     }
 
 
@@ -547,6 +549,11 @@ def _entry_is_fully_valid(
 # ---------------------------------------------------------------------------
 
 VALID_DISCOVERY_CATEGORIES = {"codebase", "internal-resource", "external-provider"}
+VALID_OPTIMIZATION_CRITERIA = ("performance", "efficiency", "cost")
+VALID_OPTIMIZATION_CRITERIA_SET = set(VALID_OPTIMIZATION_CRITERIA)
+VALID_CRITERIA_IMPACT_VALUES = {"improves", "neutral", "tradeoff"}
+VALID_TRADEOFF_FAVORS = {"performance", "efficiency", "cost", "balanced"}
+VALID_TRADEOFF_PRIORITIES = ("pareto-choose", "performance", "efficiency", "cost")
 VALID_RESEARCH_SCOPES = {"entire-app", "task-area"}
 VALID_RESEARCH_SOURCE_KINDS = {
     "official-docs",
@@ -791,6 +798,156 @@ def validate_research_dossier(
     return (len(errors) == 0), errors, dossier
 
 
+def _validate_criteria_impacts(
+    raw_impacts: Any,
+    context: str,
+) -> Tuple[List[str], Dict[str, str]]:
+    """Validate optional criteria_impacts mapping performance|efficiency|cost -> improves|neutral|tradeoff."""
+    errors: List[str] = []
+    norm: Dict[str, str] = {}
+    if not isinstance(raw_impacts, dict):
+        return [
+            f"{context}: criteria_impacts must be a JSON object mapping "
+            f"{sorted(VALID_OPTIMIZATION_CRITERIA_SET)} to {sorted(VALID_CRITERIA_IMPACT_VALUES)}."
+        ], {}
+    for k, v in raw_impacts.items():
+        if not isinstance(k, str) or not k.strip():
+            errors.append(
+                f"{context}: criteria_impacts contains invalid key {k!r} "
+                f"(must be one of {sorted(VALID_OPTIMIZATION_CRITERIA_SET)})."
+            )
+            continue
+        k_norm = k.strip().lower()
+        if k_norm not in VALID_OPTIMIZATION_CRITERIA_SET:
+            errors.append(
+                f"{context}: criteria_impacts has invalid key '{k}' "
+                f"(must be one of {sorted(VALID_OPTIMIZATION_CRITERIA_SET)})."
+            )
+            continue
+        if not isinstance(v, str) or v.strip().lower() not in VALID_CRITERIA_IMPACT_VALUES:
+            errors.append(
+                f"{context}: criteria_impacts['{k}'] has invalid value {v!r} "
+                f"(must be one of {sorted(VALID_CRITERIA_IMPACT_VALUES)})."
+            )
+            continue
+        norm[k_norm] = v.strip().lower()
+    return errors, norm
+
+
+def _validate_tradeoff_options(
+    raw_options: Any,
+    context: str,
+) -> Tuple[List[str], List[Dict[str, Any]]]:
+    """Validate optional tradeoff_options list of oppositional choices on a discovery item."""
+    errors: List[str] = []
+    norm_options: List[Dict[str, Any]] = []
+    if not isinstance(raw_options, list):
+        return [f"{context}: tradeoff_options must be a list of option objects."], []
+    seen_opt_ids: set[str] = set()
+    for opt_idx, opt in enumerate(raw_options):
+        if not isinstance(opt, dict):
+            errors.append(f"{context}: tradeoff_options[{opt_idx}] must be an object.")
+            continue
+        raw_id = opt.get("id")
+        raw_label = opt.get("label")
+        raw_favors = opt.get("favors")
+        raw_gains = opt.get("gains")
+        raw_tradeoff = opt.get("tradeoff")
+
+        opt_id = raw_id.strip() if isinstance(raw_id, str) else ""
+        opt_label = raw_label.strip() if isinstance(raw_label, str) else ""
+        opt_favors = raw_favors.strip().lower() if isinstance(raw_favors, str) else ""
+        opt_gains = raw_gains.strip() if isinstance(raw_gains, str) else ""
+        opt_tradeoff = raw_tradeoff.strip() if isinstance(raw_tradeoff, str) else ""
+
+        if not opt_id:
+            errors.append(f"{context}: tradeoff_options[{opt_idx}] missing non-empty string 'id'.")
+        elif opt_id in seen_opt_ids:
+            errors.append(f"{context}: tradeoff_options[{opt_idx}] duplicate option id '{opt_id}'.")
+        else:
+            seen_opt_ids.add(opt_id)
+
+        if not opt_label:
+            errors.append(f"{context}: tradeoff_options[{opt_idx}] missing non-empty string 'label'.")
+        if opt_favors not in VALID_TRADEOFF_FAVORS:
+            errors.append(
+                f"{context}: tradeoff_options[{opt_idx}] invalid favors {raw_favors!r} "
+                f"(must be one of {sorted(VALID_TRADEOFF_FAVORS)})."
+            )
+        if not opt_gains:
+            errors.append(f"{context}: tradeoff_options[{opt_idx}] missing non-empty string 'gains'.")
+        if not opt_tradeoff:
+            errors.append(f"{context}: tradeoff_options[{opt_idx}] missing non-empty string 'tradeoff'.")
+
+        norm_opt: Dict[str, Any] = {
+            "id": opt_id,
+            "label": opt_label,
+            "favors": opt_favors,
+            "gains": opt_gains,
+            "tradeoff": opt_tradeoff,
+        }
+        if opt.get("recommended") is not None:
+            norm_opt["recommended"] = bool(opt.get("recommended"))
+        if isinstance(opt.get("notes"), str) and opt["notes"].strip():
+            norm_opt["notes"] = opt["notes"].strip()
+        norm_options.append(norm_opt)
+    return errors, norm_options
+
+
+def parse_optimization_goals(raw_goals: str) -> Tuple[bool, List[str], Dict[str, bool]]:
+    """Parse --goals from CSV ('performance,cost'), JSON array, JSON object, or @file.json."""
+    text = str(raw_goals or "").strip()
+    if not text:
+        return False, ["At least one optimization goal must be selected (performance, efficiency, cost)."], {}
+
+    goals_map: Dict[str, bool] = {k: False for k in VALID_OPTIMIZATION_CRITERIA}
+    errors: List[str] = []
+
+    if text.startswith("@") or text.startswith("{") or text.startswith("["):
+        try:
+            parsed = _load_json_arg(text)
+        except Exception as exc:
+            return False, [f"Invalid JSON for --goals: {exc}"], {}
+        if isinstance(parsed, dict):
+            for k, v in parsed.items():
+                if not isinstance(k, str) or k.strip().lower() not in VALID_OPTIMIZATION_CRITERIA_SET:
+                    errors.append(
+                        f"Invalid goal key {k!r} (must be one of {list(VALID_OPTIMIZATION_CRITERIA)})."
+                    )
+                    continue
+                if not isinstance(v, bool):
+                    errors.append(f"Goal '{k}' must be a boolean true/false (got {v!r}).")
+                    continue
+                goals_map[k.strip().lower()] = v
+        elif isinstance(parsed, list):
+            for idx, item in enumerate(parsed):
+                if not isinstance(item, str) or item.strip().lower() not in VALID_OPTIMIZATION_CRITERIA_SET:
+                    errors.append(
+                        f"Invalid goal entry at index {idx}: {item!r} "
+                        f"(must be one of {list(VALID_OPTIMIZATION_CRITERIA)})."
+                    )
+                    continue
+                goals_map[item.strip().lower()] = True
+        else:
+            errors.append("--goals JSON must be an object or array of goal names.")
+    else:
+        tokens = [tok.strip().lower() for tok in text.split(",") if tok.strip()]
+        if not tokens:
+            errors.append("At least one optimization goal must be selected (performance, efficiency, cost).")
+        for tok in tokens:
+            if tok not in VALID_OPTIMIZATION_CRITERIA_SET:
+                errors.append(
+                    f"Invalid goal '{tok}' (must be one of {list(VALID_OPTIMIZATION_CRITERIA)})."
+                )
+            else:
+                goals_map[tok] = True
+
+    if not errors and not any(goals_map.values()):
+        errors.append("At least one optimization goal must be enabled (performance, efficiency, cost).")
+
+    return (len(errors) == 0), errors, goals_map
+
+
 def validate_discovery_items(
     items: Sequence[Dict[str, Any]],
     valid_research_ids: Optional[Sequence[str]] = None,
@@ -869,7 +1026,33 @@ def validate_discovery_items(
         est_hours = float(raw.get("estimated_hours", 2.0))
         may_affect_quality = bool(raw.get("may_affect_output_quality", False))
         files_involved = [str(f).strip() for f in (raw.get("files_involved") or []) if str(f).strip()]
-        normalized.append({
+
+        has_criteria_impacts = "criteria_impacts" in raw and raw["criteria_impacts"] is not None
+        norm_criteria_impacts: Dict[str, str] = {}
+        if has_criteria_impacts:
+            ci_errs, norm_criteria_impacts = _validate_criteria_impacts(
+                raw["criteria_impacts"], context=f"Item '{item_id}'"
+            )
+            errors.extend(ci_errs)
+
+        has_tradeoff_options = "tradeoff_options" in raw and raw["tradeoff_options"] is not None
+        norm_tradeoff_options: List[Dict[str, Any]] = []
+        if has_tradeoff_options:
+            to_errs, norm_tradeoff_options = _validate_tradeoff_options(
+                raw["tradeoff_options"], context=f"Item '{item_id}'"
+            )
+            errors.extend(to_errs)
+
+        norm_tradeoff_summary: Optional[str] = None
+        if "tradeoff_summary" in raw and raw["tradeoff_summary"] is not None:
+            if not isinstance(raw["tradeoff_summary"], str):
+                errors.append(f"Item '{item_id}': tradeoff_summary must be a string.")
+            else:
+                ts = raw["tradeoff_summary"].strip()
+                if ts:
+                    norm_tradeoff_summary = ts
+
+        norm_item: Dict[str, Any] = {
             "id": item_id,
             "category": cat,
             "title": title,
@@ -885,7 +1068,14 @@ def validate_discovery_items(
             "may_affect_output_quality": may_affect_quality,
             "quality_policy": "LOSSLESS_REQUIRED_BY_DEFAULT",
             "allowlist_hint": raw.get("allowlist_hint", []),
-        })
+        }
+        if has_criteria_impacts:
+            norm_item["criteria_impacts"] = norm_criteria_impacts
+        if has_tradeoff_options:
+            norm_item["tradeoff_options"] = norm_tradeoff_options
+        if norm_tradeoff_summary is not None:
+            norm_item["tradeoff_summary"] = norm_tradeoff_summary
+        normalized.append(norm_item)
 
     return (len(errors) == 0), errors, normalized
 
@@ -2264,6 +2454,56 @@ def _scaffold_living_memory(paths: Dict[str, Path], contract: Dict[str, Any]) ->
 # CLI subcommands
 # ---------------------------------------------------------------------------
 
+def cmd_record_criteria(args: argparse.Namespace) -> int:
+    cdir = Path(args.campaign_dir).resolve()
+    paths = campaign_paths(cdir)
+    paths["root"].mkdir(parents=True, exist_ok=True)
+    ensure_git_info_exclude(cdir)
+
+    ok, errors, goals_map = parse_optimization_goals(args.goals)
+    if not ok:
+        print(json.dumps({"valid": False, "errors": errors}, indent=2), file=sys.stderr)
+        return 2
+
+    per_target_tradeoffs: Dict[str, str] = {}
+    if getattr(args, "per_target_tradeoffs", ""):
+        try:
+            raw_pt = _load_json_arg(args.per_target_tradeoffs)
+        except Exception as exc:
+            print(json.dumps({"valid": False, "errors": [f"Invalid JSON for --per-target-tradeoffs: {exc}"]}, indent=2), file=sys.stderr)
+            return 2
+        if not isinstance(raw_pt, dict):
+            print(json.dumps({"valid": False, "errors": ["--per-target-tradeoffs must be a JSON object mapping target_id -> option_id."]}, indent=2), file=sys.stderr)
+            return 2
+        pt_errors: List[str] = []
+        for k, v in raw_pt.items():
+            if not isinstance(k, str) or not k.strip() or not isinstance(v, str) or not v.strip():
+                pt_errors.append(f"Invalid per-target trade-off entry {k!r}: {v!r} (both target_id and option_id must be non-empty strings).")
+            else:
+                per_target_tradeoffs[k.strip()] = v.strip()
+        if pt_errors:
+            print(json.dumps({"valid": False, "errors": pt_errors}, indent=2), file=sys.stderr)
+            return 2
+
+    now = utc_now()
+    selected_goals = [k for k in VALID_OPTIMIZATION_CRITERIA if goals_map[k]]
+    record: Dict[str, Any] = {
+        "confirmed": True,
+        "confirmedAt": now,
+        "updatedAt": now,
+        "goals": goals_map,
+        "selected_goals": selected_goals,
+        "tradeoffPriority": args.tradeoff_priority,
+        "tradeoff_priority": args.tradeoff_priority,
+        "notes": str(args.notes or "").strip(),
+        "perTargetTradeoffs": per_target_tradeoffs,
+        "per_target_tradeoffs": per_target_tradeoffs,
+    }
+    save_json(paths["optimization_criteria"], record)
+    print(json.dumps(record, indent=2))
+    return 0
+
+
 def cmd_record_research(args: argparse.Namespace) -> int:
     cdir = Path(args.campaign_dir).resolve()
     paths = campaign_paths(cdir)
@@ -2841,9 +3081,36 @@ def cmd_set_goals(args: argparse.Namespace) -> int:
 
     project_forecasts: List[Dict[str, Any]] = []
     if getattr(args, "project_forecasts", ""):
-        raw_pf = json.loads(args.project_forecasts)
-        for pf in raw_pf:
+        raw_pf = _load_json_arg(args.project_forecasts)
+        for idx, pf in enumerate(raw_pf):
             pf_entry = dict(pf)
+            if "criteria_impacts" in pf_entry and pf_entry["criteria_impacts"] is not None:
+                ci_errs, norm_ci = _validate_criteria_impacts(
+                    pf_entry["criteria_impacts"],
+                    context=f"project_forecasts[{idx}] ({pf_entry.get('id', idx)})",
+                )
+                if ci_errs:
+                    print(json.dumps({"valid": False, "errors": ci_errs}, indent=2), file=sys.stderr)
+                    return 2
+                pf_entry["criteria_impacts"] = norm_ci
+            if "tradeoff_note" in pf_entry and pf_entry["tradeoff_note"] is not None:
+                if not isinstance(pf_entry["tradeoff_note"], str):
+                    print(
+                        json.dumps(
+                            {
+                                "valid": False,
+                                "errors": [f"project_forecasts[{idx}]: tradeoff_note must be a string."],
+                            },
+                            indent=2,
+                        ),
+                        file=sys.stderr,
+                    )
+                    return 2
+                tn_clean = pf_entry["tradeoff_note"].strip()
+                if tn_clean:
+                    pf_entry["tradeoff_note"] = tn_clean
+                else:
+                    pf_entry.pop("tradeoff_note", None)
             pf_fleet = int(pf_entry.get("fleet_size", fleet_size))
             mh = pf_entry.get("est_hours_modest") if pf_entry.get("est_hours_modest") is not None else pf_entry.get("modest_hours")
             ah = pf_entry.get("est_hours_ambitious") if pf_entry.get("est_hours_ambitious") is not None else pf_entry.get("ambitious_hours")
@@ -2905,6 +3172,9 @@ def cmd_set_goals(args: argparse.Namespace) -> int:
         },
         "project_forecasts": project_forecasts,
     }
+    tradeoff_summary = str(getattr(args, "tradeoff_summary", "") or "").strip()
+    if tradeoff_summary:
+        goals["tradeoff_summary"] = tradeoff_summary
     save_json(paths["goals"], goals)
     if paths["baseline_progress"].exists():
         bp = load_json(paths["baseline_progress"], default={}) or {}
@@ -3200,6 +3470,35 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub = p.add_subparsers(dest="command", required=True)
 
+    # record-criteria (Phase 00-Pre optimization criteria & trade-off priority)
+    sp = sub.add_parser(
+        "record-criteria",
+        help="Persist Phase 00-Pre optimization criteria (performance, efficiency, cost) and trade-off priority into optimization_criteria.json",
+    )
+    sp.add_argument("--campaign-dir", required=True)
+    sp.add_argument(
+        "--goals",
+        required=True,
+        help=(
+            'Optimization criteria as CSV (e.g. "performance,cost"), JSON array '
+            '(e.g. \'["performance","cost"]\'), JSON object '
+            '(e.g. \'{"performance":true,"efficiency":false,"cost":true}\'), or @path/to/file.json.'
+        ),
+    )
+    sp.add_argument(
+        "--tradeoff-priority",
+        choices=list(VALID_TRADEOFF_PRIORITIES),
+        default="pareto-choose",
+        help="Tie-breaker priority when criteria conflict (pareto-choose | performance | efficiency | cost).",
+    )
+    sp.add_argument("--notes", default="", help="Optional constraints or notes for the selected optimization criteria.")
+    sp.add_argument(
+        "--per-target-tradeoffs",
+        default="",
+        help="Optional JSON object (or @file.json) mapping target_id -> chosen tradeoff option id.",
+    )
+    sp.set_defaults(func=cmd_record_criteria)
+
     # record-research (MANDATORY Phase 00A full codebase survey + Phase 00B deep external research)
     sp = sub.add_parser(
         "record-research",
@@ -3237,7 +3536,9 @@ def build_parser() -> argparse.ArgumentParser:
             'JSON array (or @file.json) of benchmarkable optimization opportunities. Required keys per item: '
             'id, category (codebase|internal-resource|external-provider), title, benchmark_metric, '
             'benchmark_unit, benchmark_summary, researched_mechanisms, research_refs, estimated_hours. '
-            'Optional: direction (maximize|minimize), may_affect_output_quality (bool), files_involved, notes.'
+            'Optional: direction (maximize|minimize), may_affect_output_quality (bool), files_involved, '
+            'criteria_impacts ({performance|efficiency|cost: improves|neutral|tradeoff}), '
+            'tradeoff_options ([{id,label,favors,gains,tradeoff}]), tradeoff_summary, notes.'
         ),
     )
     sp.add_argument("--options", default="", help='Optional JSON array of tiered scope/cost options: [{"id","label","scope_summary","includes_items","extends_option","estimated_hours","fleet_size"}]')
@@ -3455,10 +3756,16 @@ def build_parser() -> argparse.ArgumentParser:
         "--project-forecasts",
         default="",
         help=(
-            'Optional JSON array of per-project measured baselines & expected ROI forecasts: '
+            'Optional JSON array (or @file.json) of per-project measured baselines & expected ROI forecasts: '
             '[{"id","title","baseline_display","modest_display","ambitious_display","expected_gain_summary",'
-            '"roi_verdict":"high|medium|low|skip","recommended_action","modest_hours","ambitious_hours","fleet_size"}]'
+            '"roi_verdict":"high|medium|low|skip","recommended_action","modest_hours","ambitious_hours","fleet_size",'
+            '"criteria_impacts":{"performance":"improves","efficiency":"neutral","cost":"tradeoff"},"tradeoff_note":"..."}]'
         ),
+    )
+    sp.add_argument(
+        "--tradeoff-summary",
+        default="",
+        help="Optional campaign-level summary of multi-goal trade-offs across performance, efficiency, and cost.",
     )
     sp.set_defaults(func=cmd_set_goals)
 
@@ -3496,7 +3803,7 @@ def build_parser() -> argparse.ArgumentParser:
         "target",
         nargs="?",
         default="all",
-        choices=["all", "record-research", "record-discovery", "set-goals", "record-baseline", "document-win"],
+        choices=["all", "record-criteria", "record-research", "record-discovery", "set-goals", "record-baseline", "document-win"],
         help="Subcommand whose JSON flag schemas to print (default: all)",
     )
     sp.set_defaults(func=cmd_schema)
@@ -3517,6 +3824,19 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 CLI_JSON_SCHEMAS: Dict[str, Any] = {
+    "record-criteria": {
+        "cli_example": (
+            'dd_campaign.py record-criteria --campaign-dir <DIR> --goals "performance,cost" '
+            '--tradeoff-priority pareto-choose --notes "Keep p95 latency under 200ms while cutting cloud bills."'
+        ),
+        "--goals": {
+            "csv_example": "performance,efficiency,cost",
+            "json_array_example": ["performance", "cost"],
+            "json_object_example": {"performance": True, "efficiency": False, "cost": True},
+        },
+        "--tradeoff-priority": "pareto-choose | performance | efficiency | cost",
+        "--per-target-tradeoffs": {"api_batching": "cost_first"},
+    },
     "record-research": {
         "--codebase-survey": {
             "files_scanned_count": 142,
@@ -3585,6 +3905,28 @@ CLI_JSON_SCHEMAS: Dict[str, Any] = {
                 "cost_or_resource_driver": "Why this matters (optional)",
                 "may_affect_output_quality": False,
                 "allowlist_hint": ["src/hot_path.cpp"],
+                "criteria_impacts": {
+                    "performance": "improves | neutral | tradeoff",
+                    "efficiency": "improves | neutral | tradeoff",
+                    "cost": "improves | neutral | tradeoff",
+                },
+                "tradeoff_summary": "Optional concise summary explaining oppositional speed-vs-cost or RAM-vs-speed trade-offs.",
+                "tradeoff_options": [
+                    {
+                        "id": "cost_first",
+                        "label": "Option A · Lower Cloud Bill",
+                        "favors": "cost",
+                        "gains": "-45% monthly API/compute spend",
+                        "tradeoff": "+120ms p95 latency from request batching",
+                    },
+                    {
+                        "id": "speed_first",
+                        "label": "Option B · Faster Speed",
+                        "favors": "performance",
+                        "gains": "-55% p95 latency with warm instances & eager prefetch",
+                        "tradeoff": "+18% monthly cloud spend compared to Option A",
+                    },
+                ],
             }
         ],
         "--options": [
@@ -3625,8 +3967,15 @@ CLI_JSON_SCHEMAS: Dict[str, Any] = {
                 "modest_hours": 1.0,
                 "ambitious_hours": 2.5,
                 "fleet_size": 2,
+                "criteria_impacts": {
+                    "performance": "improves",
+                    "efficiency": "improves",
+                    "cost": "neutral",
+                },
+                "tradeoff_note": "Optional target-level trade-off note (e.g. warm cache uses +120 MB RAM to cut latency by 45%).",
             }
         ],
+        "--tradeoff-summary": "Optional campaign-level trade-off summary across selected criteria (performance, efficiency, cost).",
     },
     "record-baseline": {
         "--features": [{"id": "feat_export", "description": "Lossless frame export", "check_cmd": "ctest -R export"}],

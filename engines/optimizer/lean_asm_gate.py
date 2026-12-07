@@ -40,6 +40,7 @@ import json
 import os
 import platform
 import re
+import shlex
 import shutil
 import statistics
 import subprocess
@@ -864,8 +865,11 @@ def evaluate_tacit_ab_stats(
 
 
 def _time_shell_cmd(cmd: str) -> float:
+    argv = shlex.split(cmd)
+    if not argv:
+        raise ValueError("Benchmark command must not be empty")
     t0 = time.perf_counter()
-    r = subprocess.run(cmd, shell=True, capture_output=True, text=True, check=False)
+    r = subprocess.run(argv, shell=False, capture_output=True, text=True, check=False)
     t1 = time.perf_counter()
     if r.returncode != 0:
         raise RuntimeError(f"Benchmark command failed (rc={r.returncode}): {r.stderr.strip()[:300]}")

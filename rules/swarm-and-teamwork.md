@@ -29,6 +29,15 @@ Whenever the user runs **Builder Suite for Google Antigravity** (`builder-suite`
      - Use `/swarm` for live coordinated discovery, disjoint-file builds, and blind verification, and hand off self-contained heavy campaigns (e.g., Optimizer Stage 3–4) to `/teamwork`, OR
      - Assign strictly disjoint directories/worktrees.
 
+4. **Shared Context Map Rule (`bs_get_context_map`):**
+   - Call **`bs_get_context_map`** **once** before fanning out `/swarm` workers or dispatching `/teamwork` to generate/load the project's concise `<200`-line repo map (directories, exact build/test/lint commands, entrypoints, detected cloud services, and repo rules).
+   - Include the context map path and key summary directly in every worker brief so every worker starts grounded without burning turns on redundant codebase scans.
+
+5. **Smart Right-Sizing (Match Worker Count to Task Complexity):**
+   - Keep `/swarm` + `/teamwork` as the default for multi-file, multi-lens, multi-pillar, or multi-stage work (and Round 2+ stubborn-bug parallel worktree tournaments).
+   - Avoid fanning out 3–4 parallel workers on tiny, localized single-file edits or trivial 1-step lookups where one focused pass is faster, cleaner, and avoids coordination overhead.
+   - Right-sizing adjusts worker count ONLY — **NEVER** downgrade, switch, or relax `model: inherit`.
+
 ## 2. Non-Negotiable Safety Guardrails
 
 - **Strict Model Inheritance:** ALWAYS omit `model` on every `swarm(action="add", ...)` call, NEVER call `swarm(action="model", ...)`, and ALWAYS pass `Model: "inherit"` on `invoke_subagent(TypeName="teamwork", ...)`.

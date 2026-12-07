@@ -516,13 +516,13 @@ export function renderErrorCheckerWorkspace(
             </div>
             <span class="mf-status-pill mf-pill-success">All Verified ✓</span>
           </div>
-          <div style="display:flex;flex-direction:column;gap:10px;">
+          <div style="display:flex;flex-direction:column;gap:12px;">
             ${fixedClusters
               .map((fx: any) => {
                 const steps: any[] = Array.isArray(fx.planSteps) ? fx.planSteps : [];
                 return `
                   <div class="mf-fixed-row">
-                    <div style="display:flex;align-items:flex-start;gap:10px;min-width:0;flex:1;">
+                    <div style="display:flex;align-items:flex-start;gap:12px;min-width:0;flex:1;">
                       <span class="mf-check-glyph mf-check-glyph-fixed" style="width:22px;height:22px;font-size:12px;">✓</span>
                       <div style="min-width:0;flex:1;">
                         <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
@@ -667,7 +667,7 @@ export function renderErrorCheckerWorkspace(
                   return `
                     <div class="mf-issue-card ${iss.pm_status === "verified_fixed" ? "mf-issue-card-fixed" : ""}">
                       <div class="mf-section-head">
-                        <div style="display:flex;align-items:flex-start;gap:10px;min-width:0;">
+                        <div style="display:flex;align-items:flex-start;gap:12px;min-width:0;">
                           <span class="mf-check-glyph ${st.glyphCls}">${st.glyph}</span>
                           <div style="min-width:0;">
                             <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
@@ -840,7 +840,8 @@ export function renderErrorCheckerWorkspace(
 export function renderEcEvidenceDrawer(
   payload: SuitePayload,
   ui: EcUiState,
-  mediaCache: Map<string, any>
+  mediaCache: Map<string, any>,
+  canServerTools = true
 ): string {
   if (!ui.drawerCauseId || !payload.errorChecker?.state) return "";
   const iss = (payload.errorChecker.state.issues || []).find((i: any) => i.cause === ui.drawerCauseId);
@@ -861,7 +862,7 @@ export function renderEcEvidenceDrawer(
   let bodyHtml = `<div class="mf-kpi-sub">No media evidence attached to this issue yet.</div>`;
   if (curTab?.type === "ui") {
     bodyHtml = `
-      <div style="display:flex;flex-direction:column;gap:10px;">
+      <div style="display:flex;flex-direction:column;gap:12px;">
         ${uiDeviations
           .map((dv: any) => {
             const expHex = safeHex(dv.expected);
@@ -873,14 +874,14 @@ export function renderEcEvidenceDrawer(
                   <span class="mf-status-pill">${esc(dv.how || "measured")}</span>
                 </div>
                 <div class="mf-card-grid-2">
-                  <div class="mf-card" style="padding:10px 12px;">
+                  <div class="mf-card" style="padding:12px;">
                     <div class="mf-kpi-label">Expected</div>
                     <div style="display:flex;align-items:center;gap:8px;">
                       ${expHex ? `<span class="mf-swatch" style="background:${expHex};"></span>` : ""}
                       <span class="mf-mono" style="font-weight:700;">${esc(dv.expected)}</span>
                     </div>
                   </div>
-                  <div class="mf-card" style="padding:10px 12px;border-color:rgba(185,28,28,0.34);">
+                  <div class="mf-card" style="padding:12px;border-color:rgba(185,28,28,0.34);">
                     <div class="mf-kpi-label" style="color:var(--mf-danger);">Measured</div>
                     <div style="display:flex;align-items:center;gap:8px;">
                       ${actHex ? `<span class="mf-swatch" style="background:${actHex};"></span>` : ""}
@@ -898,12 +899,23 @@ export function renderEcEvidenceDrawer(
     const item = curTab.item;
     const loaded = mediaCache.get(item.token);
     const pairLoaded = item.pair_token ? mediaCache.get(item.pair_token) : null;
+    const anomaliesHtml = item.anomalies?.length
+      ? `<div class="mf-chip-list">${item.anomalies.map((a: any) => `<span class="mf-status-pill mf-pill-danger">${esc(a.type)} @ ${Number(a.peak_sec || 0).toFixed(2)}s</span>`).join("")}</div>`
+      : "";
 
-    if (!loaded) {
+    if (!loaded && !canServerTools) {
+      bodyHtml = `
+        <div class="mf-card-subtle">
+          <div style="font-size:12.5px;font-weight:600;color:var(--mf-ink-strong);">${esc(item.label)}</div>
+          <div class="mf-kpi-sub">Preview unavailable offline — connect the Builder Suite MCP server to inspect this evidence artifact.</div>
+          ${anomaliesHtml}
+        </div>
+      `;
+    } else if (!loaded) {
       bodyHtml = `<div class="mf-card-subtle"><span class="mf-kpi-sub">Loading ${esc(item.label)} via capability token…</span></div>`;
     } else if (item.kind === "before-after" && loaded.dataUri && pairLoaded?.dataUri) {
       bodyHtml = `
-        <div style="display:flex;flex-direction:column;gap:10px;">
+        <div style="display:flex;flex-direction:column;gap:12px;">
           <div style="font-size:12px;font-weight:600;color:var(--mf-ink-secondary);">Drag slider to compare Before (Left) vs. After (Right)</div>
           <div class="mf-compare-wrap" id="ec-compare-stage" style="--mf-split:${ui.compareSplit}%;">
             <img src="${loaded.dataUri}" alt="After capture" />
@@ -915,14 +927,14 @@ export function renderEcEvidenceDrawer(
       `;
     } else if (loaded.kind === "image" && loaded.dataUri) {
       bodyHtml = `
-        <div style="display:flex;flex-direction:column;gap:10px;">
+        <div style="display:flex;flex-direction:column;gap:12px;">
           <div class="mf-section-head">
             <span style="font-size:12px;font-weight:600;">${esc(item.label)}</span>
             <button type="button" class="mf-btn mf-btn-frosted" id="btn-ec-pixel-zoom">
               ${ui.pixelZoom ? "Fit Width" : "1:1 Crisp Pixels"}
             </button>
           </div>
-          <div style="overflow:auto;border:1px solid var(--mf-border-hairline);border-radius:var(--mf-r-control);padding:6px;background:var(--mf-alabaster-50);">
+          <div style="overflow:auto;border:1px solid var(--mf-border-hairline);border-radius:var(--mf-r-control);padding:8px;background:var(--mf-alabaster-50);">
             <img src="${loaded.dataUri}" alt="${esc(item.label)}" style="${ui.pixelZoom ? "image-rendering:pixelated;width:auto;max-width:none;" : "width:100%;height:auto;"}border-radius:var(--mf-r-thumb);" />
           </div>
         </div>
@@ -935,14 +947,13 @@ export function renderEcEvidenceDrawer(
         </div>
       `;
     } else {
+      const metaParts = [loaded.mime, Number.isFinite(loaded.totalBytes) ? `${loaded.totalBytes} bytes` : ""].filter(Boolean);
+      const metaText = metaParts.length ? ` (${esc(metaParts.join(", "))})` : "";
       bodyHtml = `
         <div class="mf-card-subtle">
-          <div style="font-size:12.5px;font-weight:600;">${esc(item.label)} (${esc(loaded.mime)}, ${loaded.totalBytes} bytes)</div>
-          ${
-            item.anomalies?.length
-              ? `<div class="mf-chip-list">${item.anomalies.map((a: any) => `<span class="mf-status-pill mf-pill-danger">${esc(a.type)} @ ${Number(a.peak_sec || 0).toFixed(2)}s</span>`).join("")}</div>`
-              : ""
-          }
+          <div style="font-size:12.5px;font-weight:600;color:var(--mf-ink-strong);">${esc(item.label)}${metaText}</div>
+          <div class="mf-kpi-sub">Preview unavailable offline — connect the Builder Suite MCP server to inspect this evidence artifact.</div>
+          ${anomaliesHtml}
         </div>
       `;
     }

@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import { sha256, sha256File } from '../gate/hashing.mjs';
 import { readLedger, chainProblems } from '../gate/ledger.mjs';
 import { openRun } from '../gate/run-context.mjs';
@@ -35,6 +36,7 @@ const ATTACHMENT_ONLY_EXTS = new Set(['.svg', '.html', '.htm', '.xhtml', '.xml']
 
 const VIDEO_EXTS = new Set(['.mp4', '.m4v', '.mov', '.webm']);
 const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif']);
+const PROCESS_MEDIA_SECRET = crypto.randomBytes(32);
 
 const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 const isFile = (p) => {
@@ -45,13 +47,63 @@ const isDir = (p) => {
   try { return fs.existsSync(p) && fs.statSync(p).isDirectory(); }
   catch { return false; }
 };
+const CASE_INSENSITIVE_FS = process.platform === 'win32' || process.platform === 'darwin';
+const MAX_SYMLINK_HOPS = 16;
+const normCmpPath = (p) => (CASE_INSENSITIVE_FS ? p.toLowerCase() : p);
+
 const safeRealpath = (p) => {
-  try { return fs.realpathSync(p); }
-  catch { return path.resolve(p); }
+  if (!p || typeof p !== 'string') return '';
+  const trimmed = p.trim();
+  if (!trimmed || trimmed.includes('\0')) return '';
+  let current = path.resolve(trimmed);
+  let symlinkCount = 0;
+  while (true) {
+    const parsed = path.parse(current);
+    const root = parsed.root;
+    const rest = current.slice(root.length);
+    const segments = rest.split(/[\\/]+/).filter(Boolean);
+    let built = root;
+    let restarted = false;
+    for (let i = 0; i < segments.length; i++) {
+      const next = path.join(built, segments[i]);
+      let lst = null;
+      try {
+        lst = fs.lstatSync(next);
+      } catch (err) {
+        if (err && err.code === 'ELOOP') return '';
+        return path.normalize(path.join(next, ...segments.slice(i + 1)));
+      }
+      if (lst.isSymbolicLink()) {
+        symlinkCount += 1;
+        if (symlinkCount > MAX_SYMLINK_HOPS) return '';
+        let linkTarget;
+        try {
+          linkTarget = fs.readlinkSync(next);
+        } catch {
+          return '';
+        }
+        const resolvedTarget = path.resolve(path.dirname(next), linkTarget);
+        const remaining = segments.slice(i + 1);
+        current = remaining.length > 0 ? path.join(resolvedTarget, ...remaining) : resolvedTarget;
+        restarted = true;
+        break;
+      }
+      built = next;
+    }
+    if (!restarted) {
+      try { return fs.realpathSync(built); }
+      catch { return path.normalize(built); }
+    }
+  }
 };
+
 const withinRoot = (target, root) => {
-  const normRoot = root.endsWith(path.sep) ? root : root + path.sep;
-  return target === root || target.startsWith(normRoot);
+  if (!target || !root) return false;
+  const realTarget = safeRealpath(target);
+  const realRoot = safeRealpath(root);
+  if (!realTarget || !realRoot) return false;
+  const rel = path.relative(normCmpPath(realRoot), normCmpPath(realTarget));
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
 };
 
 /** Pretty key formatter matching Plan 1B shownKey semantics. */
@@ -79,39 +131,28 @@ function mediaMetaForExt(filePath) {
  * Serves ONLY pre-registered regular files referenced by the run's ledger/artifacts.
  * Zero raw paths are accepted over HTTP, eliminating path-traversal attacks.
  */
-export function createMediaRegistry(allowedRoots = []) {
-  const roots = allowedRoots.filter(Boolean).map(safeRealpath);
+export function createMediaRegistry(allowedRoots = [], projectRoot = '') {
+  const roots = allowedRoots.filter(Boolean).map(safeRealpath).filter(Boolean);
+  const scopeRoot = projectRoot ? safeRealpath(projectRoot) : (roots[0] || '');
   const byToken = new Map();
-  const shaCache = new Map();
-
-  function verifyHash(realPath, expectedSha) {
-    if (!expectedSha) return false;
-    try {
-      const st = fs.statSync(realPath);
-      const cached = shaCache.get(realPath);
-      if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
-        return cached.sha === expectedSha;
-      }
-      const sha = sha256File(realPath);
-      shaCache.set(realPath, { mtimeMs: st.mtimeMs, size: st.size, sha });
-      return sha === expectedSha;
-    } catch {
-      return false;
-    }
-  }
 
   function register(absPath, { kind = null, label = null, expectedSha256 = null, anomalies = null, pairToken = null, meta = null } = {}) {
     if (!absPath || typeof absPath !== 'string') return null;
     if (!isFile(absPath)) return null;
     const real = safeRealpath(absPath);
+    if (!real) return null;
     const insideAllowed = roots.some((r) => withinRoot(real, r));
-    if (!insideAllowed && !verifyHash(real, expectedSha256)) return null;
+    if (!insideAllowed) return null;
 
     const { mime, attachment, ext } = mediaMetaForExt(real);
     let size = 0;
     try { size = fs.statSync(real).size; } catch { return null; }
 
-    const token = sha256(`mqa-media|${real}`).slice(0, 16);
+    const token = crypto
+      .createHmac('sha256', PROCESS_MEDIA_SECRET)
+      .update(`mqa-media|${scopeRoot}|${real}`)
+      .digest('hex')
+      .slice(0, 16);
     if (!byToken.has(token)) {
       byToken.set(token, { token, absPath: real, mime, attachment, size, ext });
     }
@@ -140,9 +181,12 @@ export function createMediaRegistry(allowedRoots = []) {
     if (typeof token !== 'string' || !/^[0-9a-f]{16}$/.test(token)) return null;
     const entry = byToken.get(token);
     if (!entry || !isFile(entry.absPath)) return null;
+    const currentReal = safeRealpath(entry.absPath);
+    if (!currentReal || !roots.some((r) => withinRoot(currentReal, r))) return null;
     try {
-      const size = fs.statSync(entry.absPath).size;
-      return { ...entry, size };
+      const st = fs.lstatSync(currentReal);
+      if (!st.isFile()) return null;
+      return { ...entry, absPath: currentReal, size: st.size };
     } catch {
       return null;
     }
@@ -194,9 +238,10 @@ function readLiveActivity(runDir, nowMs) {
 }
 
 /** Discover single run or multi-round session directories cleanly. */
-export function discoverRounds({ runDir = null, sessionDir = null, againstDir = null }) {
+export function discoverRounds({ runDir = null, sessionDir = null, againstDir = null, projectRoot = null }) {
   let effectiveSession = sessionDir ? path.resolve(sessionDir) : null;
   const resolvedRun = runDir ? path.resolve(runDir) : null;
+  const realProjectRoot = projectRoot ? safeRealpath(projectRoot) : null;
 
   // Auto-detect session if runDir sits directly inside a folder containing session.json
   if (!effectiveSession && resolvedRun) {
@@ -214,9 +259,18 @@ export function discoverRounds({ runDir = null, sessionDir = null, againstDir = 
     };
   }
 
+  const realSession = safeRealpath(effectiveSession);
+  const isContainedRoundDir = (candidatePath) => {
+    const rp = safeRealpath(candidatePath);
+    if (!rp || !realSession) return false;
+    if (!withinRoot(rp, realSession)) return false;
+    if (realProjectRoot && !withinRoot(rp, realProjectRoot)) return false;
+    return true;
+  };
+
   let manifest = null;
   const manifestPath = path.join(effectiveSession, 'session.json');
-  if (isFile(manifestPath)) {
+  if (isFile(manifestPath) && isContainedRoundDir(manifestPath)) {
     try {
       const parsed = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
       if (isObject(parsed)) manifest = parsed;
@@ -230,11 +284,13 @@ export function discoverRounds({ runDir = null, sessionDir = null, againstDir = 
     for (const r of manifest.rounds) {
       if (!isObject(r) || typeof r.dir !== 'string') continue;
       const abs = path.resolve(effectiveSession, r.dir);
-      if (isFile(path.join(abs, 'ledger.jsonl'))) {
-        seen.set(safeRealpath(abs), {
+      if (!isContainedRoundDir(abs)) continue;
+      const rp = safeRealpath(abs);
+      if (isFile(path.join(rp, 'ledger.jsonl'))) {
+        seen.set(rp, {
           round: Number.isInteger(r.round) ? r.round : seen.size,
           label: r.label || (r.role === 'baseline' ? `R${r.round ?? 0} (Base)` : `R${r.round ?? seen.size}`),
-          dir: abs,
+          dir: rp,
           role: r.role || (r.round === 0 ? 'baseline' : 'fix-round'),
           startedAt: r.started_at || null,
         });
@@ -247,7 +303,7 @@ export function discoverRounds({ runDir = null, sessionDir = null, againstDir = 
     const children = fs.readdirSync(effectiveSession, { withFileTypes: true })
       .filter((d) => d.isDirectory())
       .map((d) => path.join(effectiveSession, d.name))
-      .filter((d) => isFile(path.join(d, 'ledger.jsonl')));
+      .filter((d) => isContainedRoundDir(d) && isFile(path.join(d, 'ledger.jsonl')));
 
     const discovered = [];
     for (const abs of children) {
@@ -255,16 +311,16 @@ export function discoverRounds({ runDir = null, sessionDir = null, againstDir = 
       if (seen.has(rp)) continue;
       let initTs = '';
       try {
-        const firstLine = fs.readFileSync(path.join(abs, 'ledger.jsonl'), 'utf8').split('\n')[0];
+        const firstLine = fs.readFileSync(path.join(rp, 'ledger.jsonl'), 'utf8').split('\n')[0];
         if (firstLine) initTs = JSON.parse(firstLine).ts || '';
       } catch { /* ignore */ }
-      const m = path.basename(abs).match(/round[-_]?(\d+)/i);
+      const m = path.basename(rp).match(/round[-_]?(\d+)/i);
       discovered.push({
-        abs,
+        abs: rp,
         rp,
         num: m ? Number(m[1]) : null,
         initTs,
-        name: path.basename(abs),
+        name: path.basename(rp),
       });
     }
     discovered.sort((a, b) => {
@@ -283,12 +339,12 @@ export function discoverRounds({ runDir = null, sessionDir = null, againstDir = 
     }
   }
 
-  // Ensure explicit runDir is always included if provided
-  if (resolvedRun && isFile(path.join(resolvedRun, 'ledger.jsonl'))) {
+  // Ensure explicit runDir is always included if provided and contained inside the session
+  if (resolvedRun && isContainedRoundDir(resolvedRun) && isFile(path.join(resolvedRun, 'ledger.jsonl'))) {
     const rp = safeRealpath(resolvedRun);
     if (!seen.has(rp)) {
       const roundNum = seen.size;
-      seen.set(rp, { round: roundNum, label: `R${roundNum}`, dir: resolvedRun, role: 'fix-round', startedAt: null });
+      seen.set(rp, { round: roundNum, label: `R${roundNum}`, dir: rp, role: 'fix-round', startedAt: null });
     }
   }
 
@@ -296,7 +352,10 @@ export function discoverRounds({ runDir = null, sessionDir = null, againstDir = 
   let baselineDir = againstDir ? path.resolve(againstDir) : null;
   if (!baselineDir && manifest && typeof manifest.baseline_round === 'string') {
     const candidate = path.resolve(effectiveSession, manifest.baseline_round);
-    if (isFile(path.join(candidate, 'ledger.jsonl'))) baselineDir = candidate;
+    if (isContainedRoundDir(candidate)) {
+      const realCand = safeRealpath(candidate);
+      if (isFile(path.join(realCand, 'ledger.jsonl'))) baselineDir = realCand;
+    }
   }
   if (!baselineDir) {
     for (const r of rounds) {
@@ -791,10 +850,10 @@ export function buildDashboardState({
   const now = deps.now ? deps.now() : new Date();
   const git = deps.git || realGit;
   const cachedBuildId = buildIdCache || createBuildIdCache();
-  const discovered = discoverRounds({ runDir, sessionDir, againstDir });
+  const discovered = discoverRounds({ runDir, sessionDir, againstDir, projectRoot: root });
 
   const allowedRoots = [root, discovered.sessionDir, discovered.baselineDir, ...discovered.rounds.map((r) => r.dir)];
-  const registry = createMediaRegistry(allowedRoots);
+  const registry = createMediaRegistry(allowedRoots, root);
 
   const gateDeps = {
     git,
@@ -845,7 +904,7 @@ export function buildDashboardState({
       };
     } else {
       // Compare rounds strictly after the baseline round (or any single run with explicit --against)
-      const isBaselineSelf = discovered.baselineDir && safeRealpath(rMeta.dir) === safeRealpath(discovered.baselineDir);
+      const isBaselineSelf = discovered.baselineDir && normCmpPath(safeRealpath(rMeta.dir)) === normCmpPath(safeRealpath(discovered.baselineDir));
       const activeBaseline = baselineObj && !isBaselineSelf ? baselineObj : null;
       // Prime stat-cached build id so computeCheck stays snappy
       if (!isUrlArtifact(run.init.artifact)) cachedBuildId(run.artifactPath);

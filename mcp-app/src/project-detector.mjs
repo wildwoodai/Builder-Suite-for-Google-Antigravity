@@ -67,16 +67,89 @@ function safeIsDir(p) {
   }
 }
 
-function safeReadText(filePath, maxBytes = 65536) {
+const MAX_SYMLINK_HOPS = 16;
+
+function canonicalPath(p) {
+  if (!p || typeof p !== "string") return "";
+  const trimmed = p.trim();
+  if (!trimmed || trimmed.includes("\0")) return "";
+
+  let current = path.resolve(trimmed);
+  let symlinkCount = 0;
+
+  while (true) {
+    const parsed = path.parse(current);
+    const root = parsed.root;
+    const rest = current.slice(root.length);
+    const segments = rest.split(/[\\/]+/).filter(Boolean);
+
+    let built = root;
+    let restarted = false;
+
+    for (let i = 0; i < segments.length; i++) {
+      const next = path.join(built, segments[i]);
+      let lst = null;
+      try {
+        lst = fs.lstatSync(next);
+      } catch (err) {
+        if (err && err.code === "ELOOP") return "";
+        return path.normalize(path.join(next, ...segments.slice(i + 1)));
+      }
+
+      if (lst.isSymbolicLink()) {
+        symlinkCount += 1;
+        if (symlinkCount > MAX_SYMLINK_HOPS) return "";
+        let linkTarget;
+        try {
+          linkTarget = fs.readlinkSync(next);
+        } catch {
+          return "";
+        }
+        const resolvedTarget = path.resolve(path.dirname(next), linkTarget);
+        const remaining = segments.slice(i + 1);
+        current = remaining.length > 0 ? path.join(resolvedTarget, ...remaining) : resolvedTarget;
+        restarted = true;
+        break;
+      }
+
+      built = next;
+    }
+
+    if (!restarted) {
+      try {
+        return fs.realpathSync(built);
+      } catch {
+        return path.normalize(built);
+      }
+    }
+  }
+}
+
+function isInsideRoot(targetPath, rootDir) {
+  if (!targetPath || !rootDir) return false;
+  const root = canonicalPath(rootDir);
+  const target = canonicalPath(targetPath);
+  if (!root || !target) return false;
+  const cmpRoot = process.platform === "win32" || process.platform === "darwin" ? root.toLowerCase() : root;
+  const cmpTarget = process.platform === "win32" || process.platform === "darwin" ? target.toLowerCase() : target;
+  const rel = path.relative(cmpRoot, cmpTarget);
+  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+}
+
+function safeReadText(filePath, maxBytes = 65536, rootDir = null) {
   try {
-    if (!safeExists(filePath)) return "";
-    const st = fs.statSync(filePath);
+    const realFile = canonicalPath(filePath);
+    if (!realFile) return "";
+    if (rootDir && !isInsideRoot(realFile, rootDir)) return "";
+    const st = fs.lstatSync(realFile);
     if (!st.isFile()) return "";
     const len = Math.min(st.size, maxBytes);
     const buf = Buffer.alloc(len);
-    const fd = fs.openSync(filePath, "r");
+    const fd = fs.openSync(realFile, "r");
     try {
-      fs.readSync(fd, buf, 0, len, 0);
+      const fst = fs.fstatSync(fd);
+      if (!fst.isFile()) return "";
+      fs.readSync(fd, buf, 0, Math.min(len, fst.size), 0);
     } finally {
       fs.closeSync(fd);
     }
@@ -86,8 +159,8 @@ function safeReadText(filePath, maxBytes = 65536) {
   }
 }
 
-function safeReadJson(filePath) {
-  const txt = safeReadText(filePath, 131072);
+function safeReadJson(filePath, rootDir = null) {
+  const txt = safeReadText(filePath, 131072, rootDir);
   if (!txt) return null;
   try {
     return JSON.parse(txt);
@@ -98,7 +171,7 @@ function safeReadJson(filePath) {
 
 function runQuickGit(cwd, args) {
   try {
-    return execFileSync("git", ["-C", cwd, ...args], {
+    return execFileSync("git", ["-c", "core.fsmonitor=false", "-C", cwd, ...args], {
       encoding: "utf8",
       timeout: 2000,
       stdio: ["ignore", "pipe", "ignore"],
@@ -148,26 +221,43 @@ export function inspectGitWorkspace(folderPath) {
   return { isGitRepo: true, branch, gitBranches, gitDirtyCount };
 }
 
+const GH_OWNER_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/;
+const GH_REPO_RE = /^[A-Za-z0-9._-]+$/;
+
+function buildGitHubSlug(owner, rawRepo) {
+  const cleanOwner = String(owner || "");
+  const repo = String(rawRepo || "").replace(/\.git$/i, "");
+  if (!cleanOwner || !repo) return null;
+  if (!GH_OWNER_RE.test(cleanOwner)) return null;
+  if (!GH_REPO_RE.test(repo)) return null;
+  if (repo === "." || repo === ".." || repo.startsWith("-")) return null;
+  return {
+    owner: cleanOwner,
+    repo,
+    slug: `${cleanOwner}/${repo}`,
+    url: `https://github.com/${cleanOwner}/${repo}`,
+  };
+}
+
 export function parseGitHubUrl(input) {
   const raw = String(input || "").trim();
-  if (!raw) return null;
+  if (!raw || raw.includes("\0")) return null;
 
   let m = raw.match(
     /^(?:https?:\/\/)?(?:www\.)?github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?(?:\/.*)?$/i
   );
   if (m) {
-    return { owner: m[1], repo: m[2], slug: `${m[1]}/${m[2]}`, url: `https://github.com/${m[1]}/${m[2]}` };
+    return buildGitHubSlug(m[1], m[2]);
   }
 
   m = raw.match(/^git@github\.com:([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?$/i);
   if (m) {
-    return { owner: m[1], repo: m[2], slug: `${m[1]}/${m[2]}`, url: `https://github.com/${m[1]}/${m[2]}` };
+    return buildGitHubSlug(m[1], m[2]);
   }
 
   m = raw.match(/^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)$/);
   if (m && !raw.startsWith("/") && !raw.startsWith(".") && !raw.includes("\\")) {
-    const repo = m[2].replace(/\.git$/i, "");
-    return { owner: m[1], repo, slug: `${m[1]}/${repo}`, url: `https://github.com/${m[1]}/${repo}` };
+    return buildGitHubSlug(m[1], m[2]);
   }
 
   return null;
@@ -175,12 +265,17 @@ export function parseGitHubUrl(input) {
 
 export function fileUriToPath(uri) {
   if (!uri || typeof uri !== "string") return null;
+  if (uri.includes("\0")) return null;
   if (!uri.startsWith("file://")) {
     return path.isAbsolute(uri) ? path.resolve(uri) : null;
   }
   try {
     const u = new URL(uri);
+    if (u.protocol !== "file:") return null;
+    const host = String(u.host || "").toLowerCase();
+    if (host !== "" && host !== "localhost") return null;
     let p = decodeURIComponent(u.pathname);
+    if (p.includes("\0")) return null;
     if (process.platform === "win32" && /^\/[A-Za-z]:/.test(p)) p = p.slice(1);
     return path.resolve(p);
   } catch {
@@ -196,14 +291,14 @@ export function fileUriToPath(uri) {
 function collectDotNetManifestText(resolved) {
   const chunks = [];
   const addIfFile = (p) => {
-    const txt = safeReadText(p, 24576);
+    const txt = safeReadText(p, 24576, resolved);
     if (txt) chunks.push(txt);
   };
   addIfFile(path.join(resolved, "Directory.Build.props"));
   addIfFile(path.join(resolved, "Directory.Packages.props"));
 
   const scanDir = (dir, depth) => {
-    if (depth > 2 || chunks.length >= 12 || !safeIsDir(dir)) return;
+    if (depth > 2 || chunks.length >= 12 || !safeIsDir(dir) || !isInsideRoot(dir, resolved)) return;
     let ents = [];
     try {
       ents = fs.readdirSync(dir, { withFileTypes: true });
@@ -638,37 +733,37 @@ export function inspectLocalFolder(folderPath) {
     entries = [];
   }
 
-  const qaProfile = safeReadJson(path.join(resolved, ".qa", "master-qa-loop", "profile.json"));
-  let packageJson = safeReadJson(path.join(resolved, "package.json"));
+  const qaProfile = safeReadJson(path.join(resolved, ".qa", "master-qa-loop", "profile.json"), resolved);
+  let packageJson = safeReadJson(path.join(resolved, "package.json"), resolved);
   if (!packageJson) {
-    for (const sub of ["web", "app", "client", "frontend", "apps/web"]) {
-      const candidate = safeReadJson(path.join(resolved, sub, "package.json"));
+    for (const sub of ["web", "app", "client", "frontend", "apps/web", "mcp-app"]) {
+      const candidate = safeReadJson(path.join(resolved, sub, "package.json"), resolved);
       if (candidate) {
         packageJson = candidate;
         break;
       }
     }
   }
-  const cargoToml = safeReadText(path.join(resolved, "Cargo.toml"), 16384);
-  const packageSwift = safeReadText(path.join(resolved, "Package.swift"), 16384);
-  const pyprojectToml = safeReadText(path.join(resolved, "pyproject.toml"), 16384);
+  const cargoToml = safeReadText(path.join(resolved, "Cargo.toml"), 16384, resolved);
+  const packageSwift = safeReadText(path.join(resolved, "Package.swift"), 16384, resolved);
+  const pyprojectToml = safeReadText(path.join(resolved, "pyproject.toml"), 16384, resolved);
   const dotnetText = collectDotNetManifestText(resolved);
   const readmeSnippet =
-    safeReadText(path.join(resolved, "README.md"), 2048) +
+    safeReadText(path.join(resolved, "README.md"), 2048, resolved) +
     "\n" +
-    safeReadText(path.join(resolved, "AGENTS.md"), 2048);
+    safeReadText(path.join(resolved, "AGENTS.md"), 2048, resolved);
 
   let xcodeprojText = "";
   const xcodeDir = entries.find((e) => /\.xcodeproj$/i.test(e));
   if (xcodeDir) {
-    xcodeprojText = safeReadText(path.join(resolved, xcodeDir, "project.pbxproj"), 65536);
+    xcodeprojText = safeReadText(path.join(resolved, xcodeDir, "project.pbxproj"), 65536, resolved);
   }
-  let infoPlistText = safeReadText(path.join(resolved, "Info.plist"), 16384);
+  let infoPlistText = safeReadText(path.join(resolved, "Info.plist"), 16384, resolved);
   if (!infoPlistText) {
     for (const sub of ["Sources", "App", path.basename(resolved)]) {
       const candidate = path.join(resolved, sub, "Info.plist");
       if (safeExists(candidate)) {
-        infoPlistText = safeReadText(candidate, 16384);
+        infoPlistText = safeReadText(candidate, 16384, resolved);
         break;
       }
     }
@@ -677,7 +772,7 @@ export function inspectLocalFolder(folderPath) {
   const subEntries = [...entries];
   for (const sub of ["apps", "packages", "web", "app", "client", "frontend", "macos", "ios", "windows"]) {
     const subPath = path.join(resolved, sub);
-    if (safeIsDir(subPath)) {
+    if (safeIsDir(subPath) && isInsideRoot(subPath, resolved)) {
       try {
         for (const child of fs.readdirSync(subPath).slice(0, 20)) subEntries.push(child);
       } catch {
@@ -766,9 +861,10 @@ export async function inspectGitHubRepo(rawInput, attachedRoots = []) {
       [
         "repo",
         "view",
-        parsed.slug,
         "--json",
         "name,nameWithOwner,description,url,primaryLanguage,repositoryTopics,isPrivate,defaultBranchRef",
+        "--",
+        parsed.slug,
       ],
       { timeout: 4000, encoding: "utf8" }
     );

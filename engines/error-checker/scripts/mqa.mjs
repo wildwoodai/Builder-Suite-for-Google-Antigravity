@@ -36,6 +36,8 @@ import {
   ESCAPE_CLASSES, buildEscapeArtifact, DEFAULT_MAX_ROUNDS, DEFAULT_MAX_HOURS,
 } from './gate/loop/index.mjs';
 import { cmdDashboard } from './dashboard/server.mjs';
+import { runSastScaScan } from './sast-sca-scan.mjs';
+import { buildLockAndLearn } from './lock-and-learn.mjs';
 
 const SCRIPTS_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(SCRIPTS_DIR, '..');
@@ -1023,6 +1025,64 @@ export async function cmdDriverPreflight(flags, deps) {
 }
 
 // ============================================================================
+// LAYER 2 SECURITY GUARDRAIL (`security-scan`) & CLOSURE (`lock-and-learn`)
+// ============================================================================
+
+export function cmdSecurityScan(flags, deps) {
+  only(flags, 'project', 'files', 'sca', 'json');
+  need(flags, 'project');
+  if ('files' in flags) need(flags, 'files');
+  checkBoolFlag(flags, 'sca');
+  checkBoolFlag(flags, 'json');
+
+  const files = 'files' in flags
+    ? String(flags.files).split(',').map((s) => s.trim()).filter(Boolean)
+    : null;
+  const result = runSastScaScan({
+    projectDir: path.resolve(flags.project),
+    files,
+    runSca: flags.sca === true,
+  });
+
+  const status = result.ok ? 'PASS' : 'FAIL';
+  const lines = [
+    `[mqa] security-scan ${status}: scanned ${result.scanned_files} file(s) — ${result.counts.critical} critical, ${result.counts.high} high, ${result.counts.medium} medium advisory`,
+    ...result.findings.map((f) => `  [${f.severity.toUpperCase()}] ${f.id} (${f.file}:${f.line}): ${f.message}`),
+    ...(result.sca.enabled ? [`[mqa] SCA (${result.sca.status}): ${result.sca.note}`] : []),
+  ];
+  emitResult(deps, flags, result, lines);
+  return result.exitCode;
+}
+
+export function cmdLockAndLearn(flags, deps) {
+  only(flags, 'project', 'run', 'campaign-dir', 'write-rules', 'json');
+  checkBoolFlag(flags, 'write-rules');
+  checkBoolFlag(flags, 'json');
+  const resolvedFlags = 'run' in flags ? withResolvedProject(flags) : (need(flags, 'project'), flags);
+  if ('run' in flags) need(flags, 'run');
+  if ('campaign-dir' in flags) need(flags, 'campaign-dir');
+
+  const result = buildLockAndLearn({
+    projectDir: path.resolve(resolvedFlags.project),
+    runDir: 'run' in flags ? path.resolve(flags.run) : null,
+    campaignDir: 'campaign-dir' in flags ? path.resolve(flags['campaign-dir']) : null,
+    writeRules: flags['write-rules'] === true,
+  });
+
+  const lines = [
+    `[mqa] lock-and-learn: ${result.suggestedDiffRules.length} new diff rule(s) suggested (${result.skippedDuplicates.length} duplicate(s) skipped), regression tests: ${result.regressionTestAudit.locked_with_tests}/${result.regressionTestAudit.total_fixes} locked`,
+    ...result.regressionTestAudit.items
+      .filter((i) => !i.has_regression_test)
+      .map((i) => `  [missing-test] (${i.source}) ${i.id}: ${i.recommendation}`),
+    ...(result.written ? [`[mqa] wrote ${result.written.rules_added} rule(s) to ${result.written.path} (total ${result.written.total_rules})`] : []),
+    '',
+    ...result.agentsMdSnippet.trimEnd().split('\n'),
+  ];
+  emitResult(deps, flags, result, lines);
+  return 0;
+}
+
+// ============================================================================
 // MASTER COMMAND REGISTRY (All 14 Plan 1A + 14 Upgraded + Compatible Aliases)
 // ============================================================================
 
@@ -1066,6 +1126,8 @@ export const COMMANDS = {
   escape: cmdEscape,
   dashboard: cmdDashboard,
   'driver-preflight': cmdDriverPreflight,
+  'security-scan': cmdSecurityScan,
+  'lock-and-learn': cmdLockAndLearn,
   manifest: cmdManifest,
 };
 
@@ -1111,6 +1173,8 @@ export function printUsage(deps) {
     '  escape               Record a human-found escape and add a Memory Loop diff rule',
     '  dashboard            Start the read-only live Flowbite QA Project Manager dashboard',
     '  driver-preflight     Probe toolchain readiness for macos, web, ios, windows, or backend',
+    '  security-scan        Run Layer 2 deterministic SAST, secret, and optional npm audit SCA scan',
+    '  lock-and-learn       Generate deduplicated diff rules, regression-test audit & AGENTS.md guardrails',
     '  manifest             Generate (--generate) or verify (--verify) MANIFEST.sha256',
     '  lint                 Validate project QA files without starting a run',
     '  verify-ledger        Verify ledger.jsonl hash chain (and optional external anchor)',
