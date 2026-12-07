@@ -37568,6 +37568,40 @@ function runQuickGit(cwd, args) {
     return "";
   }
 }
+function inspectGitWorkspace(folderPath) {
+  const resolved = folderPath ? path.resolve(String(folderPath).trim()) : "";
+  if (!resolved || !safeIsDir(resolved)) {
+    return { isGitRepo: false, branch: "", gitBranches: [], gitDirtyCount: 0 };
+  }
+  const isGitRepo = safeExists(path.join(resolved, ".git")) || Boolean(runQuickGit(resolved, ["rev-parse", "--is-inside-work-tree"]));
+  if (!isGitRepo) {
+    return { isGitRepo: false, branch: "", gitBranches: [], gitDirtyCount: 0 };
+  }
+  const rawBranch = runQuickGit(resolved, ["rev-parse", "--abbrev-ref", "HEAD"]);
+  const branch = rawBranch && rawBranch !== "HEAD" ? rawBranch : rawBranch || "";
+  const rawList = runQuickGit(resolved, [
+    "for-each-ref",
+    "--sort=-committerdate",
+    "--format=%(refname:short)",
+    "refs/heads"
+  ]);
+  const seen = /* @__PURE__ */ new Set();
+  const gitBranches = [];
+  if (branch && branch !== "HEAD") {
+    seen.add(branch);
+    gitBranches.push(branch);
+  }
+  for (const line of rawList.split(/\r?\n/)) {
+    const b = line.trim();
+    if (!b || seen.has(b)) continue;
+    seen.add(b);
+    gitBranches.push(b);
+    if (gitBranches.length >= 30) break;
+  }
+  const rawStatus = runQuickGit(resolved, ["status", "--porcelain"]);
+  const gitDirtyCount = rawStatus ? rawStatus.split(/\r?\n/).filter((l) => l.trim().length > 0).length : 0;
+  return { isGitRepo: true, branch, gitBranches, gitDirtyCount };
+}
 function parseGitHubUrl(input2) {
   const raw = String(input2 || "").trim();
   if (!raw) return null;
@@ -38028,9 +38062,10 @@ function inspectLocalFolder(folderPath) {
       }
     }
   }
-  const isGitRepo = safeExists(path.join(resolved, ".git")) || Boolean(runQuickGit(resolved, ["rev-parse", "--is-inside-work-tree"]));
+  const gitMeta = inspectGitWorkspace(resolved);
+  const isGitRepo = gitMeta.isGitRepo;
   const remoteOrigin = isGitRepo ? runQuickGit(resolved, ["remote", "get-url", "origin"]) : "";
-  const branch = isGitRepo ? runQuickGit(resolved, ["rev-parse", "--abbrev-ref", "HEAD"]) : "";
+  const branch = gitMeta.branch;
   const parsedRemote = parseGitHubUrl(remoteOrigin);
   const scored = scorePlatformSignals({
     entries: subEntries,
@@ -38062,6 +38097,8 @@ function inspectLocalFolder(folderPath) {
     githubSlug: parsedRemote?.slug || "",
     isGitRepo,
     branch: branch || "",
+    gitBranches: gitMeta.gitBranches,
+    gitDirtyCount: gitMeta.gitDirtyCount,
     platform: scored.platform,
     platformLabel: PLATFORMS.find((p2) => p2.id === scored.platform)?.label || scored.platform,
     confidence: scored.confidence,
@@ -38198,6 +38235,8 @@ async function inspectGitHubRepo(rawInput, attachedRoots = []) {
     description: repoMeta?.description || "",
     isGitRepo: true,
     branch: repoMeta?.defaultBranchRef?.name || "main",
+    gitBranches: [repoMeta?.defaultBranchRef?.name || "main"],
+    gitDirtyCount: 0,
     isPrivate: Boolean(repoMeta?.isPrivate),
     platform: scored.platform,
     platformLabel: PLATFORMS.find((p2) => p2.id === scored.platform)?.label || scored.platform,
@@ -38559,11 +38598,22 @@ var BuilderSuiteManager = class {
     this.ecActiveTarget = null;
     this.ecLastRegistry = null;
     this.ecLastRegistryByProject = /* @__PURE__ */ new Map();
+    this._gitMetaCache = /* @__PURE__ */ new Map();
     fs2.mkdirSync(this.dataDir, { recursive: true });
     fs2.mkdirSync(this.projectsDir, { recursive: true });
   }
   projectDirForScope(projectPathOrName) {
     return path2.join(this.projectsDir, this.projectScopeKey(projectPathOrName));
+  }
+  getLiveGitMetadata(folderPath) {
+    if (!folderPath || !isDir(folderPath)) return null;
+    const key = path2.resolve(folderPath);
+    const now = Date.now();
+    const cached2 = this._gitMetaCache.get(key);
+    if (cached2 && now - cached2.ts < 5e3) return cached2.meta;
+    const meta3 = inspectGitWorkspace(key);
+    this._gitMetaCache.set(key, { ts: now, meta: meta3 });
+    return meta3;
   }
   readRecentProjects() {
     const raw = readJson(this.recentProjectsFile, null);
@@ -38601,7 +38651,10 @@ var BuilderSuiteManager = class {
         localPath: "",
         githubUrl: "",
         githubSlug: "",
+        isGitRepo: false,
         branch: "",
+        gitBranches: [],
+        gitDirtyCount: 0,
         platform: "web",
         platformLabel: "Web App",
         confidence: "low",
@@ -38621,7 +38674,10 @@ var BuilderSuiteManager = class {
       localPath: raw.localPath || "",
       githubUrl: raw.githubUrl || "",
       githubSlug: raw.githubSlug || "",
+      isGitRepo: Boolean(raw.isGitRepo || raw.branch),
       branch: raw.branch || "",
+      gitBranches: Array.isArray(raw.gitBranches) ? raw.gitBranches.map(String).filter(Boolean) : raw.branch ? [String(raw.branch)] : [],
+      gitDirtyCount: Number.isFinite(Number(raw.gitDirtyCount)) ? Math.max(0, Number(raw.gitDirtyCount)) : 0,
       platform: VALID_PLATFORM_IDS.has(raw.platform) ? raw.platform : "web",
       platformLabel: PLATFORMS.find((p2) => p2.id === raw.platform)?.label || raw.platform || "Web App",
       confidence: raw.confidence || "medium",
@@ -38843,6 +38899,9 @@ var BuilderSuiteManager = class {
       errorCheckerMode: ["loop", "check", "baseline"].includes(raw?.errorCheckerMode) ? raw.errorCheckerMode : "loop",
       taskBrief: String(raw?.taskBrief || ""),
       customFocusArea: String(raw?.customFocusArea || ""),
+      branchStrategy: ["new", "current", "existing"].includes(raw?.branchStrategy) ? raw.branchStrategy : "new",
+      targetBranch: String(raw?.targetBranch || ""),
+      currentBranch: String(raw?.currentBranch || ""),
       activeStage: raw?.activeStage || order[0] || "feature-builder",
       stageStatus: raw?.stageStatus || {
         "feature-builder": "idle",
@@ -38876,6 +38935,9 @@ var BuilderSuiteManager = class {
       optimizerScope: (next.optimizerScope || prev.optimizerScope) === "entire-app" ? "entire-app" : "task-area",
       errorCheckerScope: (next.errorCheckerScope || prev.errorCheckerScope) === "entire-app" ? "entire-app" : "task-area",
       errorCheckerMode: ["loop", "check", "baseline"].includes(next.errorCheckerMode || prev.errorCheckerMode) ? next.errorCheckerMode || prev.errorCheckerMode : "loop",
+      branchStrategy: ["new", "current", "existing"].includes(next.branchStrategy || prev.branchStrategy) ? next.branchStrategy || prev.branchStrategy : "new",
+      targetBranch: next.targetBranch !== void 0 ? String(next.targetBranch || "").trim() : prev.targetBranch || "",
+      currentBranch: next.currentBranch !== void 0 ? String(next.currentBranch || "").trim() : prev.currentBranch || "",
       updatedAt: utcNow()
     };
     const scopedFile = this._workflowFileForScope(projectScope);
@@ -38894,6 +38956,8 @@ var BuilderSuiteManager = class {
     errorCheckerMode,
     taskBrief,
     customFocusArea,
+    branchStrategy,
+    targetBranch,
     projectPath
   }) {
     const tools = {
@@ -38912,6 +38976,11 @@ var BuilderSuiteManager = class {
     const effEcScope = errorCheckerScope === "entire-app" || errorCheckerScope === "task-area" ? errorCheckerScope : tools.featureBuilder || tools.optimizer ? "task-area" : "entire-app";
     const proj = this.readProjectState(projectPath || null);
     const scopeTarget = projectPath || proj.localPath || proj.githubSlug || proj.projectName || null;
+    const liveGit = proj.localPath && proj.sourceType !== "demo" ? this.getLiveGitMetadata(proj.localPath) : null;
+    const currentBranch = liveGit?.branch || proj.branch || "";
+    const readOnlyOnly = !tools.featureBuilder && !tools.optimizer && tools.errorChecker && (errorCheckerMode || "loop") === "check";
+    const resolvedBranchStrategy = ["new", "current", "existing"].includes(branchStrategy) ? branchStrategy : readOnlyOnly ? "current" : "new";
+    const cleanTargetBranch = resolvedBranchStrategy === "current" ? currentBranch : String(targetBranch || "").trim() || (resolvedBranchStrategy === "new" ? "builder-suite/work" : currentBranch);
     const saved = this.saveWorkflowState(
       {
         confirmed: true,
@@ -38923,6 +38992,9 @@ var BuilderSuiteManager = class {
         errorCheckerMode: errorCheckerMode || "loop",
         taskBrief: String(taskBrief || "").trim(),
         customFocusArea: String(customFocusArea || "").trim(),
+        branchStrategy: resolvedBranchStrategy,
+        targetBranch: cleanTargetBranch,
+        currentBranch,
         activeStage: order[0],
         stageStatus: {
           "feature-builder": tools.featureBuilder ? "active" : "disabled",
@@ -39342,8 +39414,14 @@ var BuilderSuiteManager = class {
   optSetActiveCampaign(campaignDir, labelOrOpts = "") {
     const opts = typeof labelOrOpts === "string" ? { label: labelOrOpts, setActive: true } : labelOrOpts && typeof labelOrOpts === "object" ? labelOrOpts : {};
     const resolved = path2.resolve(String(campaignDir));
-    fs2.mkdirSync(resolved, { recursive: true });
     const inferredProject = this._inferCampaignProjectPath(resolved, opts.projectPath || "");
+    if (inferredProject && isDir(resolved)) {
+      const targetProjState = this.readProjectState(inferredProject);
+      if (!this.optCampaignMatchesProject(resolved, targetProjState)) {
+        return this.optReadRegistry(inferredProject);
+      }
+    }
+    fs2.mkdirSync(resolved, { recursive: true });
     const projectKey = inferredProject ? this.projectScopeKey(inferredProject) : "";
     const title = opts.label || path2.basename(resolved);
     const entry = {
@@ -39353,13 +39431,6 @@ var BuilderSuiteManager = class {
       projectPath: inferredProject,
       updatedAt: utcNow()
     };
-    const reg = this.optReadRegistry();
-    const existing = reg.recentCampaigns.filter((c) => path2.resolve(c.dir) !== resolved);
-    const updatedGlobal = {
-      activeCampaignDir: opts.setActive === false ? reg.activeCampaignDir || resolved : resolved,
-      recentCampaigns: [entry, ...existing].slice(0, 16)
-    };
-    writeJsonAtomic(this.optRegistryFile, updatedGlobal);
     if (inferredProject) {
       const scopedFile = path2.join(this.projectDirForScope(inferredProject), "optimizer.json");
       const prevScoped = readJson(scopedFile, { activeCampaignDir: "", recentCampaigns: [] });
@@ -39372,6 +39443,13 @@ var BuilderSuiteManager = class {
       };
       writeJsonAtomic(scopedFile, updatedScoped);
     }
+    const reg = this.optReadRegistry();
+    const existing = reg.recentCampaigns.filter((c) => path2.resolve(c.dir) !== resolved);
+    const updatedGlobal = {
+      activeCampaignDir: "",
+      recentCampaigns: [entry, ...existing].slice(0, 16)
+    };
+    writeJsonAtomic(this.optRegistryFile, updatedGlobal);
     return updatedGlobal;
   }
   /**
@@ -39399,6 +39477,12 @@ var BuilderSuiteManager = class {
   optResolveCampaignDir(explicitDir, projectScope = null) {
     if (explicitDir && String(explicitDir).trim()) {
       const resolved = path2.resolve(String(explicitDir).trim());
+      if (projectScope && String(projectScope).trim()) {
+        const projState = this.readProjectState(projectScope);
+        if (!this.optCampaignMatchesProject(resolved, projState)) {
+          return "";
+        }
+      }
       this.optSetActiveCampaign(resolved, { projectPath: projectScope || "", setActive: true });
       return resolved;
     }
@@ -39441,15 +39525,50 @@ var BuilderSuiteManager = class {
     writeJsonAtomic(p2, list.slice(-80));
     return entry;
   }
+  optCampaignMatchesProject(campaignDir, projectState) {
+    if (!campaignDir || !isDir(campaignDir) || !projectState?.detected) return true;
+    const normCamp = path2.resolve(campaignDir);
+    const demoDir = path2.resolve(path2.join(this.dataDir, "demo"));
+    const isDemoCamp = normCamp.toLowerCase().startsWith(demoDir.toLowerCase());
+    if (projectState.sourceType === "demo") return isDemoCamp;
+    if (isDemoCamp) return false;
+    const contract = readJson(path2.join(campaignDir, "contract.json"), null);
+    const discovery = readJson(path2.join(campaignDir, "discovery_catalog.json"), null);
+    const dossier = readJson(path2.join(campaignDir, "research_dossier.json"), null);
+    const campRoot = contract?.repo_root || discovery?.repo_root || discovery?.project_path || "";
+    if (campRoot && projectState.localPath && path2.resolve(campRoot).toLowerCase() !== path2.resolve(projectState.localPath).toLowerCase()) {
+      return false;
+    }
+    const normData = path2.resolve(this.dataDir);
+    if (projectState.localPath && !normCamp.toLowerCase().startsWith(normData.toLowerCase())) {
+      const markerMatch = normCamp.match(/^(.*?)[\\/]\.(?:dd-opt|duodiscover|teamwork-rl-optimize|builder-suite)(?:[\\/]|$)/i);
+      if (markerMatch && markerMatch[1]) {
+        const owningRoot = path2.resolve(markerMatch[1]);
+        if (owningRoot.toLowerCase() !== path2.resolve(projectState.localPath).toLowerCase()) {
+          return false;
+        }
+      }
+    }
+    const campPlat = String(dossier?.platform || discovery?.platform || contract?.platform || "").toLowerCase();
+    const projPlat = String(projectState.platform || "").toLowerCase();
+    if (campPlat && projPlat && campPlat !== "core" && campPlat !== projPlat) {
+      return false;
+    }
+    return true;
+  }
   optBuildState(explicitDir = "", projectScope = null) {
-    const campaignDir = this.optResolveCampaignDir(explicitDir, projectScope);
+    const projState = this.readProjectState(projectScope);
+    let campaignDir = this.optResolveCampaignDir(explicitDir, projectScope);
+    if (campaignDir && !this.optCampaignMatchesProject(campaignDir, projState)) {
+      campaignDir = "";
+    }
     const reg = this.optReadRegistry(projectScope);
     if (!campaignDir || !isDir(campaignDir)) {
       return {
         updated_at: utcNow(),
         campaign_dir: "",
         has_campaign: false,
-        platform: this.readProjectState(projectScope).platform || "core",
+        platform: projState.platform || "core",
         required_model: REQUIRED_OPTIMIZER_MODEL,
         workflow_stage: "empty",
         has_baselines_and_roi: false,
@@ -41074,7 +41193,10 @@ var BuilderSuiteManager = class {
       localPath: ecDemo.root,
       githubUrl: "https://github.com/wildwoodai/kestrel-studio-demo",
       githubSlug: "wildwoodai/kestrel-studio-demo",
+      isGitRepo: true,
       branch: "main",
+      gitBranches: ["main", "feat/timeline-polish"],
+      gitDirtyCount: 0,
       platform: "macos",
       confidence: "high",
       frameworks: ["SwiftUI", "AppKit", "Metal", "Xcode"],
@@ -41093,6 +41215,8 @@ var BuilderSuiteManager = class {
       errorCheckerMode: "loop",
       taskBrief: "Polish timeline toolbar geometry, maximize canvas layout, and export sheet responsiveness.",
       customFocusArea: "Sources/UI/TimelineToolbarView.swift, Sources/UI/ExportSheetView.swift",
+      branchStrategy: "new",
+      targetBranch: "builder-suite/timeline-polish",
       projectPath: ecDemo.root
     });
     this.clearActivity(ecDemo.root);
@@ -41112,6 +41236,15 @@ var BuilderSuiteManager = class {
     const validRoots = (attachedRoots || []).filter((r2) => isDir(r2));
     const effectiveScope = (projectScope && String(projectScope).trim() ? String(projectScope).trim() : "") || validRoots[0] || null;
     const project = this.readProjectState(effectiveScope);
+    if (project.localPath && project.sourceType !== "demo" && isDir(project.localPath)) {
+      const liveGit = this.getLiveGitMetadata(project.localPath);
+      if (liveGit) {
+        project.isGitRepo = liveGit.isGitRepo;
+        if (liveGit.branch) project.branch = liveGit.branch;
+        project.gitBranches = liveGit.gitBranches;
+        project.gitDirtyCount = liveGit.gitDirtyCount;
+      }
+    }
     const resolvedScope = project.localPath || project.githubSlug || project.githubUrl || project.projectName || effectiveScope || null;
     const workflow = this.readWorkflowState(resolvedScope);
     let activity = this.readActivity(resolvedScope);
@@ -41496,6 +41629,8 @@ async function main() {
         errorCheckerMode: external_exports.enum(["loop", "check", "baseline"]).optional(),
         taskBrief: external_exports.string().optional(),
         customFocusArea: external_exports.string().optional(),
+        branchStrategy: external_exports.enum(["new", "current", "existing"]).optional(),
+        targetBranch: external_exports.string().optional(),
         projectPath: external_exports.string().optional()
       },
       _meta: { ui: { visibility: ["model", "app"] } }

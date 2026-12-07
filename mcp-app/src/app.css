@@ -2596,10 +2596,130 @@ html, body {
   line-height: 1.45;
 }
 
+/* Screen 1 Collapsible Project Source / Target Platform Cards */
+.mf-setup-collapsible {
+  background: var(--mf-solid-white);
+  border: 1px solid var(--mf-border-hairline);
+  border-radius: var(--mf-r-card);
+  box-shadow: var(--mf-shadow-card);
+  overflow: hidden;
+  transition: border-color 140ms ease, box-shadow 140ms ease;
+}
+
+.mf-setup-collapsible[open] {
+  border-color: var(--mf-border-active);
+}
+
+.mf-setup-collapsible-summary {
+  list-style: none;
+  cursor: pointer;
+  padding: 14px 18px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  user-select: none;
+  transition: background-color 140ms ease;
+}
+
+.mf-setup-collapsible-summary::-webkit-details-marker {
+  display: none;
+}
+
+.mf-setup-collapsible-summary:hover {
+  background: var(--mf-alabaster-50);
+}
+
+.mf-setup-collapsible-left {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+  flex: 1;
+}
+
+.mf-setup-collapsible-preview {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  color: var(--mf-ink-secondary);
+  line-height: 1.4;
+  min-width: 0;
+}
+
+.mf-setup-collapsible-preview strong {
+  color: var(--mf-ink-strong);
+  font-weight: 600;
+}
+
+.mf-setup-collapsible-preview .mf-mono {
+  color: var(--mf-ink-muted);
+  word-break: break-all;
+}
+
+.mf-collapsible-cue {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 28px;
+  padding: 0 11px;
+  border-radius: var(--mf-r-pill);
+  border: 1px solid var(--mf-border-control);
+  background: var(--mf-alabaster-50);
+  color: var(--mf-royal-600);
+  font-size: 11.5px;
+  font-weight: 700;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.mf-setup-collapsible[open] .mf-collapsible-cue-closed {
+  display: none;
+}
+
+.mf-setup-collapsible:not([open]) .mf-collapsible-cue-open {
+  display: none;
+}
+
+.mf-setup-collapsible-body {
+  padding: 14px 18px 18px 18px;
+  border-top: 1px solid var(--mf-border-hairline);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  background: var(--mf-solid-white);
+}
+
+.mf-setup-confirm-bar {
+  padding: 14px 18px;
+}
+
+/* Screen 2 Git Branch Selector */
+.mf-branch-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.mf-branch-option {
+  min-height: 82px;
+  justify-content: space-between;
+}
+
 @media (max-width: 768px) {
   .mf-hero-metrics,
-  .mf-bug-split-grid {
+  .mf-bug-split-grid,
+  .mf-branch-grid {
     grid-template-columns: 1fr;
+  }
+  .mf-setup-collapsible-summary {
+    padding: 12px 14px;
+    align-items: flex-start;
+  }
+  .mf-setup-collapsible-body {
+    padding: 12px 14px 14px 14px;
   }
 }
 

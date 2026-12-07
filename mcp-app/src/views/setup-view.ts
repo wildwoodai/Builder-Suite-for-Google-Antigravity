@@ -1,4 +1,5 @@
 import type {
+  BranchStrategy,
   ErrorCheckerMode,
   PlatformId,
   ScopeChoice,
@@ -12,17 +13,48 @@ export interface SetupDraft {
   githubInput: string;
   projectName: string;
   platform: PlatformId;
+  sourceExpanded: boolean | null;
+  platformExpanded: boolean | null;
   featureBuilder: boolean;
   optimizer: boolean;
   errorChecker: boolean;
   optimizerScope: ScopeChoice;
   errorCheckerScope: ScopeChoice;
   errorCheckerMode: ErrorCheckerMode;
+  branchStrategy: BranchStrategy;
+  newBranchName: string;
+  existingBranch: string;
+  branchTouched: boolean;
   taskBrief: string;
   customFocusArea: string;
   blockerMessage: string;
   pickingFolder: boolean;
   detecting: boolean;
+}
+
+export function suggestDefaultBranchName(draft: Pick<SetupDraft, "featureBuilder" | "optimizer" | "errorChecker" | "errorCheckerMode">): string {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, "0");
+  const d = String(now.getDate()).padStart(2, "0");
+  const stamp = `${y}${m}${d}`;
+  if (draft.featureBuilder && draft.optimizer && draft.errorChecker) return `builder-suite/full-suite-${stamp}`;
+  if (draft.featureBuilder && draft.errorChecker) return `builder-suite/feature-qa-${stamp}`;
+  if (draft.optimizer && draft.errorChecker) return `builder-suite/optimize-qa-${stamp}`;
+  if (draft.featureBuilder) return `builder-suite/feature-${stamp}`;
+  if (draft.optimizer) return `builder-suite/optimize-${stamp}`;
+  if (draft.errorChecker) {
+    return draft.errorCheckerMode === "baseline"
+      ? `builder-suite/qa-baseline-${stamp}`
+      : `builder-suite/qa-fix-${stamp}`;
+  }
+  return `builder-suite/work-${stamp}`;
+}
+
+export function isReadOnlyWorkflowDraft(
+  draft: Pick<SetupDraft, "featureBuilder" | "optimizer" | "errorChecker" | "errorCheckerMode">
+): boolean {
+  return !draft.featureBuilder && !draft.optimizer && draft.errorChecker && draft.errorCheckerMode === "check";
 }
 
 export function renderSetupProjectScreen(
@@ -41,8 +73,16 @@ export function renderSetupProjectScreen(
   const p = payload.project;
   const attachedCount = payload.attachedRoots.length;
   const hasThreadAttachment = attachedCount > 0 || Boolean(p.githubUrl);
-  const selectedPlatLabel =
-    payload.platforms.find((x) => x.id === draft.platform)?.label || draft.platform;
+  const selectedPlatInfo = payload.platforms.find((x) => x.id === draft.platform);
+  const selectedPlatLabel = selectedPlatInfo?.label || draft.platform;
+  const sourceIdentified = Boolean(p.detected && (p.localPath || p.githubUrl || p.sourceType === "demo"));
+  const platformIdentified = Boolean(sourceIdentified && p.platform && p.confidence !== "low");
+  const isSourceOpen = draft.sourceExpanded !== null ? draft.sourceExpanded : !sourceIdentified;
+  const isPlatformOpen = draft.platformExpanded !== null ? draft.platformExpanded : !platformIdentified;
+  const sourceSummaryPath =
+    draft.sourceTab === "github"
+      ? draft.githubInput || p.githubSlug || p.githubUrl || "No repository selected"
+      : draft.folderInput || p.localPath || (p.sourceType === "demo" ? "Built-in Kestrel Studio Demo" : "No folder selected");
 
   const detectionBanner = p.detected
     ? `
@@ -88,8 +128,8 @@ export function renderSetupProjectScreen(
         }
         <div class="mf-action-now-box mf-action-now-box--royal">
           <div class="mf-action-now-label">What You Should Do Right Now · Setup Step 1 of 2</div>
-          <div class="mf-action-now-title">Verify your project &amp; platform below, then click "Confirm Project &amp; Platform →"</div>
-          <div class="mf-action-now-text">If this folder and platform look right, click Confirm to move to Step 2 (picking which tools to run). You can switch folders or override the platform card below before confirming.</div>
+          <div class="mf-action-now-title">If this project &amp; platform look right, click "Confirm Project &amp; Platform →"</div>
+          <div class="mf-action-now-text">Both Project Source and Target Platform were auto-identified and collapsed to keep this screen clean. Expand either box below only if you want to switch folders, paste a GitHub repo, or override the platform.</div>
         </div>
       </div>
     `
@@ -183,68 +223,106 @@ export function renderSetupProjectScreen(
   return `
     ${detectionBanner}
 
-    <div class="mf-card">
-      <div class="mf-section-head">
-        <div>
-          <h3 class="mf-section-title">Project Source</h3>
-          <p class="mf-section-sub">Keep the auto-detected project or switch by picking a folder or pasting a GitHub repository.</p>
+    <details class="mf-setup-collapsible" id="details-project-source" ${isSourceOpen ? "open" : ""}>
+      <summary class="mf-setup-collapsible-summary">
+        <div class="mf-setup-collapsible-left">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <h3 class="mf-section-title" style="margin:0;">Project Source</h3>
+            ${
+              sourceIdentified
+                ? `<span class="mf-status-pill mf-pill-success">Auto-detected ✓</span>`
+                : `<span class="mf-status-pill mf-pill-warning">Needs Selection</span>`
+            }
+            <span class="mf-status-pill">${draft.sourceTab === "github" ? "GitHub Repo" : p.sourceType === "demo" ? "Demo" : "Local Folder"}</span>
+          </div>
+          <div class="mf-setup-collapsible-preview">
+            <strong>${esc(draft.projectName || p.projectName || "No project selected")}</strong>
+            ${sourceSummaryPath ? `<span class="mf-mono">${esc(sourceSummaryPath)}</span>` : ""}
+          </div>
         </div>
-        <div class="mf-pill-track" data-soft-refract="true" data-radius="9999" data-blur="16" data-disp="6">
-          <button type="button" class="mf-pill-item" data-source-tab="folder" data-active="${draft.sourceTab === "folder"}">
-            ${ICONS.folder} Local Folder
-          </button>
-          <button type="button" class="mf-pill-item" data-source-tab="github" data-active="${draft.sourceTab === "github"}">
-            ${ICONS.github} GitHub Repo
-          </button>
+        <span class="mf-collapsible-cue">
+          <span class="mf-collapsible-cue-closed">Change ▾</span>
+          <span class="mf-collapsible-cue-open">Hide ▴</span>
+        </span>
+      </summary>
+
+      <div class="mf-setup-collapsible-body">
+        <div class="mf-section-head">
+          <p class="mf-section-sub" style="margin:0;">Keep the auto-detected project or switch by picking a folder or pasting a GitHub repository.</p>
+          <div class="mf-pill-track" data-soft-refract="true" data-radius="9999" data-blur="16" data-disp="6">
+            <button type="button" class="mf-pill-item" data-source-tab="folder" data-active="${draft.sourceTab === "folder"}">
+              ${ICONS.folder} Local Folder
+            </button>
+            <button type="button" class="mf-pill-item" data-source-tab="github" data-active="${draft.sourceTab === "github"}">
+              ${ICONS.github} GitHub Repo
+            </button>
+          </div>
+        </div>
+
+        ${sourceControls}
+
+        <div style="padding-top:4px;">
+          <label class="mf-label" for="bs-project-name">Project Name</label>
+          <input type="text" class="mf-input" id="bs-project-name" placeholder="My App" value="${esc(draft.projectName)}" />
         </div>
       </div>
+    </details>
 
-      ${sourceControls}
-
-      <div style="padding-top:6px;">
-        <label class="mf-label" for="bs-project-name">Project Name</label>
-        <input type="text" class="mf-input" id="bs-project-name" placeholder="My App" value="${esc(draft.projectName)}" />
-      </div>
-    </div>
-
-    <div class="mf-card">
-      <div class="mf-section-head">
-        <div>
-          <h3 class="mf-section-title">Target Platform</h3>
-          <p class="mf-section-sub">Determines the specialized build, optimization, and QA drivers used by Builder Suite.</p>
+    <details class="mf-setup-collapsible" id="details-target-platform" ${isPlatformOpen ? "open" : ""}>
+      <summary class="mf-setup-collapsible-summary">
+        <div class="mf-setup-collapsible-left">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <h3 class="mf-section-title" style="margin:0;">Target Platform</h3>
+            <span class="mf-status-pill mf-pill-royal">${esc(selectedPlatLabel)}</span>
+            ${
+              platformIdentified
+                ? `<span class="mf-status-pill mf-pill-success">Auto-detected (${esc(p.confidence)}) ✓</span>`
+                : p.detected
+                  ? `<span class="mf-status-pill mf-pill-warning">Low Confidence · Verify</span>`
+                  : ""
+            }
+          </div>
+          <div class="mf-setup-collapsible-preview">
+            <span>${esc(selectedPlatInfo?.desc || "Determines build, optimization, and QA drivers.")}</span>
+          </div>
         </div>
-        ${
-          p.detected
-            ? `<span class="mf-status-pill mf-pill-royal">Detected: ${esc(p.platformLabel)} (${esc(p.confidence)} confidence)</span>`
-            : ""
-        }
-      </div>
+        <span class="mf-collapsible-cue">
+          <span class="mf-collapsible-cue-closed">Change ▾</span>
+          <span class="mf-collapsible-cue-open">Hide ▴</span>
+        </span>
+      </summary>
 
-      <div class="mf-card-grid-5">
-        ${payload.platforms
-          .map((plat) => {
-            const selected = draft.platform === plat.id;
-            const isAuto = p.detected && p.platform === plat.id;
-            return `
-              <button type="button" class="mf-platform-card" data-select-platform="${plat.id}" data-selected="${selected}">
-                <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;">
-                  <span style="font-size:13px;font-weight:700;color:var(--mf-ink-strong);">${esc(plat.shortLabel)}</span>
-                  ${
-                    selected
-                      ? `<span class="mf-status-pill mf-pill-success" style="height:20px;padding:0 7px;font-size:10px;">✓ Selected</span>`
-                      : isAuto
-                        ? `<span class="mf-status-pill mf-pill-royal" style="height:20px;padding:0 7px;font-size:10px;">Auto</span>`
-                        : ""
-                  }
-                </div>
-                <div style="font-size:11.5px;color:var(--mf-ink-secondary);line-height:1.38;">${esc(plat.desc)}</div>
-              </button>
-            `;
-          })
-          .join("")}
-      </div>
+      <div class="mf-setup-collapsible-body">
+        <p class="mf-section-sub" style="margin:0;">Determines the specialized build, optimization, and QA drivers used by Builder Suite.</p>
 
-      <div class="mf-card-footer">
+        <div class="mf-card-grid-5">
+          ${payload.platforms
+            .map((plat) => {
+              const selected = draft.platform === plat.id;
+              const isAuto = p.detected && p.platform === plat.id;
+              return `
+                <button type="button" class="mf-platform-card" data-select-platform="${plat.id}" data-selected="${selected}">
+                  <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;">
+                    <span style="font-size:13px;font-weight:700;color:var(--mf-ink-strong);">${esc(plat.shortLabel)}</span>
+                    ${
+                      selected
+                        ? `<span class="mf-status-pill mf-pill-success" style="height:20px;padding:0 7px;font-size:10px;">✓ Selected</span>`
+                        : isAuto
+                          ? `<span class="mf-status-pill mf-pill-royal" style="height:20px;padding:0 7px;font-size:10px;">Auto</span>`
+                          : ""
+                    }
+                  </div>
+                  <div style="font-size:11.5px;color:var(--mf-ink-secondary);line-height:1.38;">${esc(plat.desc)}</div>
+                </button>
+              `;
+            })
+            .join("")}
+        </div>
+      </div>
+    </details>
+
+    <div class="mf-card mf-setup-confirm-bar">
+      <div class="mf-card-footer" style="border-top:none;padding-top:0;margin-top:0;">
         <button type="button" class="mf-btn mf-btn-frosted ${demoBtn.extraCls}" id="btn-load-suite-demo" ${demoBtn.attrs}>
           ${demoBtn.html}
         </button>
@@ -324,6 +402,154 @@ export function renderSetupToolsScreen(
       : draft.errorCheckerMode === "check"
         ? "Audits your app read-only and produces an actionable bug report without modifying any source code."
         : "Locks your starting feature checks and visual/runtime baselines so future runs detect regressions accurately.";
+
+  const hasGitRepo = Boolean(p.isGitRepo || p.branch || p.sourceType === "github");
+  const currentBranch = p.branch || "main";
+  const allBranches = Array.from(
+    new Set([
+      ...(Array.isArray(p.gitBranches) ? p.gitBranches : []),
+      ...(p.branch ? [p.branch] : []),
+    ].filter(Boolean))
+  );
+  const otherBranches = allBranches.filter((b) => b !== currentBranch);
+  const dirtyCount = Number(p.gitDirtyCount || 0);
+  const readOnlyOnly = isReadOnlyWorkflowDraft(draft);
+  const suggestedNewBranch = draft.newBranchName.trim() || suggestDefaultBranchName(draft);
+  const chosenExistingBranch = draft.existingBranch.trim() || otherBranches[0] || currentBranch;
+
+  const branchSummaryPhrase = !hasGitRepo
+    ? ""
+    : draft.branchStrategy === "new"
+      ? `First, Gemini will create and switch to new branch <code>${esc(suggestedNewBranch)}</code> from <code>${esc(currentBranch)}</code>, then `
+      : draft.branchStrategy === "existing"
+        ? `First, Gemini will switch to branch <code>${esc(chosenExistingBranch)}</code>, then `
+        : `Working directly on current branch <code>${esc(currentBranch)}</code>, Gemini will `;
+
+  const gitBranchCard = hasGitRepo
+    ? `
+    <!-- Working Git Branch Selection (Before Confirm) -->
+    <div class="mf-card" id="card-git-branch">
+      <div class="mf-section-head">
+        <div>
+          <h3 class="mf-section-title">Working Git Branch</h3>
+          <p class="mf-section-sub">
+            Choose where Gemini should work before making any changes.
+            ${
+              readOnlyOnly
+                ? "Because you selected Check Only (read-only), staying on your current branch is recommended."
+                : "Creating a dedicated branch is recommended so your main branch stays clean and easy to review or revert."
+            }
+          </p>
+        </div>
+        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+          <span class="mf-status-pill mf-pill-royal mf-mono">Current: ${esc(currentBranch)}</span>
+          ${
+            dirtyCount > 0
+              ? `<span class="mf-status-pill mf-pill-warning">${dirtyCount} uncommitted change${dirtyCount === 1 ? "" : "s"}</span>`
+              : `<span class="mf-status-pill mf-pill-success">Clean tree ✓</span>`
+          }
+        </div>
+      </div>
+
+      <div class="mf-branch-grid">
+        <button type="button" class="mf-platform-card mf-branch-option" data-branch-strategy="new" data-selected="${draft.branchStrategy === "new"}">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;">
+            <span style="font-size:13px;font-weight:700;color:var(--mf-ink-strong);">Create a new branch</span>
+            ${
+              draft.branchStrategy === "new"
+                ? `<span class="mf-status-pill mf-pill-success" style="height:20px;padding:0 7px;font-size:10px;">✓ Selected</span>`
+                : !readOnlyOnly
+                  ? `<span class="mf-status-pill mf-pill-royal" style="height:20px;padding:0 7px;font-size:10px;">Recommended</span>`
+                  : ""
+            }
+          </div>
+          <div style="font-size:11.5px;color:var(--mf-ink-secondary);line-height:1.38;">
+            Branch off <span class="mf-mono">${esc(currentBranch)}</span> so edits stay isolated for clean diff review &amp; instant rollback.
+          </div>
+        </button>
+
+        <button type="button" class="mf-platform-card mf-branch-option" data-branch-strategy="current" data-selected="${draft.branchStrategy === "current"}">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;">
+            <span style="font-size:13px;font-weight:700;color:var(--mf-ink-strong);">Work on current branch</span>
+            ${
+              draft.branchStrategy === "current"
+                ? `<span class="mf-status-pill mf-pill-success" style="height:20px;padding:0 7px;font-size:10px;">✓ Selected</span>`
+                : readOnlyOnly
+                  ? `<span class="mf-status-pill mf-pill-royal" style="height:20px;padding:0 7px;font-size:10px;">Recommended</span>`
+                  : `<span class="mf-status-pill mf-mono" style="height:20px;padding:0 7px;font-size:10px;">${esc(currentBranch)}</span>`
+            }
+          </div>
+          <div style="font-size:11.5px;color:var(--mf-ink-secondary);line-height:1.38;">
+            Stay on <span class="mf-mono">${esc(currentBranch)}</span> without creating or switching branches.
+          </div>
+        </button>
+
+        <button type="button" class="mf-platform-card mf-branch-option" data-branch-strategy="existing" data-selected="${draft.branchStrategy === "existing"}">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;">
+            <span style="font-size:13px;font-weight:700;color:var(--mf-ink-strong);">Switch to another branch</span>
+            ${
+              draft.branchStrategy === "existing"
+                ? `<span class="mf-status-pill mf-pill-success" style="height:20px;padding:0 7px;font-size:10px;">✓ Selected</span>`
+                : `<span class="mf-status-pill" style="height:20px;padding:0 7px;font-size:10px;">${allBranches.length} local</span>`
+            }
+          </div>
+          <div style="font-size:11.5px;color:var(--mf-ink-secondary);line-height:1.38;">
+            Check out an existing branch in this repository before starting.
+          </div>
+        </button>
+      </div>
+
+      ${
+        draft.branchStrategy === "new"
+          ? `
+          <div class="mf-scope-box">
+            <label class="mf-label" for="bs-new-branch-name" style="margin-bottom:0;">
+              New Branch Name <span style="font-weight:400;color:var(--mf-ink-muted);">(branched from ${esc(currentBranch)})</span>
+            </label>
+            <input type="text" class="mf-input mf-input-compact mf-mono" id="bs-new-branch-name" placeholder="${esc(suggestDefaultBranchName(draft))}" value="${esc(draft.newBranchName || suggestDefaultBranchName(draft))}" />
+            ${
+              dirtyCount > 0
+                ? `<div style="font-size:11.5px;color:var(--mf-ink-secondary);">Creating a new branch from <span class="mf-mono">${esc(currentBranch)}</span> carries your ${dirtyCount} uncommitted change${dirtyCount === 1 ? "" : "s"} forward without overwriting them.</div>`
+                : ""
+            }
+          </div>
+        `
+          : draft.branchStrategy === "existing"
+            ? `
+            <div class="mf-scope-box">
+              <label class="mf-label" for="bs-existing-branch" style="margin-bottom:0;">
+                Select Existing Branch
+              </label>
+              ${
+                allBranches.length > 1
+                  ? `
+                  <select class="mf-select" id="bs-existing-branch">
+                    ${[...otherBranches, currentBranch]
+                      .filter((v, i, arr) => v && arr.indexOf(v) === i)
+                      .map(
+                        (b) =>
+                          `<option value="${esc(b)}" ${chosenExistingBranch === b ? "selected" : ""}>${esc(b)}${b === currentBranch ? " (current)" : ""}</option>`
+                      )
+                      .join("")}
+                  </select>
+                `
+                  : `
+                  <input type="text" class="mf-input mf-input-compact mf-mono" id="bs-existing-branch" placeholder="e.g., develop or origin/feature-branch" value="${esc(draft.existingBranch)}" />
+                  <div style="font-size:11.5px;color:var(--mf-ink-secondary);">Only <span class="mf-mono">${esc(currentBranch)}</span> exists locally right now — enter another branch name or pick <strong>Create a new branch</strong>.</div>
+                `
+              }
+              ${
+                dirtyCount > 0
+                  ? `<div style="font-size:11.5px;color:var(--mf-warning);">Heads up: you have ${dirtyCount} uncommitted change${dirtyCount === 1 ? "" : "s"} on <span class="mf-mono">${esc(currentBranch)}</span> — Gemini will protect your working tree before switching.</div>`
+                  : ""
+              }
+            </div>
+          `
+            : ""
+      }
+    </div>
+  `
+    : "";
 
   return `
     <div class="mf-card-subtle" style="gap:10px;">
@@ -536,6 +762,8 @@ export function renderSetupToolsScreen(
       }
     </div>
 
+    ${gitBranchCard}
+
     <!-- Live Pipeline Preview -->
     <div class="mf-card">
       <div class="mf-section-head">
@@ -549,6 +777,17 @@ export function renderSetupToolsScreen(
             }
           </p>
         </div>
+        ${
+          hasGitRepo
+            ? `<span class="mf-status-pill mf-mono">${
+                draft.branchStrategy === "new"
+                  ? `New branch: ${esc(suggestedNewBranch)}`
+                  : draft.branchStrategy === "existing"
+                    ? `Branch: ${esc(chosenExistingBranch)}`
+                    : `Branch: ${esc(currentBranch)}`
+              }</span>`
+            : ""
+        }
       </div>
 
       <div class="mf-pipeline-strip">
@@ -570,7 +809,7 @@ export function renderSetupToolsScreen(
       </div>
       ${
         order.length > 0
-          ? `<div class="mf-mode-hint"><strong>What happens next when you click Confirm:</strong> Gemini will immediately begin <strong>${order[0].num}. ${esc(order[0].label)}</strong> in your thread${order.length > 1 ? ` and hand off automatically through ${order.slice(1).map((n) => `${n.num}. ${esc(n.label)}`).join(" → ")}` : ""}.</div>`
+          ? `<div class="mf-mode-hint"><strong>What happens next when you click Confirm:</strong> ${branchSummaryPhrase || "Gemini will "}immediately begin <strong>${order[0].num}. ${esc(order[0].label)}</strong> in your thread${order.length > 1 ? ` and hand off automatically through ${order.slice(1).map((n) => `${n.num}. ${esc(n.label)}`).join(" → ")}` : ""}.</div>`
           : ""
       }
 

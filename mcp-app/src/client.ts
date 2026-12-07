@@ -8,6 +8,7 @@ import {
   type FrostedRefractionHandle,
 } from "./convex-squircle-refract";
 import type {
+  BranchStrategy,
   ChromeMode,
   EcView,
   FbView,
@@ -19,8 +20,10 @@ import type {
 } from "./types";
 import { type ActionGuardState, esc, guardedBtn, ICONS, showToast } from "./ui-helpers";
 import {
+  isReadOnlyWorkflowDraft,
   renderSetupProjectScreen,
   renderSetupToolsScreen,
+  suggestDefaultBranchName,
   type SetupDraft,
 } from "./views/setup-view";
 import {
@@ -228,12 +231,18 @@ const uiState = {
     githubInput: "",
     projectName: "",
     platform: "web",
+    sourceExpanded: null,
+    platformExpanded: null,
     featureBuilder: true,
     optimizer: false,
     errorChecker: true,
     optimizerScope: "task-area",
     errorCheckerScope: "task-area",
     errorCheckerMode: "loop",
+    branchStrategy: "new",
+    newBranchName: "",
+    existingBranch: "",
+    branchTouched: false,
     taskBrief: "",
     customFocusArea: "",
     blockerMessage: "",
@@ -328,12 +337,17 @@ function syncDraftsFromPayload(payload: SuitePayload, forceScreen = false, pinPr
     uiState.setup.githubInput = p.githubUrl || "";
     uiState.setup.projectName = p.projectName || "";
     uiState.setup.platform = p.platform || "web";
+    uiState.setup.sourceExpanded = null;
+    uiState.setup.platformExpanded = null;
+    uiState.setup.branchTouched = false;
+    const otherBranches = (p.gitBranches || []).filter((b) => b && b !== p.branch);
+    uiState.setup.existingBranch = otherBranches[0] || p.branch || "";
     if (!p.localPath && p.githubUrl) uiState.setup.sourceTab = "github";
     else uiState.setup.sourceTab = "folder";
   }
 
   const wf = payload.workflow;
-  if (!prev || prev.workflow.updatedAt !== wf.updatedAt) {
+  if (!prev || prev.workflow.updatedAt !== wf.updatedAt || projectChanged) {
     uiState.setup.featureBuilder = wf.tools.featureBuilder;
     uiState.setup.optimizer = wf.tools.optimizer;
     uiState.setup.errorChecker = wf.tools.errorChecker;
@@ -342,6 +356,15 @@ function syncDraftsFromPayload(payload: SuitePayload, forceScreen = false, pinPr
     uiState.setup.errorCheckerMode = wf.errorCheckerMode;
     uiState.setup.taskBrief = wf.taskBrief || "";
     uiState.setup.customFocusArea = wf.customFocusArea || "";
+    if (wf.confirmed && wf.branchStrategy) {
+      uiState.setup.branchStrategy = wf.branchStrategy;
+      if (wf.branchStrategy === "new" && wf.targetBranch) uiState.setup.newBranchName = wf.targetBranch;
+      if (wf.branchStrategy === "existing" && wf.targetBranch) uiState.setup.existingBranch = wf.targetBranch;
+      uiState.setup.branchTouched = true;
+    } else if (!uiState.setup.branchTouched) {
+      uiState.setup.branchStrategy = isReadOnlyWorkflowDraft(uiState.setup) ? "current" : "new";
+      uiState.setup.newBranchName = suggestDefaultBranchName(uiState.setup);
+    }
   }
 
   // Hydrate Optimizer local selection defaults once per campaign
@@ -1299,6 +1322,30 @@ async function handleConfirmWorkflow(): Promise<void> {
     return;
   }
 
+  const proj = uiState.payload?.project;
+  const hasGitRepo = Boolean(proj?.isGitRepo || proj?.branch || proj?.sourceType === "github");
+  const currentBranch = proj?.branch || "main";
+  const resolvedBranchStrategy: BranchStrategy = hasGitRepo ? uiState.setup.branchStrategy : "current";
+  const resolvedTargetBranch =
+    resolvedBranchStrategy === "new"
+      ? uiState.setup.newBranchName.trim() || suggestDefaultBranchName(uiState.setup)
+      : resolvedBranchStrategy === "existing"
+        ? uiState.setup.existingBranch.trim()
+        : currentBranch;
+
+  if (hasGitRepo && resolvedBranchStrategy === "new" && /\s/.test(resolvedTargetBranch)) {
+    uiState.setup.blockerMessage = "New branch name cannot contain spaces (use hyphens or slashes, e.g. builder-suite/optimize).";
+    render();
+    document.getElementById("card-git-branch")?.scrollIntoView({ behavior: "smooth", block: "center" });
+    return;
+  }
+  if (hasGitRepo && resolvedBranchStrategy === "existing" && !resolvedTargetBranch) {
+    uiState.setup.blockerMessage = "Select or enter an existing Git branch name before confirming.";
+    render();
+    document.getElementById("card-git-branch")?.scrollIntoView({ behavior: "smooth", block: "center" });
+    return;
+  }
+
   await runGuardedAction(
     "confirm-workflow",
     async () => {
@@ -1312,6 +1359,8 @@ async function handleConfirmWorkflow(): Promise<void> {
           errorCheckerMode: uiState.setup.errorCheckerMode,
           taskBrief: uiState.setup.taskBrief.trim(),
           customFocusArea: uiState.setup.customFocusArea.trim(),
+          branchStrategy: resolvedBranchStrategy,
+          targetBranch: resolvedTargetBranch,
         });
         if (res) syncDraftsFromPayload(res, true, true);
 
@@ -1329,10 +1378,19 @@ async function handleConfirmWorkflow(): Promise<void> {
           })
           .join("\n- ");
 
+        const branchDirective = !hasGitRepo
+          ? null
+          : wf.branchStrategy === "new"
+            ? `- Git Branch: Create and switch to new branch \`${wf.targetBranch || resolvedTargetBranch}\` from \`${wf.currentBranch || currentBranch}\` before editing any files.`
+            : wf.branchStrategy === "existing"
+              ? `- Git Branch: Switch to existing branch \`${wf.targetBranch || resolvedTargetBranch}\` before editing any files (protect any uncommitted changes first).`
+              : `- Git Branch: Stay on current branch \`${wf.currentBranch || currentBranch}\` (do not switch branches).`;
+
         const msg = [
           `Confirmed Builder Suite workflow for **${p.projectName}** (${p.platformLabel}):`,
           p.localPath ? `- Local Folder: \`${p.localPath}\`` : null,
           p.githubUrl ? `- GitHub Repo: ${p.githubUrl}` : null,
+          branchDirective,
           `- Enabled Pipeline:\n- ${stepsText}`,
           wf.taskBrief ? `- Task Brief: ${wf.taskBrief}` : null,
           wf.customFocusArea ? `- Focus Area: ${wf.customFocusArea}` : null,
@@ -1471,9 +1529,17 @@ function bindEvents(): void {
   });
 
   // ── SCREEN 1 EVENTS ───────────────────────────────────────────────────────
+  document.getElementById("details-project-source")?.addEventListener("toggle", (e) => {
+    uiState.setup.sourceExpanded = (e.target as HTMLDetailsElement).open;
+  });
+  document.getElementById("details-target-platform")?.addEventListener("toggle", (e) => {
+    uiState.setup.platformExpanded = (e.target as HTMLDetailsElement).open;
+  });
+
   document.querySelectorAll<HTMLElement>("[data-source-tab]").forEach((el) => {
     el.addEventListener("click", () => {
       uiState.setup.sourceTab = el.dataset.sourceTab as "folder" | "github";
+      uiState.setup.sourceExpanded = true;
       uiState.setup.blockerMessage = "";
       setFeedbackBanner(
         "royal",
@@ -1601,6 +1667,7 @@ function bindEvents(): void {
   document.querySelectorAll<HTMLElement>("[data-select-platform]").forEach((btn) => {
     btn.addEventListener("click", () => {
       uiState.setup.platform = btn.dataset.selectPlatform as PlatformId;
+      uiState.setup.platformExpanded = true;
       const platLabel = uiState.payload?.platforms.find((x) => x.id === uiState.setup.platform)?.label || uiState.setup.platform;
       setFeedbackBanner(
         "success",
@@ -1653,21 +1720,33 @@ function bindEvents(): void {
         uiState.setup.errorCheckerScope = "entire-app";
       }
       uiState.setup.blockerMessage = "";
+      if (!uiState.setup.branchTouched) {
+        uiState.setup.branchStrategy = isReadOnlyWorkflowDraft(uiState.setup) ? "current" : "new";
+        uiState.setup.newBranchName = suggestDefaultBranchName(uiState.setup);
+      }
       const presetName = (btn.textContent || preset || "").replace(/^✓\s*/, "").trim();
       setFeedbackBanner(
         "success",
         "Preset Selected ✓",
         `Workflow preset applied: ${presetName}`,
-        "Review your enabled tool cards & pipeline preview below, then click 'Confirm Tools & Begin Workflow →' to launch."
+        "Review your enabled tool cards, Git branch choice, and pipeline preview below, then click 'Confirm Tools & Begin Workflow →' to launch."
       );
       showToast(`Preset applied: ${presetName} ✓`, "success");
       render();
     });
   });
 
+  const syncAutoBranchDefault = () => {
+    if (!uiState.setup.branchTouched) {
+      uiState.setup.branchStrategy = isReadOnlyWorkflowDraft(uiState.setup) ? "current" : "new";
+      uiState.setup.newBranchName = suggestDefaultBranchName(uiState.setup);
+    }
+  };
+
   document.getElementById("chk-tool-fb")?.addEventListener("change", (e) => {
     uiState.setup.featureBuilder = (e.target as HTMLInputElement).checked;
     uiState.setup.blockerMessage = "";
+    syncAutoBranchDefault();
     setFeedbackBanner(
       "success",
       "Tool Updated ✓",
@@ -1680,6 +1759,7 @@ function bindEvents(): void {
     uiState.setup.optimizer = (e.target as HTMLInputElement).checked;
     if (!uiState.setup.featureBuilder) uiState.setup.optimizerScope = "entire-app";
     uiState.setup.blockerMessage = "";
+    syncAutoBranchDefault();
     setFeedbackBanner(
       "success",
       "Tool Updated ✓",
@@ -1692,6 +1772,7 @@ function bindEvents(): void {
     uiState.setup.errorChecker = (e.target as HTMLInputElement).checked;
     if (!uiState.setup.featureBuilder && !uiState.setup.optimizer) uiState.setup.errorCheckerScope = "entire-app";
     uiState.setup.blockerMessage = "";
+    syncAutoBranchDefault();
     setFeedbackBanner(
       "success",
       "Tool Updated ✓",
@@ -1728,6 +1809,7 @@ function bindEvents(): void {
   document.querySelectorAll<HTMLElement>("[data-ec-mode]").forEach((btn) => {
     btn.addEventListener("click", () => {
       uiState.setup.errorCheckerMode = btn.dataset.ecMode as "loop" | "check" | "baseline";
+      syncAutoBranchDefault();
       const modeName =
         uiState.setup.errorCheckerMode === "loop"
           ? "QA + Guarded Fix Loop"
@@ -1742,6 +1824,52 @@ function bindEvents(): void {
       );
       render();
     });
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-branch-strategy]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const strat = btn.dataset.branchStrategy as BranchStrategy;
+      uiState.setup.branchStrategy = strat;
+      uiState.setup.branchTouched = true;
+      uiState.setup.blockerMessage = "";
+      if (strat === "new" && !uiState.setup.newBranchName.trim()) {
+        uiState.setup.newBranchName = suggestDefaultBranchName(uiState.setup);
+      }
+      const cur = uiState.payload?.project.branch || "main";
+      if (strat === "existing" && !uiState.setup.existingBranch.trim()) {
+        const others = (uiState.payload?.project.gitBranches || []).filter((b) => b && b !== cur);
+        uiState.setup.existingBranch = others[0] || cur;
+      }
+      const desc =
+        strat === "new"
+          ? `Create new branch (${uiState.setup.newBranchName || suggestDefaultBranchName(uiState.setup)})`
+          : strat === "existing"
+            ? `Switch to branch ${uiState.setup.existingBranch || cur}`
+            : `Work on current branch (${cur})`;
+      setFeedbackBanner(
+        "success",
+        "Git Branch Set ✓",
+        desc,
+        "Your pipeline preview below has updated. Click 'Confirm Tools & Begin Workflow →' when ready."
+      );
+      render();
+    });
+  });
+
+  document.getElementById("bs-new-branch-name")?.addEventListener("input", (e) => {
+    uiState.setup.newBranchName = (e.target as HTMLInputElement).value;
+    uiState.setup.branchTouched = true;
+  });
+  document.getElementById("bs-existing-branch")?.addEventListener("change", (e) => {
+    uiState.setup.existingBranch = (e.target as HTMLSelectElement | HTMLInputElement).value;
+    uiState.setup.branchTouched = true;
+    render();
+  });
+  document.getElementById("bs-existing-branch")?.addEventListener("input", (e) => {
+    if ((e.target as HTMLElement).tagName === "INPUT") {
+      uiState.setup.existingBranch = (e.target as HTMLInputElement).value;
+      uiState.setup.branchTouched = true;
+    }
   });
 
   document.getElementById("bs-task-brief")?.addEventListener("input", (e) => {

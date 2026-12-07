@@ -108,6 +108,46 @@ function runQuickGit(cwd, args) {
   }
 }
 
+/**
+ * Inspect live Git status & local branches for a directory (read-only, fast).
+ */
+export function inspectGitWorkspace(folderPath) {
+  const resolved = folderPath ? path.resolve(String(folderPath).trim()) : "";
+  if (!resolved || !safeIsDir(resolved)) {
+    return { isGitRepo: false, branch: "", gitBranches: [], gitDirtyCount: 0 };
+  }
+  const isGitRepo =
+    safeExists(path.join(resolved, ".git")) ||
+    Boolean(runQuickGit(resolved, ["rev-parse", "--is-inside-work-tree"]));
+  if (!isGitRepo) {
+    return { isGitRepo: false, branch: "", gitBranches: [], gitDirtyCount: 0 };
+  }
+  const rawBranch = runQuickGit(resolved, ["rev-parse", "--abbrev-ref", "HEAD"]);
+  const branch = rawBranch && rawBranch !== "HEAD" ? rawBranch : rawBranch || "";
+  const rawList = runQuickGit(resolved, [
+    "for-each-ref",
+    "--sort=-committerdate",
+    "--format=%(refname:short)",
+    "refs/heads",
+  ]);
+  const seen = new Set();
+  const gitBranches = [];
+  if (branch && branch !== "HEAD") {
+    seen.add(branch);
+    gitBranches.push(branch);
+  }
+  for (const line of rawList.split(/\r?\n/)) {
+    const b = line.trim();
+    if (!b || seen.has(b)) continue;
+    seen.add(b);
+    gitBranches.push(b);
+    if (gitBranches.length >= 30) break;
+  }
+  const rawStatus = runQuickGit(resolved, ["status", "--porcelain"]);
+  const gitDirtyCount = rawStatus ? rawStatus.split(/\r?\n/).filter((l) => l.trim().length > 0).length : 0;
+  return { isGitRepo: true, branch, gitBranches, gitDirtyCount };
+}
+
 export function parseGitHubUrl(input) {
   const raw = String(input || "").trim();
   if (!raw) return null;
@@ -646,11 +686,10 @@ export function inspectLocalFolder(folderPath) {
     }
   }
 
-  const isGitRepo =
-    safeExists(path.join(resolved, ".git")) ||
-    Boolean(runQuickGit(resolved, ["rev-parse", "--is-inside-work-tree"]));
+  const gitMeta = inspectGitWorkspace(resolved);
+  const isGitRepo = gitMeta.isGitRepo;
   const remoteOrigin = isGitRepo ? runQuickGit(resolved, ["remote", "get-url", "origin"]) : "";
-  const branch = isGitRepo ? runQuickGit(resolved, ["rev-parse", "--abbrev-ref", "HEAD"]) : "";
+  const branch = gitMeta.branch;
   const parsedRemote = parseGitHubUrl(remoteOrigin);
 
   const scored = scorePlatformSignals({
@@ -685,6 +724,8 @@ export function inspectLocalFolder(folderPath) {
     githubSlug: parsedRemote?.slug || "",
     isGitRepo,
     branch: branch || "",
+    gitBranches: gitMeta.gitBranches,
+    gitDirtyCount: gitMeta.gitDirtyCount,
     platform: scored.platform,
     platformLabel: PLATFORMS.find((p) => p.id === scored.platform)?.label || scored.platform,
     confidence: scored.confidence,
@@ -836,6 +877,8 @@ export async function inspectGitHubRepo(rawInput, attachedRoots = []) {
     description: repoMeta?.description || "",
     isGitRepo: true,
     branch: repoMeta?.defaultBranchRef?.name || "main",
+    gitBranches: [repoMeta?.defaultBranchRef?.name || "main"],
+    gitDirtyCount: 0,
     isPrivate: Boolean(repoMeta?.isPrivate),
     platform: scored.platform,
     platformLabel: PLATFORMS.find((p) => p.id === scored.platform)?.label || scored.platform,

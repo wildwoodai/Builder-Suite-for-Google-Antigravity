@@ -433,6 +433,8 @@ async function main() {
         errorCheckerMode: z.enum(["loop", "check", "baseline"]).optional(),
         taskBrief: z.string().optional(),
         customFocusArea: z.string().optional(),
+        branchStrategy: z.enum(["new", "current", "existing"]).optional(),
+        targetBranch: z.string().optional(),
         projectPath: z.string().optional(),
       },
       _meta: { ui: { visibility: ["model", "app"] } },

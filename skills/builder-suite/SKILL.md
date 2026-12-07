@@ -47,14 +47,24 @@ On Screen 2, the user chooses any combination of the three tools (all three, any
   - **`Feature / Changed Area Only`**: focus QA checks, `mqa impact-map` RTS, UI adherence rules, and regression sweeps specifically on the aspects affected by Feature Builder (and Optimizer if enabled) plus impacted neighbors.
   - **`Entire App`**: run full-app 4-pillar QA adapted to the confirmed app type (Web, Desktop UI, Mobile, Video/Canvas/3D, or Backend/API/CLI).
   - Mode: `loop` (Full QA + Guarded Fix Loop), `check` (Check Only, zero edits), or `baseline` (Baseline Setup).
+- **Working Git Branch** *(shown automatically for Git repositories right before Confirm)*:
+  - **`Create a new branch`** *(default whenever any code-editing tool is enabled)* — keeps `main`/current branch clean, makes diff review & rollback effortless.
+  - **`Work on current branch`** *(default when only read-only Error Checker `check` mode is selected)* — stays on the current branch without creating a new branch.
+  - **`Switch to an existing branch`** — checks out the chosen local branch before making any edits.
 
-When the user clicks **`Confirm Tools & Begin Workflow →`**, the Side Pane persists `workflow.json` (`bs_confirm_workflow`) and sends the exact confirmed pipeline straight into this thread via `app.sendMessage()`.
+When the user clicks **`Confirm Tools & Begin Workflow →`**, the Side Pane persists `workflow.json` (`bs_confirm_workflow`, including `branchStrategy` and `targetBranch`) and sends the exact confirmed pipeline + branch instruction straight into this thread via `app.sendMessage()`.
 
 ---
 
 ## Executing the Confirmed Pipeline
 
-Once the user confirms their tool selection, execute ONLY the enabled stages in strict order **1 → 2 → 3**, streaming live progress with `bs_update_progress` and keeping the Side Pane refreshed via `open_builder_suite`:
+Once the user confirms their tool selection:
+0. **Respect Confirmed Git Branch Choice First (Before Any File Edits):**
+   - If the user chose **`Create a new branch`** (`branchStrategy === "new"`): create and switch to `targetBranch` (e.g., `git switch -c <targetBranch>`) before modifying any tracked files. (If there are uncommitted changes in the working tree, tell the user clearly and ensure changes are carried safely or ask before stashing/switching.)
+   - If the user chose **`Switch to an existing branch`** (`branchStrategy === "existing"`): switch cleanly to `targetBranch` (checking working tree cleanliness first so uncommitted edits are never lost).
+   - If the user chose **`Work on current branch`** (`branchStrategy === "current"`): remain on the active branch without switching.
+
+Then execute ONLY the enabled stages in strict order **1 → 2 → 3**, streaming live progress with `bs_update_progress` and keeping the Side Pane refreshed via `open_builder_suite`:
 
 ### Stage 1 · Feature Builder *(if enabled)*
 - Load the [`feature-builder`](../feature-builder/SKILL.md) skill and execute Phases 1–6 using `fb_*` MCP tools (`fb_init_contract`, `fb_record_baseline`, `fb_add_requirement`, `fb_set_alignment`, `fb_update_requirement`, `fb_record_check`, `fb_record_regression`, `fb_evaluate_gate`).

@@ -8,6 +8,7 @@ export type TopScreen =
 export type PlatformId = "macos" | "web" | "ios" | "windows" | "backend";
 export type ScopeChoice = "task-area" | "entire-app";
 export type ErrorCheckerMode = "loop" | "check" | "baseline";
+export type BranchStrategy = "new" | "current" | "existing";
 export type ChromeMode = "frost" | "navy";
 export type RefractMode = "low" | "off";
 
@@ -30,7 +31,10 @@ export interface ProjectState {
   localPath: string;
   githubUrl: string;
   githubSlug: string;
+  isGitRepo?: boolean;
   branch: string;
+  gitBranches?: string[];
+  gitDirtyCount?: number;
   platform: PlatformId;
   platformLabel: string;
   confidence: "high" | "medium" | "low";
@@ -66,8 +70,12 @@ export interface WorkflowState {
   errorCheckerMode: ErrorCheckerMode;
   taskBrief: string;
   customFocusArea: string;
+  branchStrategy?: BranchStrategy;
+  targetBranch?: string;
+  currentBranch?: string;
   activeStage: "feature-builder" | "optimizer" | "error-checker";
   stageStatus: Record<string, string>;
+  updatedAt?: string | null;
 }
 
 export interface HandoffSummary {

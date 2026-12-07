@@ -22,6 +22,7 @@ import {
   VALID_PLATFORM_IDS,
   inspectLocalFolder,
   inspectGitHubRepo,
+  inspectGitWorkspace,
   parseGitHubUrl,
 } from "./project-detector.mjs";
 
@@ -352,6 +353,7 @@ export class BuilderSuiteManager {
     this.ecActiveTarget = null;
     this.ecLastRegistry = null;
     this.ecLastRegistryByProject = new Map();
+    this._gitMetaCache = new Map();
 
     fs.mkdirSync(this.dataDir, { recursive: true });
     fs.mkdirSync(this.projectsDir, { recursive: true });
@@ -359,6 +361,17 @@ export class BuilderSuiteManager {
 
   projectDirForScope(projectPathOrName) {
     return path.join(this.projectsDir, this.projectScopeKey(projectPathOrName));
+  }
+
+  getLiveGitMetadata(folderPath) {
+    if (!folderPath || !isDir(folderPath)) return null;
+    const key = path.resolve(folderPath);
+    const now = Date.now();
+    const cached = this._gitMetaCache.get(key);
+    if (cached && now - cached.ts < 5000) return cached.meta;
+    const meta = inspectGitWorkspace(key);
+    this._gitMetaCache.set(key, { ts: now, meta });
+    return meta;
   }
 
   readRecentProjects() {
@@ -399,7 +412,10 @@ export class BuilderSuiteManager {
         localPath: "",
         githubUrl: "",
         githubSlug: "",
+        isGitRepo: false,
         branch: "",
+        gitBranches: [],
+        gitDirtyCount: 0,
         platform: "web",
         platformLabel: "Web App",
         confidence: "low",
@@ -419,7 +435,10 @@ export class BuilderSuiteManager {
       localPath: raw.localPath || "",
       githubUrl: raw.githubUrl || "",
       githubSlug: raw.githubSlug || "",
+      isGitRepo: Boolean(raw.isGitRepo || raw.branch),
       branch: raw.branch || "",
+      gitBranches: Array.isArray(raw.gitBranches) ? raw.gitBranches.map(String).filter(Boolean) : raw.branch ? [String(raw.branch)] : [],
+      gitDirtyCount: Number.isFinite(Number(raw.gitDirtyCount)) ? Math.max(0, Number(raw.gitDirtyCount)) : 0,
       platform: VALID_PLATFORM_IDS.has(raw.platform) ? raw.platform : "web",
       platformLabel: PLATFORMS.find((p) => p.id === raw.platform)?.label || raw.platform || "Web App",
       confidence: raw.confidence || "medium",
@@ -679,6 +698,9 @@ export class BuilderSuiteManager {
         : "loop",
       taskBrief: String(raw?.taskBrief || ""),
       customFocusArea: String(raw?.customFocusArea || ""),
+      branchStrategy: ["new", "current", "existing"].includes(raw?.branchStrategy) ? raw.branchStrategy : "new",
+      targetBranch: String(raw?.targetBranch || ""),
+      currentBranch: String(raw?.currentBranch || ""),
       activeStage: raw?.activeStage || order[0] || "feature-builder",
       stageStatus: raw?.stageStatus || {
         "feature-builder": "idle",
@@ -721,6 +743,11 @@ export class BuilderSuiteManager {
       errorCheckerMode: ["loop", "check", "baseline"].includes(next.errorCheckerMode || prev.errorCheckerMode)
         ? next.errorCheckerMode || prev.errorCheckerMode
         : "loop",
+      branchStrategy: ["new", "current", "existing"].includes(next.branchStrategy || prev.branchStrategy)
+        ? next.branchStrategy || prev.branchStrategy
+        : "new",
+      targetBranch: next.targetBranch !== undefined ? String(next.targetBranch || "").trim() : prev.targetBranch || "",
+      currentBranch: next.currentBranch !== undefined ? String(next.currentBranch || "").trim() : prev.currentBranch || "",
       updatedAt: utcNow(),
     };
     const scopedFile = this._workflowFileForScope(projectScope);
@@ -740,6 +767,8 @@ export class BuilderSuiteManager {
     errorCheckerMode,
     taskBrief,
     customFocusArea,
+    branchStrategy,
+    targetBranch,
     projectPath,
   }) {
     const tools = {
@@ -771,6 +800,18 @@ export class BuilderSuiteManager {
 
     const proj = this.readProjectState(projectPath || null);
     const scopeTarget = projectPath || proj.localPath || proj.githubSlug || proj.projectName || null;
+    const liveGit = proj.localPath && proj.sourceType !== "demo" ? this.getLiveGitMetadata(proj.localPath) : null;
+    const currentBranch = liveGit?.branch || proj.branch || "";
+    const readOnlyOnly = !tools.featureBuilder && !tools.optimizer && tools.errorChecker && (errorCheckerMode || "loop") === "check";
+    const resolvedBranchStrategy = ["new", "current", "existing"].includes(branchStrategy)
+      ? branchStrategy
+      : readOnlyOnly
+        ? "current"
+        : "new";
+    const cleanTargetBranch =
+      resolvedBranchStrategy === "current"
+        ? currentBranch
+        : String(targetBranch || "").trim() || (resolvedBranchStrategy === "new" ? "builder-suite/work" : currentBranch);
 
     const saved = this.saveWorkflowState(
       {
@@ -783,6 +824,9 @@ export class BuilderSuiteManager {
         errorCheckerMode: errorCheckerMode || "loop",
         taskBrief: String(taskBrief || "").trim(),
         customFocusArea: String(customFocusArea || "").trim(),
+        branchStrategy: resolvedBranchStrategy,
+        targetBranch: cleanTargetBranch,
+        currentBranch,
         activeStage: order[0],
         stageStatus: {
           "feature-builder": tools.featureBuilder ? "active" : "disabled",
@@ -1270,8 +1314,14 @@ export class BuilderSuiteManager {
           ? labelOrOpts
           : {};
     const resolved = path.resolve(String(campaignDir));
-    fs.mkdirSync(resolved, { recursive: true });
     const inferredProject = this._inferCampaignProjectPath(resolved, opts.projectPath || "");
+    if (inferredProject && isDir(resolved)) {
+      const targetProjState = this.readProjectState(inferredProject);
+      if (!this.optCampaignMatchesProject(resolved, targetProjState)) {
+        return this.optReadRegistry(inferredProject);
+      }
+    }
+    fs.mkdirSync(resolved, { recursive: true });
     const projectKey = inferredProject ? this.projectScopeKey(inferredProject) : "";
     const title = opts.label || path.basename(resolved);
     const entry = {
@@ -1282,16 +1332,7 @@ export class BuilderSuiteManager {
       updatedAt: utcNow(),
     };
 
-    // 1. Update global registry
-    const reg = this.optReadRegistry();
-    const existing = reg.recentCampaigns.filter((c) => path.resolve(c.dir) !== resolved);
-    const updatedGlobal = {
-      activeCampaignDir: opts.setActive === false ? reg.activeCampaignDir || resolved : resolved,
-      recentCampaigns: [entry, ...existing].slice(0, 16),
-    };
-    writeJsonAtomic(this.optRegistryFile, updatedGlobal);
-
-    // 2. Update per-project registry so switching threads NEVER leaks or loses a campaign!
+    // 1. Update per-project registry (authoritative source of truth — zero cross-project leakage!)
     if (inferredProject) {
       const scopedFile = path.join(this.projectDirForScope(inferredProject), "optimizer.json");
       const prevScoped = readJson(scopedFile, { activeCampaignDir: "", recentCampaigns: [] });
@@ -1304,6 +1345,15 @@ export class BuilderSuiteManager {
       };
       writeJsonAtomic(scopedFile, updatedScoped);
     }
+
+    // 2. Keep legacy global registry scoped-only (never set unscoped activeCampaignDir for multi-project safety)
+    const reg = this.optReadRegistry();
+    const existing = reg.recentCampaigns.filter((c) => path.resolve(c.dir) !== resolved);
+    const updatedGlobal = {
+      activeCampaignDir: "",
+      recentCampaigns: [entry, ...existing].slice(0, 16),
+    };
+    writeJsonAtomic(this.optRegistryFile, updatedGlobal);
 
     return updatedGlobal;
   }
@@ -1339,6 +1389,12 @@ export class BuilderSuiteManager {
   optResolveCampaignDir(explicitDir, projectScope = null) {
     if (explicitDir && String(explicitDir).trim()) {
       const resolved = path.resolve(String(explicitDir).trim());
+      if (projectScope && String(projectScope).trim()) {
+        const projState = this.readProjectState(projectScope);
+        if (!this.optCampaignMatchesProject(resolved, projState)) {
+          return "";
+        }
+      }
       this.optSetActiveCampaign(resolved, { projectPath: projectScope || "", setActive: true });
       return resolved;
     }
@@ -1386,15 +1442,60 @@ export class BuilderSuiteManager {
     return entry;
   }
 
+  optCampaignMatchesProject(campaignDir, projectState) {
+    if (!campaignDir || !isDir(campaignDir) || !projectState?.detected) return true;
+    const normCamp = path.resolve(campaignDir);
+    const demoDir = path.resolve(path.join(this.dataDir, "demo"));
+    const isDemoCamp = normCamp.toLowerCase().startsWith(demoDir.toLowerCase());
+    if (projectState.sourceType === "demo") return isDemoCamp;
+    if (isDemoCamp) return false;
+
+    const contract = readJson(path.join(campaignDir, "contract.json"), null);
+    const discovery = readJson(path.join(campaignDir, "discovery_catalog.json"), null);
+    const dossier = readJson(path.join(campaignDir, "research_dossier.json"), null);
+
+    // Guard 1: If campaign records an explicit repo_root / project_path, it MUST match this project's localPath
+    const campRoot = contract?.repo_root || discovery?.repo_root || discovery?.project_path || "";
+    if (campRoot && projectState.localPath && path.resolve(campRoot).toLowerCase() !== path.resolve(projectState.localPath).toLowerCase()) {
+      return false;
+    }
+
+    // Guard 2: If campaign lives inside a workspace folder (.dd-opt / .duodiscover / .teamwork-rl-optimize / .builder-suite)
+    // outside Builder Suite's own dataDir, its owning workspace root MUST match this project's localPath!
+    const normData = path.resolve(this.dataDir);
+    if (projectState.localPath && !normCamp.toLowerCase().startsWith(normData.toLowerCase())) {
+      const markerMatch = normCamp.match(/^(.*?)[\\/]\.(?:dd-opt|duodiscover|teamwork-rl-optimize|builder-suite)(?:[\\/]|$)/i);
+      if (markerMatch && markerMatch[1]) {
+        const owningRoot = path.resolve(markerMatch[1]);
+        if (owningRoot.toLowerCase() !== path.resolve(projectState.localPath).toLowerCase()) {
+          return false;
+        }
+      }
+    }
+
+    // Guard 3: Platform mismatch guard (e.g., macos Swift/Metal campaign MUST NEVER render inside a web project!)
+    const campPlat = String(dossier?.platform || discovery?.platform || contract?.platform || "").toLowerCase();
+    const projPlat = String(projectState.platform || "").toLowerCase();
+    if (campPlat && projPlat && campPlat !== "core" && campPlat !== projPlat) {
+      return false;
+    }
+
+    return true;
+  }
+
   optBuildState(explicitDir = "", projectScope = null) {
-    const campaignDir = this.optResolveCampaignDir(explicitDir, projectScope);
+    const projState = this.readProjectState(projectScope);
+    let campaignDir = this.optResolveCampaignDir(explicitDir, projectScope);
+    if (campaignDir && !this.optCampaignMatchesProject(campaignDir, projState)) {
+      campaignDir = "";
+    }
     const reg = this.optReadRegistry(projectScope);
     if (!campaignDir || !isDir(campaignDir)) {
       return {
         updated_at: utcNow(),
         campaign_dir: "",
         has_campaign: false,
-        platform: this.readProjectState(projectScope).platform || "core",
+        platform: projState.platform || "core",
         required_model: REQUIRED_OPTIMIZER_MODEL,
         workflow_stage: "empty",
         has_baselines_and_roi: false,
@@ -3022,7 +3123,10 @@ export class BuilderSuiteManager {
       localPath: ecDemo.root,
       githubUrl: "https://github.com/wildwoodai/kestrel-studio-demo",
       githubSlug: "wildwoodai/kestrel-studio-demo",
+      isGitRepo: true,
       branch: "main",
+      gitBranches: ["main", "feat/timeline-polish"],
+      gitDirtyCount: 0,
       platform: "macos",
       confidence: "high",
       frameworks: ["SwiftUI", "AppKit", "Metal", "Xcode"],
@@ -3042,6 +3146,8 @@ export class BuilderSuiteManager {
       errorCheckerMode: "loop",
       taskBrief: "Polish timeline toolbar geometry, maximize canvas layout, and export sheet responsiveness.",
       customFocusArea: "Sources/UI/TimelineToolbarView.swift, Sources/UI/ExportSheetView.swift",
+      branchStrategy: "new",
+      targetBranch: "builder-suite/timeline-polish",
       projectPath: ecDemo.root,
     });
     this.clearActivity(ecDemo.root);
@@ -3065,6 +3171,15 @@ export class BuilderSuiteManager {
       validRoots[0] ||
       null;
     const project = this.readProjectState(effectiveScope);
+    if (project.localPath && project.sourceType !== "demo" && isDir(project.localPath)) {
+      const liveGit = this.getLiveGitMetadata(project.localPath);
+      if (liveGit) {
+        project.isGitRepo = liveGit.isGitRepo;
+        if (liveGit.branch) project.branch = liveGit.branch;
+        project.gitBranches = liveGit.gitBranches;
+        project.gitDirtyCount = liveGit.gitDirtyCount;
+      }
+    }
     const resolvedScope = project.localPath || project.githubSlug || project.githubUrl || project.projectName || effectiveScope || null;
     const workflow = this.readWorkflowState(resolvedScope);
     let activity = this.readActivity(resolvedScope);
