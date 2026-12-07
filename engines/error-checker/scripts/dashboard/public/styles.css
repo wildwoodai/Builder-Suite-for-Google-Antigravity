@@ -1,0 +1,130 @@
+/* Master QA Loop — Visual parity stylesheet matching teamwork-rl-optimize (pm_ui.html) */
+@layer theme, base, components, utilities;
+
+@layer base {
+  body {
+    font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  }
+
+  input[type="range"] {
+    accent-color: #6366f1;
+  }
+}
+
+@layer components {
+  .glass-card {
+    background: rgba(15, 23, 42, 0.78);
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+    border: 1px solid rgba(148, 163, 184, 0.16);
+  }
+
+  html:not(.dark) .glass-card {
+    background: rgba(255, 255, 255, 0.94);
+    border: 1px solid rgba(15, 23, 42, 0.10);
+  }
+}
+
+@keyframes mqa-draw-check {
+  0% { stroke-dashoffset: 24; opacity: 0.3; }
+  100% { stroke-dashoffset: 0; opacity: 1; }
+}
+
+@keyframes mqa-checkoff-pulse {
+  0% { box-shadow: 0 0 0 0 rgba(52, 211, 153, 0.55); }
+  55% { box-shadow: 0 0 0 10px rgba(52, 211, 153, 0); }
+  100% { box-shadow: 0 0 0 0 rgba(52, 211, 153, 0); }
+}
+
+@keyframes mqa-live-ping {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.45; transform: scale(0.85); }
+}
+
+.mqa-check-path {
+  stroke-dasharray: 24;
+  stroke-dashoffset: 0;
+}
+
+.mqa-just-checked-off {
+  animation: mqa-checkoff-pulse 1.5s ease-out 1;
+}
+
+.mqa-just-checked-off .mqa-check-path {
+  animation: mqa-draw-check 0.42s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.mqa-live-dot {
+  animation: mqa-live-ping 2s cubic-bezier(0.4, 0, 0.6, 1) infinite;
+}
+
+.mqa-alpha-grid {
+  background-image:
+    linear-gradient(45deg, rgba(148, 163, 184, 0.25) 25%, transparent 25%),
+    linear-gradient(-45deg, rgba(148, 163, 184, 0.25) 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, rgba(148, 163, 184, 0.25) 75%),
+    linear-gradient(-45deg, transparent 75%, rgba(148, 163, 184, 0.25) 75%);
+  background-size: 10px 10px;
+  background-position: 0 0, 0 5px, 5px -5px, -5px 0;
+}
+
+.mqa-draft-stripes {
+  background-image: repeating-linear-gradient(
+    -45deg,
+    rgba(245, 158, 11, 0.16),
+    rgba(245, 158, 11, 0.16) 6px,
+    transparent 6px,
+    transparent 12px
+  );
+}
+
+.mqa-pixelated {
+  image-rendering: pixelated;
+}
+
+/* Interactive Before/After split comparator */
+.mqa-compare-wrap {
+  position: relative;
+  overflow: hidden;
+  user-select: none;
+  border-radius: 0.75rem;
+}
+
+.mqa-compare-wrap img {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+
+.mqa-compare-before {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  clip-path: inset(0 calc(100% - var(--mqa-split, 50%)) 0 0);
+}
+
+.mqa-compare-divider {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: var(--mqa-split, 50%);
+  width: 2px;
+  background: #6366f1;
+  box-shadow: 0 0 10px rgba(99, 102, 241, 0.85);
+  pointer-events: none;
+}
+
+.mqa-compare-range {
+  width: 100%;
+  accent-color: #6366f1;
+}
+
+/* Tab strip clean scrollbar */
+.mqa-scroll-x {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(148, 163, 184, 0.25) transparent;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}

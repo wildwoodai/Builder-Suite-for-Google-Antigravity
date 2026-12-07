@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" fill="none">
+  <defs>
+    <linearGradient id="bsStage" x1="12" y1="12" x2="116" y2="116" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#091d38"/>
+      <stop offset="52%" stop-color="#051122"/>
+      <stop offset="100%" stop-color="#040d1b"/>
+    </linearGradient>
+    <linearGradient id="bsFrost" x1="24" y1="24" x2="104" y2="104" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#f7fafe" stop-opacity="0.96"/>
+      <stop offset="100%" stop-color="#e6effa" stop-opacity="0.88"/>
+    </linearGradient>
+    <linearGradient id="bsRoyal" x1="28" y1="28" x2="96" y2="96" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1f5698"/>
+      <stop offset="100%" stop-color="#153d72"/>
+    </linearGradient>
+    <linearGradient id="bsRim" x1="12" y1="12" x2="116" y2="116" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.76"/>
+      <stop offset="44%" stop-color="#ffffff" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0.42"/>
+    </linearGradient>
+  </defs>
+  <!-- 10% baked margin Midnight Navy outer stage -->
+  <rect x="12" y="12" width="104" height="104" rx="22" fill="url(#bsStage)"/>
+  <rect x="12.5" y="12.5" width="103" height="103" rx="21.5" stroke="url(#bsRim)" stroke-width="1"/>
+  <!-- Frosted Alabaster unified shell card -->
+  <rect x="24" y="24" width="80" height="80" rx="14" fill="url(#bsFrost)" stroke="#ffffff" stroke-opacity="0.92" stroke-width="1"/>
+  <!-- Three concentric solid white tool rows representing 1. Feature Builder, 2. Optimizer, 3. Error Checker -->
+  <rect x="31" y="31" width="66" height="18" rx="6" fill="#ffffff" stroke="#e2eaf3" stroke-width="1"/>
+  <circle cx="40" cy="40" r="5.5" fill="url(#bsRoyal)"/>
+  <path d="M37.4 40.1L39.2 41.9L42.8 38.3" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="50" y="37.5" width="38" height="5" rx="2.5" fill="#1e3148" fill-opacity="0.82"/>
+
+  <rect x="31" y="55" width="66" height="18" rx="6" fill="#ffffff" stroke="#e2eaf3" stroke-width="1"/>
+  <circle cx="40" cy="64" r="5.5" fill="url(#bsRoyal)"/>
+  <path d="M40.9 59.8L37.8 64.4H40.1L39.3 68.2L42.4 63.6H40.1L40.9 59.8Z" fill="#ffffff"/>
+  <rect x="50" y="61.5" width="32" height="5" rx="2.5" fill="#1f5698" fill-opacity="0.72"/>
+
+  <rect x="31" y="79" width="66" height="18" rx="6" fill="#ffffff" stroke="#e2eaf3" stroke-width="1"/>
+  <circle cx="40" cy="88" r="5.5" fill="#047857"/>
+  <path d="M40 83.8L43.5 85.3V88C43.5 90.1 41.9 91.8 40 92.4C38.1 91.8 36.5 90.1 36.5 88V85.3L40 83.8Z" fill="#ffffff"/>
+  <rect x="50" y="85.5" width="35" height="5" rx="2.5" fill="#047857" fill-opacity="0.72"/>
+</svg>

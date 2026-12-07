@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "suite": {
+      "command": "bash",
+      "args": ["${PLUGIN_ROOT}/bin/run-server", "--data-dir=${PLUGIN_DATA}"]
+    }
+  }
+}

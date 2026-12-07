@@ -1,0 +1,9 @@
+node_modules/
+mcp-app/node_modules/
+__pycache__/
+*.pyc
+.DS_Store
+.mcp-data/
+data/
+*.tmp
+*.log

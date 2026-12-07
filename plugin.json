@@ -1,0 +1,21 @@
+{
+  "name": "builder-suite",
+  "displayName": "Builder Suite for Google Antigravity",
+  "version": "1.0.0",
+  "description": "Unified native Antigravity MCP App plugin combining Feature Builder (6-gate prompt adherence & live visual/runtime verification), Optimizer (Gemini 4 Neon DuoDiscover RL optimization with ROI forecasting & lossless parity), and Error Checker (anti-self-grading 4-pillar QA & guarded patch fix loop). Auto-detects the attached project and platform, lets you confirm or switch via folder picker or GitHub URL, and run any combination of the three tools together or independently with flexible Task-Area vs. Entire-App scoping.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Open Builder Suite, detect my project and platform, and let me choose Feature Builder, Optimizer, and Error Checker",
+    "Run Feature Builder then Error Checker on just the feature area I'm updating in this project",
+    "Run the full Builder Suite pipeline (Feature Builder -> Optimizer -> Error Checker) on my active workspace"
+  ],
+  "author": {
+    "name": "Wildwood AI",
+    "url": "https://github.com/wildwoodai"
+  },
+  "homepage": "https://github.com/wildwoodai/Builder-Suite-for-Google-Antigravity",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/wildwoodai/Builder-Suite-for-Google-Antigravity"
+  }
+}

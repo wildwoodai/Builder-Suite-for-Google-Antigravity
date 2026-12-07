@@ -1,0 +1,71 @@
+{
+  "schema_version": 1,
+  "audit": { "min_fps": 50, "min_duration_sec": 20, "min_sentinel_hz": 20, "trials": 1, "roi": null },
+  "media": [
+    { "id": "motion-5994", "sha256": "<sha256 of the file>", "note": "Synthetic: every frame differs and shows its frame number" },
+    { "id": "sony-4k5994-slog3", "sha256": "<sha256 of the file>" },
+    { "id": "canon-4k50-clog3", "sha256": "<sha256 of the file>" },
+    { "id": "phone-hdr-vertical", "sha256": "<sha256 of the file>" },
+    { "id": "sdr-2398", "sha256": "<sha256 of the file>" }
+  ],
+  "cases": [
+    {
+      "id": "open-and-watch",
+      "media": "*",
+      "motion": true,
+      "min_duration_sec": 60,
+      "expectations": [
+        "Picture appears within 2 seconds of opening the file and playback starts",
+        "Picture stays visible for the whole minute: no white flash, no black screen, no flicker",
+        "Brightness and colour stay steady; the rest of the display does not flash or dim",
+        "Playback is smooth: the frame counter or motion never stalls"
+      ]
+    },
+    {
+      "id": "pause-play-scrub",
+      "media": ["sony-4k5994-slog3", "canon-4k50-clog3"],
+      "motion": false,
+      "min_duration_sec": 30,
+      "required_gesture_types": ["click", "drag", "hover_dwell"],
+      "expectations": [
+        "Each Play/Pause click toggles playback with no flash and no colour change",
+        "Dragging the playhead while playing shows the picture following the drag, never black",
+        "Dragging the playhead while paused shows the picture following the drag, never black",
+        "Holding the pointer still over the slider for a second shows the tooltip and leaves the picture unchanged"
+      ]
+    },
+    {
+      "id": "mode-switch",
+      "media": ["sony-4k5994-slog3"],
+      "motion": false,
+      "min_duration_sec": 30,
+      "required_gesture_types": ["click"],
+      "expectations": [
+        "Switching view mode while playing keeps the window on screen and the picture visible",
+        "Switching view mode while paused keeps the same frame and the same colour"
+      ]
+    },
+    {
+      "id": "second-file-same-session",
+      "media": ["canon-4k50-clog3"],
+      "motion": true,
+      "min_duration_sec": 45,
+      "expectations": [
+        "Opening a second file while the first is playing replaces it cleanly: no flash, no black screen, no leftover frame"
+      ]
+    }
+  ],
+  "known_bad": [
+    {
+      "id": "ESC-001",
+      "sha256": "<sha256 of the file>",
+      "description": "Human-recorded: white flicker then whole screen black on first file played",
+      "found_by": "human",
+      "date": "2026-12-04",
+      "escape_class": "never-exercised",
+      "expect_types": ["BLACK_HOLD"],
+      "roi": null
+    }
+  ],
+  "known_good": []
+}

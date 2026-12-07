@@ -1,0 +1,1312 @@
+#!/usr/bin/env node
+/**
+ * server.mjs — Unified Native Antigravity MCP App Server for Builder Suite for Google Antigravity
+ *
+ * Implements SEP-1865 MCP Apps (`ui://builder-suite/app.html`) with
+ * `com.google.antigravity/ui` `aux_pane` and `global` entrypoints.
+ *
+ * Unifies:
+ *   0. Project & Platform Auto-Detection + Tool/Scope Pipeline Setup (`bs_*`, `open_builder_suite`)
+ *   1. Feature Builder — 6-gate prompt adherence & live verification (`fb_*`)
+ *   2. Optimizer — Gemini 4 Neon DuoDiscover RL optimization (`opt_*`)
+ *   3. Error Checker — Anti-self-grading 4-pillar QA & guarded fix loop (`ec_*`)
+ */
+
+import fs from "node:fs";
+import path from "node:path";
+import crypto from "node:crypto";
+import { fileURLToPath } from "node:url";
+import { z } from "zod";
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import {
+  registerAppTool,
+  registerAppResource,
+  RESOURCE_MIME_TYPE,
+} from "@modelcontextprotocol/ext-apps/server";
+
+import { fileUriToPath, pickFolderNative } from "./project-detector.mjs";
+import {
+  BuilderSuiteManager,
+  REQUIRED_OPTIMIZER_MODEL,
+  estimateSelectionTotals,
+  loadEngines,
+  utcNow,
+} from "./suite-state.mjs";
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const APP_URI = "ui://builder-suite/app.html";
+const MAX_TRAJECTORY_BYTES = 860 * 1024; // Stay safely under Antigravity's 1 MiB CallToolResult cap
+
+function parseCliArgs(argv) {
+  let pluginRoot = process.env.BUILDER_SUITE_PLUGIN_ROOT || path.resolve(__dirname, "..", "..");
+  let dataDir = process.env.BUILDER_SUITE_DATA_DIR || "";
+
+  for (let i = 0; i < argv.length; i++) {
+    const tok = argv[i];
+    if (tok === "--plugin-root" && argv[i + 1]) {
+      pluginRoot = path.resolve(argv[++i]);
+    } else if (tok.startsWith("--plugin-root=")) {
+      pluginRoot = path.resolve(tok.slice("--plugin-root=".length));
+    } else if (tok === "--data-dir" && argv[i + 1]) {
+      dataDir = path.resolve(argv[++i]);
+    } else if (tok.startsWith("--data-dir=")) {
+      dataDir = path.resolve(tok.slice("--data-dir=".length));
+    }
+  }
+
+  if (!dataDir) {
+    dataDir = path.join(pluginRoot, ".mcp-data");
+  }
+
+  const appHtmlPath =
+    process.env.BUILDER_SUITE_APP_HTML || path.join(pluginRoot, "mcp-app", "dist", "app.html");
+
+  return { pluginRoot: path.resolve(pluginRoot), dataDir: path.resolve(dataDir), appHtmlPath };
+}
+
+/**
+ * Query Antigravity MCP client workspace roots (`roots/list`) with a safe short timeout.
+ */
+async function listAttachedRoots(mcpServer) {
+  try {
+    const lowLevel = mcpServer.server;
+    const caps = typeof lowLevel.getClientCapabilities === "function" ? lowLevel.getClientCapabilities() : null;
+    if (!caps?.roots) return [];
+    const res = await Promise.race([
+      lowLevel.listRoots(),
+      new Promise((resolve) => setTimeout(() => resolve(null), 900)),
+    ]);
+    if (!res || !Array.isArray(res.roots)) return [];
+    const paths = [];
+    for (const r of res.roots) {
+      const p = fileUriToPath(r?.uri);
+      if (p) paths.push(p);
+    }
+    return paths;
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Ensure trajectory CallToolResult stays under 1 MiB by trimming oversized Error Checker ledger feeds if needed.
+ */
+function boundPayloadForTrajectory(payload) {
+  const bytes = Buffer.byteLength(JSON.stringify(payload), "utf8");
+  if (bytes <= MAX_TRAJECTORY_BYTES) return payload;
+  const copy = structuredClone(payload);
+  if (copy.errorChecker?.state?.ledger_feed?.length > 40) {
+    copy.errorChecker.state.ledger_feed = copy.errorChecker.state.ledger_feed.slice(-40);
+    copy.errorChecker.truncated = true;
+  }
+  if (copy.optimizer?.memory_md && copy.optimizer.memory_md.length > 4000) {
+    copy.optimizer.memory_md = copy.optimizer.memory_md.slice(0, 4000) + "\n…[truncated]";
+  }
+  return copy;
+}
+
+function summarizeSuite(payload, prefix = "") {
+  const head = prefix ? `${prefix}\n` : "";
+  const p = payload.project;
+  const wf = payload.workflow;
+  if (!p?.detected) {
+    return `${head}Builder Suite ready — no project attached yet. User can pick a folder or paste a GitHub repo on Screen 1.`;
+  }
+  const projDesc = `${p.projectName} (${p.platformLabel}${p.confirmed ? " · Confirmed" : " · Awaiting Confirmation"})`;
+  if (!wf?.confirmed) {
+    return `${head}Builder Suite — ${projDesc}. Ready for tool selection (1. Feature Builder, 2. Optimizer, 3. Error Checker).`;
+  }
+  const names = wf.order.map((id) =>
+    id === "feature-builder"
+      ? "1. Feature Builder"
+      : id === "optimizer"
+        ? `2. Optimizer (${wf.optimizerScope})`
+        : `3. Error Checker (${wf.errorCheckerScope})`
+  );
+  return `${head}Builder Suite — ${projDesc} · Active pipeline: ${names.join(" -> ")}.`;
+}
+
+function errorResult(err) {
+  return {
+    isError: true,
+    content: [{ type: "text", text: `Error: ${err instanceof Error ? err.message : String(err)}` }],
+  };
+}
+
+function slugify(str) {
+  return (
+    String(str || "contract")
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 36) || "contract"
+  );
+}
+
+async function main() {
+  const cfg = parseCliArgs(process.argv.slice(2));
+  const engines = await loadEngines(cfg.pluginRoot);
+  const manager = new BuilderSuiteManager({
+    pluginRoot: cfg.pluginRoot,
+    dataDir: cfg.dataDir,
+    engines,
+  });
+
+  const server = new McpServer(
+    { name: "builder-suite", version: "1.0.0" },
+    { capabilities: { resources: {}, tools: {} } }
+  );
+
+  // ==========================================================================
+  // 0. SELF-CONTAINED SINGLE-FILE MCP APP UI RESOURCE
+  // ==========================================================================
+  registerAppResource(
+    server,
+    "Builder Suite for Google Antigravity UI",
+    APP_URI,
+    {
+      description:
+        "Wildwood Design System v2027.4 unified interactive MCP App for Builder Suite (Project/Platform Detection -> 1. Feature Builder -> 2. Optimizer -> 3. Error Checker)",
+      _meta: { ui: { prefersBorder: false } },
+    },
+    async () => {
+      const html = fs.existsSync(cfg.appHtmlPath)
+        ? fs.readFileSync(cfg.appHtmlPath, "utf8")
+        : `<!doctype html><html><body><p>Build missing: run <code>npm run build</code> in <code>mcp-app/</code>.</p></body></html>`;
+      return {
+        contents: [
+          {
+            uri: APP_URI,
+            mimeType: RESOURCE_MIME_TYPE,
+            text: html,
+            _meta: { ui: { prefersBorder: false } },
+          },
+        ],
+      };
+    }
+  );
+
+  // ==========================================================================
+  // 1. PRIMARY ENTRYPOINT & UNIFIED SUITE SETUP TOOLS
+  // ==========================================================================
+  registerAppTool(
+    server,
+    "open_builder_suite",
+    {
+      title: "Builder Suite",
+      description:
+        "Open or live-refresh the unified Builder Suite MCP App in Antigravity's Side Pane (or Global Sidebar). Automatically inspects attached workspace roots or a supplied folder/GitHub URL to detect the project and platform, walks the user through confirming the project/platform and choosing any combination of 1. Feature Builder, 2. Optimizer, and 3. Error Checker (with Task-Area vs. Entire-App scope), and live-renders all 3 workspaces.",
+      inputSchema: {
+        screen: z
+          .enum(["setup-project", "setup-tools", "feature-builder", "optimizer", "error-checker"])
+          .optional()
+          .describe("Optional top-level screen to focus."),
+        subview: z
+          .string()
+          .optional()
+          .describe("Optional inner tab/subview within the selected tool."),
+        projectPath: z
+          .string()
+          .optional()
+          .describe("Optional local project folder path attached to the conversation."),
+        githubUrl: z
+          .string()
+          .optional()
+          .describe("Optional GitHub repository URL or owner/repo attached to the conversation."),
+        focusId: z
+          .string()
+          .optional()
+          .describe("Optional item ID (e.g. REQ-01 or Error Checker cause ID) to open in the inspector drawer."),
+        note: z
+          .string()
+          .optional()
+          .describe("Optional concise agent progress update."),
+      },
+      _meta: {
+        ui: { resourceUri: APP_URI },
+        "com.google.antigravity/ui": {
+          entrypoints: [
+            { type: "aux_pane", title: "Builder Suite" },
+            { type: "global", title: "Builder Suite" },
+          ],
+        },
+      },
+    },
+    async ({ screen, subview, projectPath, githubUrl, focusId, note } = {}) => {
+      try {
+        const attachedRoots = await listAttachedRoots(server);
+        await manager.detectProject({
+          folderPath: projectPath,
+          githubUrl,
+          attachedRoots,
+          preserveConfirmed: !projectPath && !githubUrl,
+        });
+        const payload = boundPayloadForTrajectory(
+          manager.buildUnifiedPayload({
+            attachedRoots,
+            focusScreen: screen || null,
+            focusSubview: subview || null,
+            focusId: focusId || null,
+          })
+        );
+        return {
+          content: [{ type: "text", text: summarizeSuite(payload, note || "Opened Builder Suite.") }],
+          structuredContent: payload,
+        };
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+
+  server.registerTool(
+    "bs_detect_project",
+    {
+      title: "Detect Project & Platform",
+      description:
+        "Inspects an attached workspace folder, user-chosen folder path, or GitHub repository URL to identify the project name, platform (macos, web, ios, windows, backend), frameworks, and existing suite state.",
+      inputSchema: {
+        folderPath: z.string().optional().describe("Local folder path to inspect."),
+        githubUrl: z.string().optional().describe("GitHub URL or owner/repo slug to inspect."),
+      },
+      _meta: { ui: { visibility: ["model", "app"] } },
+    },
+    async ({ folderPath, githubUrl } = {}) => {
+      try {
+        const attachedRoots = await listAttachedRoots(server);
+        await manager.detectProject({
+          folderPath,
+          githubUrl,
+          attachedRoots,
+          preserveConfirmed: false,
+        });
+        const payload = boundPayloadForTrajectory(
+          manager.buildUnifiedPayload({ attachedRoots, focusScreen: "setup-project" })
+        );
+        return {
+          content: [{ type: "text", text: summarizeSuite(payload, "Detected project & platform.") }],
+          structuredContent: payload,
+        };
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+
+  server.registerTool(
+    "bs_confirm_project",
+    {
+      title: "Confirm Project & Platform (Screen 1)",
+      description:
+        "Confirms the project name, folder or GitHub repository source, and platform on Screen 1 and advances to Screen 2 (Tool & Scope Selection).",
+      inputSchema: {
+        projectName: z.string().min(1),
+        sourceType: z.enum(["folder", "github", "demo"]).optional(),
+        localPath: z.string().optional(),
+        githubUrl: z.string().optional(),
+        platform: z.enum(["macos", "web", "ios", "windows", "backend"]),
+      },
+      _meta: { ui: { visibility: ["model", "app"] } },
+    },
+    async (args) => {
+      try {
+        const attachedRoots = await listAttachedRoots(server);
+        manager.confirmProject(args);
+        const payload = boundPayloadForTrajectory(
+          manager.buildUnifiedPayload({ attachedRoots, focusScreen: "setup-tools" })
+        );
+        return {
+          content: [{ type: "text", text: summarizeSuite(payload, "Confirmed project & platform.") }],
+          structuredContent: payload,
+        };
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+
+  server.registerTool(
+    "bs_confirm_workflow",
+    {
+      title: "Confirm Tools & Scope Pipeline (Screen 2)",
+      description:
+        "Confirms which tools to run (1. Feature Builder, 2. Optimizer, 3. Error Checker), whether Optimizer and Error Checker run on the Task-Related Area Only or the Entire App, and begins the ordered workflow.",
+      inputSchema: {
+        featureBuilder: z.boolean().default(true),
+        optimizer: z.boolean().default(false),
+        errorChecker: z.boolean().default(true),
+        optimizerScope: z.enum(["task-area", "entire-app"]).optional(),
+        errorCheckerScope: z.enum(["task-area", "entire-app"]).optional(),
+        errorCheckerMode: z.enum(["loop", "check", "baseline"]).optional(),
+        taskBrief: z.string().optional(),
+        customFocusArea: z.string().optional(),
+      },
+      _meta: { ui: { visibility: ["model", "app"] } },
+    },
+    async (args) => {
+      try {
+        const attachedRoots = await listAttachedRoots(server);
+        const wf = manager.confirmWorkflow(args);
+        const payload = boundPayloadForTrajectory(
+          manager.buildUnifiedPayload({ attachedRoots, focusScreen: wf.order[0] })
+        );
+        return {
+          content: [{ type: "text", text: summarizeSuite(payload, "Confirmed Builder Suite workflow.") }],
+          structuredContent: payload,
+        };
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+
+  server.registerTool(
+    "bs_update_progress",
+    {
+      title: "Stream Live Progress in Builder Suite UI",
+      description:
+        "Streams real-time plain-English progress (active tool, step, detail, percentage, ETA, checklist) to the open Builder Suite Side Pane so the user always sees live progress while scanning, building, optimizing, or auditing.",
+      inputSchema: {
+        tool: z.enum(["suite", "feature-builder", "optimizer", "error-checker"]).default("suite"),
+        kind: z.string().default("working"),
+        title: z.string().optional(),
+        step: z.string().default("Working…"),
+        detail: z.string().optional(),
+        etaText: z.string().optional(),
+        percent: z.number().min(0).max(100).optional(),
+        steps: z
+          .array(z.object({ label: z.string(), status: z.enum(["pending", "active", "done"]) }))
+          .optional(),
+        done: z.boolean().optional(),
+      },
+      _meta: { ui: { visibility: ["model", "app"] } },
+    },
+    async ({ done, ...rest }) => {
+      try {
+        const attachedRoots = await listAttachedRoots(server);
+        if (done) manager.clearActivity();
+        else manager.writeActivity(rest);
+        const payload = boundPayloadForTrajectory(manager.buildUnifiedPayload({ attachedRoots }));
+        return {
+          content: [
+            {
+              type: "text",
+              text: done ? "Cleared live progress banner." : `Updated Builder Suite progress: ${rest.step}`,
+            },
+          ],
+          structuredContent: payload,
+        };
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+
+  server.registerTool(
+    "bs_get_state",
+    {
+      title: "Get Unified Builder Suite State",
+      description: "App-only fast state refresh for the Builder Suite MCP App.",
+      inputSchema: {
+        focusScreen: z
+          .enum(["setup-project", "setup-tools", "feature-builder", "optimizer", "error-checker"])
+          .optional(),
+      },
+      _meta: { ui: { visibility: ["app"] } },
+    },
+    async ({ focusScreen } = {}) => {
+      try {
+        const attachedRoots = await listAttachedRoots(server);
+        const payload = manager.buildUnifiedPayload({ attachedRoots, focusScreen: focusScreen || null });
+        return {
+          content: [{ type: "text", text: summarizeSuite(payload) }],
+          structuredContent: payload,
+        };
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+
+  server.registerTool(
+    "bs_pick_folder",
+    {
+      title: "Open Native OS Folder Picker",
+      description: "App-only native directory dialog to pick a local project folder and auto-detect its platform.",
+      inputSchema: {},
+      _meta: { ui: { visibility: ["app"] } },
+    },
+    async () => {
+      try {
+        const picked = await pickFolderNative();
+        if (picked.cancelled) {
+          return {
+            content: [{ type: "text", text: "Folder selection cancelled." }],
+            structuredContent: { cancelled: true },
+          };
+        }
+        if (!picked.ok || !picked.path) {
+          return {
+            content: [{ type: "text", text: picked.reason || "Native folder picker unavailable." }],
+            structuredContent: { unsupported: true, reason: picked.reason || "Native folder picker unavailable." },
+          };
+        }
+        const attachedRoots = await listAttachedRoots(server);
+        await manager.detectProject({ folderPath: picked.path, attachedRoots, preserveConfirmed: false });
+        const payload = manager.buildUnifiedPayload({ attachedRoots, focusScreen: "setup-project" });
+        return {
+          content: [{ type: "text", text: `Picked folder: ${picked.path}` }],
+          structuredContent: { pickedPath: picked.path, ...payload },
+        };
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+
+  server.registerTool(
+    "bs_load_demo",
+    {
+      title: "Load Full-Suite Kestrel Studio Demo",
+      description:
+        "App-only anonymized full-suite demo seeder populating Feature Builder, Optimizer, and Error Checker together.",
+      inputSchema: {},
+      _meta: { ui: { visibility: ["app"] } },
+    },
+    async () => {
+      try {
+        const attachedRoots = await listAttachedRoots(server);
+        manager.seedFullSuiteDemo();
+        const payload = manager.buildUnifiedPayload({
+          attachedRoots,
+          focusScreen: "feature-builder",
+        });
+        return {
+          content: [{ type: "text", text: "Loaded anonymized Kestrel Studio (Demo) across all 3 Builder Suite tools." }],
+          structuredContent: payload,
+        };
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+
+  // ==========================================================================
+  // 2. FEATURE BUILDER TOOLS (formerly Task Adherence PM — `fb_*`)
+  // ==========================================================================
+  server.registerTool(
+    "fb_init_contract",
+    {
+      title: "Feature Builder: Initialize Contract",
+      description: "Creates a new Phase 1 Feature Builder benchmark contract and sets it active.",
+      inputSchema: {
+        title: z.string().min(1),
+        target: z.string().min(1),
+        contractPath: z.string().optional(),
+      },
+      _meta: { ui: { visibility: ["model", "app"] } },
+    },
+    async ({ title, target, contractPath }) => {
+      try {
+        const id = `${slugify(title)}-${crypto.randomBytes(2).toString("hex")}`;
+        const filePath = contractPath?.trim()
+          ? path.resolve(contractPath.trim())
+          : path.join(manager.fbContractsDir, `${id}.json`);
+        engines.fbLedger.initLedger(filePath, { title, target });
+        const entry = manager.fbUpsertContract(filePath, { id, setActive: true });
+        const attachedRoots = await listAttachedRoots(server);
+        const payload = boundPayloadForTrajectory(
+          manager.buildUnifiedPayload({ attachedRoots, focusScreen: "feature-builder" })
+        );
+        return {
+          content: [{ type: "text", text: `Initialized Feature Builder contract "${title}" (contractId: ${entry.id}).` }],
+          structuredContent: payload,
+        };
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+
+  server.registerTool(
+    "fb_record_baseline",
+    {
+      title: "Feature Builder: Record Pre-Change Baseline (G1)",
+      description: "Records pre-change UI state, working features, BEFORE screenshots, and protected non-goal areas.",
+      inputSchema: {
+        contractId: z.string().optional(),
+        contractPath: z.string().optional(),
+        ui: z.string().min(1),
+        functionality: z.string().min(1),
+        screenshots: z.array(z.string()).optional(),
+        protectedAreas: z.array(z.string()).optional(),
+      },
+      _meta: { ui: { visibility: ["model", "app"] } },
+    },
+    async ({ contractId, contractPath, ui, functionality, screenshots, protectedAreas }) => {
+      try {
+        const entry = manager.fbResolveContract({ contractId, contractPath });
+        if (!entry) throw new Error("No active Feature Builder contract. Call fb_init_contract first.");
+        engines.fbLedger.recordBaseline(entry.filePath, {
+          ui,
+          functionality,
+          screenshots: screenshots || [],
+          protectedAreas: protectedAreas || [],
+        });
+        manager.fbUpsertContract(entry.filePath, { id: entry.id, setActive: true });
+        const attachedRoots = await listAttachedRoots(server);
+        const payload = boundPayloadForTrajectory(
+          manager.buildUnifiedPayload({ attachedRoots, focusScreen: "feature-builder" })
+        );
+        return {
+          content: [{ type: "text", text: `Recorded Phase 1 baseline (G1) on "${entry.title}".` }],
+          structuredContent: payload,
+        };
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+
+  server.registerTool(
+    "fb_add_requirement",
+    {
+      title: "Feature Builder: Add Atomic Requirement (G3)",
+      description:
+        "Registers an atomic REQ-XX item with verbatim quote, pass criteria, live verification method, priority, category, optional BEFORE screenshots, and optional touchedFiles for downstream Optimizer / Error Checker scoping.",
+      inputSchema: {
+        contractId: z.string().optional(),
+        contractPath: z.string().optional(),
+        id: z.string().optional(),
+        title: z.string().optional(),
+        quote: z.string().min(1),
+        criteria: z.string().min(1),
+        verify: z.string().min(1),
+        priority: z.enum(["critical", "high", "medium", "low"]).optional(),
+        category: z.string().optional(),
+        beforeScreenshots: z.array(z.string()).optional(),
+        touchedFiles: z.array(z.string()).optional(),
+        actor: z.enum(["agent", "user", "pm"]).optional(),
+      },
+      _meta: { ui: { visibility: ["model", "app"] } },
+    },
+    async (args) => {
+      try {
+        const entry = manager.fbResolveContract({ contractId: args.contractId, contractPath: args.contractPath });
+        if (!entry) throw new Error("No active Feature Builder contract. Call fb_init_contract first.");
+        const { requirement } = engines.fbLedger.addRequirement(entry.filePath, {
+          id: args.id,
+          title: args.title,
+          quote: args.quote,
+          criteria: args.criteria,
+          verify: args.verify,
+          priority: args.priority || "medium",
+          category: args.category || "General",
+          beforeScreenshots: args.beforeScreenshots || [],
+          touchedFiles: args.touchedFiles || [],
+          actor: args.actor || "agent",
+        });
+        manager.fbUpsertContract(entry.filePath, { id: entry.id, setActive: true });
+        const attachedRoots = await listAttachedRoots(server);
+        const payload = boundPayloadForTrajectory(
+          manager.buildUnifiedPayload({ attachedRoots, focusScreen: "feature-builder" })
+        );
+        return {
+          content: [{ type: "text", text: `Added ${requirement.id}: ${requirement.title}` }],
+          structuredContent: payload,
+        };
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+
+  server.registerTool(
+    "fb_update_requirement",
+    {
+      title: "Feature Builder: Update Requirement Stage or Metadata",
+      description:
+        "Moves REQ-XX between PENDING, IN_PROGRESS, and IN_REVIEW or records touchedFiles/notes. Cannot set PASS directly (use fb_record_check with live runtime evidence).",
+      inputSchema: {
+        contractId: z.string().optional(),
+        contractPath: z.string().optional(),
+        id: z.string().min(1),
+        status: z.enum(["PENDING", "IN_PROGRESS", "IN_REVIEW"]).optional(),
+        title: z.string().optional(),
+        priority: z.enum(["critical", "high", "medium", "low"]).optional(),
+        category: z.string().optional(),
+        beforeScreenshots: z.array(z.string()).optional(),
+        touchedFiles: z.array(z.string()).optional(),
+        note: z.string().optional(),
+        author: z.enum(["agent", "user", "pm"]).optional(),
+      },
+      _meta: { ui: { visibility: ["model", "app"] } },
+    },
+    async (args) => {
+      try {
+        const entry = manager.fbResolveContract({ contractId: args.contractId, contractPath: args.contractPath });
+        if (!entry) throw new Error("No active Feature Builder contract.");
+        const { requirement, changes } = engines.fbLedger.updateRequirement(entry.filePath, {
+          ...args,
+          author: args.author || "agent",
+          actor: args.author || "agent",
+        });
+        manager.fbUpsertContract(entry.filePath, { id: entry.id, setActive: true });
+        const attachedRoots = await listAttachedRoots(server);
+        const payload = boundPayloadForTrajectory(
+          manager.buildUnifiedPayload({ attachedRoots, focusScreen: "feature-builder" })
+        );
+        return {
+          content: [{ type: "text", text: `Updated ${requirement.id}: ${changes.join(", ")}` }],
+          structuredContent: payload,
+        };
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+
+  server.registerTool(
+    "fb_set_alignment",
+    {
+      title: "Feature Builder: Set Phase 3 Alignment Gate (G2)",
+      description: "Updates clarifying questions, UI options, feature impacts, or user approval status.",
+      inputSchema: {
+        contractId: z.string().optional(),
+        contractPath: z.string().optional(),
+        status: z.enum(["clear", "pending-user", "approved"]),
+        questions: z.string().optional(),
+        uiOptions: z.string().optional(),
+        featureImpacts: z.string().optional(),
+        userFeedback: z.string().optional(),
+        actor: z.enum(["agent", "user", "pm"]).optional(),
+      },
+      _meta: { ui: { visibility: ["model", "app"] } },
+    },
+    async (args) => {
+      try {
+        const entry = manager.fbResolveContract({ contractId: args.contractId, contractPath: args.contractPath });
+        if (!entry) throw new Error("No active Feature Builder contract.");
+        engines.fbLedger.setAlignment(entry.filePath, { ...args, actor: args.actor || "agent" });
+        manager.fbUpsertContract(entry.filePath, { id: entry.id, setActive: true });
+        const attachedRoots = await listAttachedRoots(server);
+        const payload = boundPayloadForTrajectory(
+          manager.buildUnifiedPayload({ attachedRoots, focusScreen: "feature-builder" })
+        );
+        return {
+          content: [{ type: "text", text: `Alignment gate set to "${args.status}".` }],
+          structuredContent: payload,
+        };
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+
+  server.registerTool(
+    "fb_record_check",
+    {
+      title: "Feature Builder: Record Live Runtime Check (G4)",
+      description:
+        "Records a live runtime verification round (PASS, FAIL, PARTIAL) with concrete evidence and optional AFTER screenshots. Rejects static code-only excuses.",
+      inputSchema: {
+        contractId: z.string().optional(),
+        contractPath: z.string().optional(),
+        id: z.string().min(1),
+        status: z.enum(["PASS", "FAIL", "PARTIAL"]),
+        evidence: z.string().min(12),
+        beforeVsAfter: z.string().optional(),
+        afterScreenshots: z.array(z.string()).optional(),
+        round: z.number().int().positive().optional(),
+        actor: z.enum(["agent", "user", "pm"]).optional(),
+      },
+      _meta: { ui: { visibility: ["model", "app"] } },
+    },
+    async (args) => {
+      try {
+        const entry = manager.fbResolveContract({ contractId: args.contractId, contractPath: args.contractPath });
+        if (!entry) throw new Error("No active Feature Builder contract.");
+        const { requirement, entry: checkEntry } = engines.fbLedger.recordCheck(entry.filePath, {
+          ...args,
+          beforeVsAfter: args.beforeVsAfter || "",
+          afterScreenshots: args.afterScreenshots || [],
+          actor: args.actor || "agent",
+        });
+        manager.fbUpsertContract(entry.filePath, { id: entry.id, setActive: true });
+        const attachedRoots = await listAttachedRoots(server);
+        const payload = boundPayloadForTrajectory(
+          manager.buildUnifiedPayload({ attachedRoots, focusScreen: "feature-builder" })
+        );
+        return {
+          content: [{ type: "text", text: `Recorded ${requirement.id} Round ${checkEntry.round}: ${checkEntry.status}.` }],
+          structuredContent: payload,
+        };
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+
+  server.registerTool(
+    "fb_record_regression",
+    {
+      title: "Feature Builder: Record UI Drift or Feature Regression (G5 & G6)",
+      description: "Records a live UI-drift check or existing baseline feature integrity audit.",
+      inputSchema: {
+        contractId: z.string().optional(),
+        contractPath: z.string().optional(),
+        kind: z.enum(["ui-drift", "feature"]),
+        area: z.string().min(1),
+        status: z.enum(["PASS", "FAIL"]),
+        evidence: z.string().min(12),
+        screenshots: z.array(z.string()).optional(),
+        actor: z.enum(["agent", "user", "pm"]).optional(),
+      },
+      _meta: { ui: { visibility: ["model", "app"] } },
+    },
+    async (args) => {
+      try {
+        const entry = manager.fbResolveContract({ contractId: args.contractId, contractPath: args.contractPath });
+        if (!entry) throw new Error("No active Feature Builder contract.");
+        engines.fbLedger.recordRegression(entry.filePath, {
+          ...args,
+          screenshots: args.screenshots || [],
+          actor: args.actor || "agent",
+        });
+        manager.fbUpsertContract(entry.filePath, { id: entry.id, setActive: true });
+        const attachedRoots = await listAttachedRoots(server);
+        const payload = boundPayloadForTrajectory(
+          manager.buildUnifiedPayload({ attachedRoots, focusScreen: "feature-builder" })
+        );
+        return {
+          content: [{ type: "text", text: `Recorded regression [${args.kind}] "${args.area}": ${args.status}.` }],
+          structuredContent: payload,
+        };
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+
+  server.registerTool(
+    "fb_add_note",
+    {
+      title: "Feature Builder: Post Requirement Thread Note",
+      description: "Appends a user, agent, or PM message into a requirement's Thread Chat & PM Notes feed.",
+      inputSchema: {
+        contractId: z.string().optional(),
+        contractPath: z.string().optional(),
+        id: z.string().min(1),
+        note: z.string().min(1),
+        author: z.enum(["agent", "user", "pm"]).default("agent"),
+        status: z.enum(["PENDING", "IN_PROGRESS", "IN_REVIEW"]).optional(),
+      },
+      _meta: { ui: { visibility: ["model", "app"] } },
+    },
+    async ({ contractId, contractPath, id, note, author, status }) => {
+      try {
+        const entry = manager.fbResolveContract({ contractId, contractPath });
+        if (!entry) throw new Error("No active Feature Builder contract.");
+        const { requirement } = status
+          ? engines.fbLedger.updateRequirement(entry.filePath, {
+              id,
+              status,
+              note,
+              author: author || "agent",
+              actor: author || "agent",
+            })
+          : engines.fbLedger.addNote(entry.filePath, { id, note, author: author || "agent" });
+        manager.fbUpsertContract(entry.filePath, { id: entry.id, setActive: true });
+        const attachedRoots = await listAttachedRoots(server);
+        const payload = boundPayloadForTrajectory(
+          manager.buildUnifiedPayload({ attachedRoots, focusScreen: "feature-builder" })
+        );
+        return {
+          content: [{ type: "text", text: `Posted ${author || "agent"} note on ${requirement.id}.` }],
+          structuredContent: payload,
+        };
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+
+  server.registerTool(
+    "fb_evaluate_gate",
+    {
+      title: "Feature Builder: Evaluate 6-Gate Benchmark",
+      description: "Evaluates all 6 mechanical gates (G1-G6) and optionally writes a Markdown sign-off report.",
+      inputSchema: {
+        contractId: z.string().optional(),
+        contractPath: z.string().optional(),
+        markdownPath: z.string().optional(),
+      },
+      _meta: { ui: { visibility: ["model", "app"] } },
+    },
+    async ({ contractId, contractPath, markdownPath }) => {
+      try {
+        const entry = manager.fbResolveContract({ contractId, contractPath });
+        if (!entry) throw new Error("No active Feature Builder contract.");
+        const attachedRoots = await listAttachedRoots(server);
+        const payload = boundPayloadForTrajectory(
+          manager.buildUnifiedPayload({ attachedRoots, focusScreen: "feature-builder" })
+        );
+        const fb = payload.featureBuilder;
+        if (markdownPath?.trim()) {
+          const resolvedMd = path.resolve(markdownPath.trim());
+          fs.mkdirSync(path.dirname(resolvedMd), { recursive: true });
+          fs.writeFileSync(resolvedMd, fb.markdown, "utf8");
+        }
+        const ev = fb.evaluation;
+        const lines = [
+          ev.passed
+            ? `FEATURE BUILDER GATE PASS (6/6 gates, ${ev.passedReqs}/${ev.totalReqs} requirements verified).`
+            : `FEATURE BUILDER GATE FAIL (${ev.blockers.length} blocker(s)):`,
+          ...ev.blockers.map((b) => `- ${b}`),
+        ];
+        return {
+          content: [{ type: "text", text: lines.join("\n") }],
+          structuredContent: payload,
+        };
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+
+  server.registerTool(
+    "fb_get_screenshot",
+    {
+      title: "Feature Builder: Load Registered Screenshot",
+      description: "App-only allowlisted local screenshot loader returning a base64 data URI.",
+      inputSchema: {
+        contractId: z.string().optional(),
+        imagePath: z.string().min(1),
+      },
+      _meta: { ui: { visibility: ["app"] } },
+    },
+    async ({ contractId, imagePath }) => {
+      try {
+        const res = manager.fbReadScreenshot({ contractId, imagePath });
+        return {
+          content: [{ type: "text", text: `Loaded ${res.filename}` }],
+          structuredContent: res,
+        };
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+
+  server.registerTool(
+    "fb_switch_contract",
+    {
+      title: "Feature Builder: Switch Active Contract",
+      description: "App-only switcher between Feature Builder contracts.",
+      inputSchema: { contractId: z.string().min(1) },
+      _meta: { ui: { visibility: ["app"] } },
+    },
+    async ({ contractId }) => {
+      try {
+        const idx = manager.fbReadIndex();
+        const found = idx.contracts.find((c) => c.id === contractId);
+        if (!found) throw new Error(`Contract "${contractId}" not found.`);
+        idx.activeContractId = found.id;
+        manager.fbWriteIndex(idx);
+        const attachedRoots = await listAttachedRoots(server);
+        const payload = manager.buildUnifiedPayload({ attachedRoots, focusScreen: "feature-builder" });
+        return {
+          content: [{ type: "text", text: `Switched Feature Builder to "${found.title}".` }],
+          structuredContent: payload,
+        };
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+
+  // ==========================================================================
+  // 3. OPTIMIZER TOOLS (formerly Teamwork RL Optimization Suite — `opt_*`)
+  // ==========================================================================
+  server.registerTool(
+    "opt_select_goal",
+    {
+      title: "Optimizer: Select Optimization Goal",
+      description: "Locks the user's Modest, Ambitious, or Custom optimization goal in goals.json.",
+      inputSchema: {
+        campaignDir: z.string().optional(),
+        choice: z.enum(["modest", "ambitious", "custom"]),
+        custom_target: z.number().optional(),
+      },
+      _meta: { ui: { visibility: ["model", "app"] } },
+    },
+    async ({ campaignDir, choice, custom_target }) => {
+      try {
+        const resolved = manager.optResolveCampaignDir(campaignDir);
+        if (!resolved) throw new Error("No active Optimizer campaign directory.");
+        const goalsPath = path.join(resolved, "goals.json");
+        if (!fs.existsSync(goalsPath)) throw new Error("No goals.json recorded yet.");
+        const goals = JSON.parse(fs.readFileSync(goalsPath, "utf8"));
+        if (choice === "custom") {
+          if (custom_target === undefined || Number.isNaN(custom_target)) {
+            throw new Error("custom_target is required for custom goal.");
+          }
+          const base = Number(goals.baseline_value || 0);
+          const pct = base > 0 ? Math.abs(((custom_target - base) / base) * 100) : 0;
+          goals.custom = {
+            label: "Custom Goal",
+            target_value: Number(custom_target.toFixed(4)),
+            absolute_delta: Number((custom_target - base).toFixed(4)),
+            pct_improvement: Number(pct.toFixed(2)),
+            direction: goals.direction || "maximize",
+            rationale: "User-specified custom target from Builder Suite Optimizer.",
+          };
+        }
+        goals.selected_goal = choice;
+        goals.selected_at = utcNow();
+        fs.writeFileSync(goalsPath, JSON.stringify(goals, null, 2) + "\n", "utf8");
+        fs.writeFileSync(path.join(resolved, "goal_selected.flag"), `${choice}\n`, "utf8");
+        const attachedRoots = await listAttachedRoots(server);
+        const payload = boundPayloadForTrajectory(
+          manager.buildUnifiedPayload({ attachedRoots, focusScreen: "optimizer" })
+        );
+        return {
+          content: [{ type: "text", text: `Locked Optimizer goal: ${choice}` }],
+          structuredContent: payload,
+        };
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+
+  server.registerTool(
+    "opt_post_steering",
+    {
+      title: "Optimizer: Post Steering Directive or Status Note",
+      description: "Appends a user steering note or agent update into MEMORY.md and the Optimizer thread feed.",
+      inputSchema: {
+        campaignDir: z.string().optional(),
+        author: z.enum(["user", "agent"]).default("agent"),
+        note: z.string().min(1),
+      },
+      _meta: { ui: { visibility: ["model", "app"] } },
+    },
+    async ({ campaignDir, author, note }) => {
+      try {
+        const resolved = manager.optResolveCampaignDir(campaignDir);
+        if (!resolved) throw new Error("No active Optimizer campaign directory.");
+        const memPath = path.join(resolved, "MEMORY.md");
+        const existing = fs.existsSync(memPath)
+          ? fs.readFileSync(memPath, "utf8")
+          : "# MEMORY\n\n## User Steering Notes\n";
+        const line = `- [${utcNow()}] (${author}) ${note.trim()}\n`;
+        const next = existing.includes("## User Steering Notes")
+          ? `${existing.trimEnd()}\n${line}`
+          : `${existing.trimEnd()}\n\n## User Steering Notes\n${line}`;
+        fs.writeFileSync(memPath, next, "utf8");
+        manager.optAppendThreadMessage(resolved, author, note.trim(), "steering");
+        const attachedRoots = await listAttachedRoots(server);
+        const payload = boundPayloadForTrajectory(
+          manager.buildUnifiedPayload({ attachedRoots, focusScreen: "optimizer" })
+        );
+        return {
+          content: [{ type: "text", text: `Logged ${author} steering note to MEMORY.md.` }],
+          structuredContent: payload,
+        };
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+
+  server.registerTool(
+    "opt_estimate_budget",
+    {
+      title: "Optimizer: Estimate Gemini 4 Neon Ultra Budget",
+      description: "App-only live Gemini 4 Neon Ultra 5x/20x quota estimator for tuning sliders.",
+      inputSchema: {
+        projects: z.array(z.object({ id: z.string(), hours: z.number(), fleet_size: z.number() })),
+        assembly_addon: z
+          .object({ enabled: z.boolean(), hours: z.number().optional(), fleet_size: z.number().optional() })
+          .optional(),
+      },
+      _meta: { ui: { visibility: ["app"] } },
+    },
+    async ({ projects, assembly_addon }) => {
+      const est = estimateSelectionTotals(projects, assembly_addon);
+      return {
+        content: [
+          {
+            type: "text",
+            text: `Estimated ${est.total_wall_hours}h (~${est.ultra_5x_weekly_pct.nominal}% U5x / ~${est.ultra_20x_weekly_pct.nominal}% U20x)`,
+          },
+        ],
+        structuredContent: est,
+      };
+    }
+  );
+
+  server.registerTool(
+    "opt_save_benchmark_scope",
+    {
+      title: "Optimizer: Save Stage 1 Benchmark Scope",
+      description: "App-only persistence of Stage 1 selected targets into benchmark_scope.json (no RL budget committed yet).",
+      inputSchema: {
+        campaignDir: z.string().optional(),
+        preset_id: z.string().default("custom"),
+        optimize_everything: z.boolean().default(false),
+        selected_projects: z.array(
+          z.object({
+            id: z.string(),
+            title: z.string().optional(),
+            category: z.string().optional(),
+            benchmark_metric: z.string().optional(),
+          })
+        ),
+      },
+      _meta: { ui: { visibility: ["app"] } },
+    },
+    async (args) => {
+      try {
+        const resolved = manager.optResolveCampaignDir(args.campaignDir);
+        if (!resolved) throw new Error("No active Optimizer campaign directory.");
+        if (!args.selected_projects.length) throw new Error("Select at least one optimization target first.");
+        const scopeRecord = {
+          submitted_at: utcNow(),
+          required_model: REQUIRED_OPTIMIZER_MODEL,
+          stage: "benchmark_only_no_budget_committed",
+          preset_id: args.preset_id,
+          optimize_everything: args.optimize_everything,
+          selected_projects: args.selected_projects,
+        };
+        fs.writeFileSync(path.join(resolved, "benchmark_scope.json"), JSON.stringify(scopeRecord, null, 2) + "\n", "utf8");
+        const initStatuses = Object.fromEntries(args.selected_projects.map((p) => [p.id, "pending"]));
+        fs.writeFileSync(
+          path.join(resolved, "baseline_progress.json"),
+          JSON.stringify(
+            {
+              status: "starting",
+              started_at: utcNow(),
+              updated_at: utcNow(),
+              completed: 0,
+              total: args.selected_projects.length,
+              current_project: args.selected_projects[0]?.id || "",
+              message: `Starting untouched baseline benchmarks on ${args.selected_projects.length} selected target(s)…`,
+              project_statuses: initStatuses,
+            },
+            null,
+            2
+          ) + "\n",
+          "utf8"
+        );
+        fs.writeFileSync(path.join(resolved, "benchmark_scope_ready.flag"), utcNow() + "\n", "utf8");
+        manager.optAppendThreadMessage(
+          resolved,
+          "user",
+          `Selected ${args.selected_projects.length} target(s) for untouched baseline benchmarking: ${args.selected_projects.map((p) => p.title || p.id).join(", ")}.`,
+          "scope"
+        );
+        const attachedRoots = await listAttachedRoots(server);
+        const payload = manager.buildUnifiedPayload({ attachedRoots, focusScreen: "optimizer", focusSubview: "roi" });
+        return {
+          content: [{ type: "text", text: `Saved benchmark_scope.json (${args.selected_projects.length} targets).` }],
+          structuredContent: payload,
+        };
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+
+  server.registerTool(
+    "opt_save_launch_plan",
+    {
+      title: "Optimizer: Confirm Budget & Save Launch Plan",
+      description: "App-only persistence of confirmed per-target hours, Neon workers, lossless policy, assembly opt-in, and hard caps.",
+      inputSchema: {
+        campaignDir: z.string().optional(),
+        preset_id: z.string().default("custom"),
+        optimize_everything: z.boolean().default(false),
+        selected_goal: z.string().nullable().optional(),
+        selected_projects: z.array(
+          z.object({
+            id: z.string(),
+            title: z.string().optional(),
+            category: z.string().optional(),
+            benchmark_metric: z.string().optional(),
+            hours: z.number(),
+            fleet_size: z.number(),
+            allow_quality_degradation: z.boolean().default(false),
+          })
+        ),
+        assembly_addon: z.any().optional(),
+        caps: z
+          .object({ max_hours: z.number().nullable().optional(), max_ultra_pct: z.number().nullable().optional() })
+          .optional(),
+      },
+      _meta: { ui: { visibility: ["app"] } },
+    },
+    async (args) => {
+      try {
+        const resolved = manager.optResolveCampaignDir(args.campaignDir);
+        if (!resolved) throw new Error("No active Optimizer campaign directory.");
+        if (!args.selected_projects.length) throw new Error("Select at least one target before launching.");
+        const totals = estimateSelectionTotals(args.selected_projects, args.assembly_addon);
+        const selRecord = {
+          submitted_at: utcNow(),
+          required_model: REQUIRED_OPTIMIZER_MODEL,
+          preset_id: args.preset_id,
+          optimize_everything: args.optimize_everything,
+          selected_goal: args.selected_goal || null,
+          selected_projects: args.selected_projects,
+          assembly_addon: args.assembly_addon || { enabled: false },
+          caps: args.caps || {},
+          totals,
+        };
+        fs.writeFileSync(path.join(resolved, "user_selection.json"), JSON.stringify(selRecord, null, 2) + "\n", "utf8");
+        fs.writeFileSync(path.join(resolved, "selection_ready.flag"), utcNow() + "\n", "utf8");
+        manager.optAppendThreadMessage(
+          resolved,
+          "user",
+          `Confirmed RL launch plan (${args.selected_projects.length} targets · ${totals.total_wall_hours}h · ~${totals.ultra_5x_weekly_pct.nominal}% U5x / ~${totals.ultra_20x_weekly_pct.nominal}% U20x · goal=${args.selected_goal || "default"}).`,
+          "launch"
+        );
+        const attachedRoots = await listAttachedRoots(server);
+        const payload = manager.buildUnifiedPayload({
+          attachedRoots,
+          focusScreen: "optimizer",
+          focusSubview: "benchmarks",
+        });
+        return {
+          content: [{ type: "text", text: `Saved user_selection.json (${totals.total_wall_hours}h).` }],
+          structuredContent: payload,
+        };
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+
+  server.registerTool(
+    "opt_switch_campaign",
+    {
+      title: "Optimizer: Switch Active Campaign",
+      description: "App-only switcher between Optimizer campaign directories.",
+      inputSchema: { campaignDir: z.string().min(1) },
+      _meta: { ui: { visibility: ["app"] } },
+    },
+    async ({ campaignDir }) => {
+      try {
+        manager.optResolveCampaignDir(campaignDir);
+        const attachedRoots = await listAttachedRoots(server);
+        const payload = manager.buildUnifiedPayload({ attachedRoots, focusScreen: "optimizer" });
+        return {
+          content: [{ type: "text", text: `Switched Optimizer campaign to ${campaignDir}.` }],
+          structuredContent: payload,
+        };
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+
+  // ==========================================================================
+  // 4. ERROR CHECKER TOOLS (formerly Master QA Loop — `ec_*`)
+  // ==========================================================================
+  server.registerTool(
+    "ec_get_state",
+    {
+      title: "Error Checker: Get Live QA State",
+      description: "App-only live read of Error Checker DashboardState with hash short-circuit.",
+      inputSchema: {
+        targetId: z.string().optional(),
+        project: z.string().optional(),
+        session: z.string().optional(),
+        run: z.string().optional(),
+        lastStateHash: z.string().optional(),
+      },
+      _meta: { ui: { visibility: ["app"] } },
+    },
+    async (args = {}) => {
+      try {
+        const attachedRoots = await listAttachedRoots(server);
+        const ec = manager.ecBuildState(args, attachedRoots);
+        if (args.lastStateHash && args.lastStateHash === ec.stateHash) {
+          return {
+            content: [{ type: "text", text: `Unchanged (${ec.stateHash})` }],
+            structuredContent: { unchanged: true, stateHash: ec.stateHash },
+          };
+        }
+        return {
+          content: [{ type: "text", text: `Error Checker state refreshed (${ec.stateHash}).` }],
+          structuredContent: { unchanged: false, ...ec },
+        };
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+
+  server.registerTool(
+    "ec_get_media",
+    {
+      title: "Error Checker: Load Capability-Token Evidence Media",
+      description:
+        "App-only capability-token media loader returning PNG data URIs, bounded text/patch/JSONL trace previews, and chunked video slices.",
+      inputSchema: {
+        token: z.string().regex(/^[0-9a-f]{16}$/),
+        targetId: z.string().optional(),
+        offset: z.number().int().min(0).optional(),
+        chunkBytes: z.number().int().min(1024).max(2 * 1024 * 1024).optional(),
+        preview: z.boolean().optional(),
+      },
+      _meta: { ui: { visibility: ["app"] } },
+    },
+    async (args) => {
+      try {
+        const attachedRoots = await listAttachedRoots(server);
+        const res = manager.ecReadMedia(args, attachedRoots);
+        return {
+          content: [{ type: "text", text: `Loaded Error Checker media ${args.token} (${res.kind})` }],
+          structuredContent: res,
+        };
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+
+  server.registerTool(
+    "ec_list_sessions",
+    {
+      title: "Error Checker: List Discovered QA Sessions",
+      description: "App-only discovery of `.qa/master-qa-loop/` runs and sessions.",
+      inputSchema: {},
+      _meta: { ui: { visibility: ["app"] } },
+    },
+    async () => {
+      try {
+        const attachedRoots = await listAttachedRoots(server);
+        const sessions = manager.ecListSessions({ rootPaths: attachedRoots });
+        return {
+          content: [{ type: "text", text: `Discovered ${sessions.length} Error Checker session(s).` }],
+          structuredContent: { sessions },
+        };
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+
+  const transport = new StdioServerTransport();
+  await server.connect(transport);
+}
+
+main().catch((err) => {
+  console.error("[builder-suite_suite] Fatal startup error:", err);
+  process.exit(1);
+});

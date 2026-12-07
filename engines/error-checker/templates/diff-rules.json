@@ -1,0 +1,32 @@
+{
+  "schema_version": 1,
+  "rules": [
+    {
+      "id": "DR-001-async-reentrancy",
+      "file_pattern": "\\.(swift|ts|tsx|js|mjs|cs|py)$",
+      "line_pattern": "(async\\s+|await\\s+|Task\\s*\\{|DispatchQueue|DispatcherQueue)",
+      "severity": "warn",
+      "check": "Verify rapid double-trigger and out-of-order response handling cannot corrupt state or double-apply mutations.",
+      "origin_escape_id": null,
+      "last_hit_date": null
+    },
+    {
+      "id": "DR-002-render-surface-lifecycle",
+      "file_pattern": "(Render|Player|Metal|Video|Canvas|SwapChain|DisplayLayer).*\\.(swift|mm|cpp|cs|ts|tsx)$",
+      "line_pattern": "(drawable|present|flush|colorSpace|headroom|resize|seek|viewport)",
+      "severity": "warn",
+      "check": "Run 60fps full-display + viewport ROI temporal audit on cold launch, seek, and resize to rule out white flash or black hold.",
+      "origin_escape_id": null,
+      "last_hit_date": null
+    },
+    {
+      "id": "DR-003-design-token-drift",
+      "file_pattern": "(Colors|Theme|Tokens|Styles|Design).*\\.(xaml|css|scss|swift|ts|json)$",
+      "line_pattern": "(#[0-9A-Fa-f]{3,8}|cornerRadius|border-radius|padding|font-weight)",
+      "severity": "warn",
+      "check": "Run full UI adherence sweep across all theme/window variants because shared token edits have high blast radius.",
+      "origin_escape_id": null,
+      "last_hit_date": null
+    }
+  ]
+}

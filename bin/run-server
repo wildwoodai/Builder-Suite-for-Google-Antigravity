@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Portable Antigravity MCP App server launcher for Builder Suite for Google Antigravity.
+# Resolves PLUGIN_ROOT dynamically and locates Node without hardcoded user paths.
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+PLUGIN_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+
+export PATH="${HOME}/.local/bin:${HOME}/.volta/bin:${HOME}/.asdf/shims:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:${PATH:-}"
+
+NODE_BIN="$(command -v node || true)"
+if [[ -z "${NODE_BIN}" && -d "${HOME}/.nvm/versions/node" ]]; then
+  LATEST_NVM="$(ls -1 "${HOME}/.nvm/versions/node" 2>/dev/null | sort -V | tail -n 1 || true)"
+  if [[ -n "${LATEST_NVM}" && -x "${HOME}/.nvm/versions/node/${LATEST_NVM}/bin/node" ]]; then
+    NODE_BIN="${HOME}/.nvm/versions/node/${LATEST_NVM}/bin/node"
+  fi
+fi
+
+if [[ -z "${NODE_BIN}" ]]; then
+  echo "[builder-suite_suite] ERROR: node executable not found in PATH" >&2
+  exit 127
+fi
+
+SERVER_BUNDLE="${PLUGIN_ROOT}/mcp-app/dist/server.mjs"
+if [[ ! -f "${SERVER_BUNDLE}" ]]; then
+  echo "[builder-suite_suite] ERROR: MCP server bundle missing at ${SERVER_BUNDLE}. Run 'npm install && npm run build' inside mcp-app/." >&2
+  exit 1
+fi
+
+export BUILDER_SUITE_PLUGIN_ROOT="${PLUGIN_ROOT}"
+export BUILDER_SUITE_APP_HTML="${BUILDER_SUITE_APP_HTML:-${PLUGIN_ROOT}/mcp-app/dist/app.html}"
+
+exec "${NODE_BIN}" "${SERVER_BUNDLE}" --plugin-root "${PLUGIN_ROOT}" "$@"

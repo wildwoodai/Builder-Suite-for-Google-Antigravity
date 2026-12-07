@@ -1,0 +1,25 @@
+{
+  "schema_version": 1,
+  "rows": [
+    {
+      "id": "F-1",
+      "area": "Playback",
+      "start": "A file is open and paused",
+      "trigger": "Click Play",
+      "expected": "The button reads Pause",
+      "source": "spec",
+      "source_ref": "Spec section 1",
+      "assert": [
+        { "channel": "tree", "target": "play-button", "property": "label", "op": "equals", "value": "Pause" }
+      ]
+    },
+    {
+      "id": "F-2",
+      "area": "Playback",
+      "start": "A file is playing",
+      "trigger": "Press the spacebar",
+      "expected": "Playback pauses and the picture stays on screen",
+      "source": "code"
+    }
+  ]
+}

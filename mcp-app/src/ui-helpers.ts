@@ -1,0 +1,328 @@
+export function esc(value: unknown): string {
+  return String(value ?? "")
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
+}
+
+export function shortFile(p: string): string {
+  const parts = String(p || "").split(/[\\/]/);
+  return parts[parts.length - 1] || p;
+}
+
+export function fmtTime(iso: string | null | undefined): string {
+  if (!iso) return "";
+  try {
+    return new Date(iso).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  } catch {
+    return "";
+  }
+}
+
+export function safeHex(v: unknown): string | null {
+  if (typeof v !== "string") return null;
+  const s = v.trim();
+  return /^#([0-9a-f]{3,4}|[0-9a-f]{6}|[0-9a-f]{8})$/i.test(s) ? s : null;
+}
+
+export function showToast(msg: string, tone: "default" | "success" | "error" = "default"): void {
+  let stack = document.getElementById("mf-toast-stack");
+  if (!stack) {
+    stack = document.createElement("div");
+    stack.id = "mf-toast-stack";
+    stack.className = "mf-toast-stack";
+    document.body.appendChild(stack);
+  }
+  const el = document.createElement("div");
+  el.className = `mf-toast ${tone === "error" ? "mf-toast-error" : tone === "success" ? "mf-toast-success" : ""}`;
+  el.textContent = msg;
+  stack.appendChild(el);
+  setTimeout(() => {
+    el.style.opacity = "0";
+    el.style.transition = "opacity 240ms ease";
+    setTimeout(() => el.remove(), 260);
+  }, 3400);
+}
+
+export function fmtElapsed(startedAt: string | null | undefined): string {
+  if (!startedAt) return "0:00";
+  const ms = Math.max(0, Date.now() - Date.parse(startedAt));
+  if (Number.isNaN(ms)) return "0:00";
+  const totalSec = Math.floor(ms / 1000);
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  return `${mins}:${String(secs).padStart(2, "0")}`;
+}
+
+export interface PlatformToolCopy {
+  fbSetupBadge: string;
+  fbSetupDesc: string;
+  optSetupBadge: string;
+  optSetupDesc: string;
+  ecSetupBadge: string;
+  ecSetupDesc: string;
+  ecHeadline: string;
+  ecEmptyDesc: string;
+  ecPillarLabels: Record<string, string>;
+}
+
+export function getPlatformToolCopy(platform: string): PlatformToolCopy {
+  switch (platform) {
+    case "web":
+      return {
+        fbSetupBadge: "6-Gate Adherence & Live DOM Verify",
+        fbSetupDesc:
+          "Captures pre-change browser screenshots, breaks every request into atomic requirements, confirms UI/scope alignment, builds the feature, and proves 100% completion live with Before/After diffs and zero UI drift.",
+        optSetupBadge: "Gemini 4 Neon · Core Web Vitals & API",
+        optSetupDesc:
+          "Benchmarks Core Web Vitals, bundle/render latency, backend queries, and external API spend untouched first, forecasts Modest vs. Ambitious ROI, and optimizes losslessly with zero UI regressions.",
+        ecSetupBadge: "Web QA · DOM Adherence & Fix Loop",
+        ecSetupDesc:
+          "Audits interactive user flows, Chrome/Playwright rendering & frame pacing, computed-DOM UI design adherence, and async/multi-tab state & PBT invariants — with blind independent verification and rollback-safe patches.",
+        ecHeadline: "Run Live Web QA & Guarded Fix Loop",
+        ecEmptyDesc:
+          "Error Checker audits interactive browser flows, rendering & frame pacing, computed-DOM UI design adherence, and async/multi-tab state invariants into a SHA-256 hash-chained ledger with blind verification and rollback-safe patches.",
+        ecPillarLabels: {
+          features: "User Flows",
+          "real-world": "Browser Rendering",
+          "state-pbt": "Async & State / PBT",
+          "ui-adherence": "DOM UI Adherence",
+        },
+      };
+    case "ios":
+      return {
+        fbSetupBadge: "6-Gate Adherence & Simulator Verify",
+        fbSetupDesc:
+          "Captures pre-change Simulator baselines, breaks every request into atomic requirements, confirms UI/scope alignment, builds your feature, and proves completion live with Before/After visual diffs.",
+        optSetupBadge: "Gemini 4 Neon · Lossless iOS RL",
+        optSetupDesc:
+          "Benchmarks SwiftUI/UIKit frame pacing, launch latency, memory/battery, and API spend untouched first, forecasts Modest vs. Ambitious ROI, and optimizes losslessly with zero regressions.",
+        ecSetupBadge: "iOS Simulator QA & Guarded Fix Loop",
+        ecSetupDesc:
+          "Audits SwiftUI/UIKit flows on Simulator, real-world touch & animation capture, Display-P3 & 44pt UI adherence, and multi-touch/lifecycle state invariants with blind verification and safe patches.",
+        ecHeadline: "Run Live iOS Simulator QA & Guarded Fix Loop",
+        ecEmptyDesc:
+          "Error Checker drives the iOS Simulator across interactive features, touch/animation recording, Display-P3 & 44pt UI adherence, and concurrency/lifecycle state invariants with blind verification.",
+        ecPillarLabels: {
+          features: "Features",
+          "real-world": "Simulator Recording",
+          "state-pbt": "Touch & State / PBT",
+          "ui-adherence": "UI Adherence",
+        },
+      };
+    case "windows":
+      return {
+        fbSetupBadge: "6-Gate Adherence & Live Verify",
+        fbSetupDesc:
+          "Captures pre-change Windows app baselines, tracks atomic requirements, confirms UI/scope alignment, builds your feature, and proves completion live with Before/After visual diffs.",
+        optSetupBadge: "Gemini 4 Neon · Lossless RL",
+        optSetupDesc:
+          "Benchmarks CPU/GPU speed, startup latency, RAM/energy, and optional formal assembly passes untouched first, forecasts ROI, and optimizes losslessly with zero regressions.",
+        ecSetupBadge: "Windows QA & Guarded Fix Loop",
+        ecSetupDesc:
+          "Audits WinUI/WPF/Win32 features, DXGI real-world interaction capture, DPI-normalized UI adherence, and DispatcherQueue/file-lock state invariants with blind verification and rollback-safe patches.",
+        ecHeadline: "Run Live Windows QA & Guarded Fix Loop",
+        ecEmptyDesc:
+          "Error Checker audits Windows desktop features, DXGI real-world capture, DPI-normalized UI adherence, and concurrency/file-lock state invariants into a SHA-256 hash-chained ledger.",
+        ecPillarLabels: {
+          features: "Features",
+          "real-world": "Real-World Capture",
+          "state-pbt": "State / PBT",
+          "ui-adherence": "UI Adherence",
+        },
+      };
+    case "backend":
+      return {
+        fbSetupBadge: "6-Gate Adherence & Live Verify",
+        fbSetupDesc:
+          "Captures pre-change API/CLI baselines, tracks every requirement atomically, confirms contract alignment, implements changes, and verifies live behavior with zero regressions.",
+        optSetupBadge: "Gemini 4 Neon · Throughput & Cost RL",
+        optSetupDesc:
+          "Benchmarks throughput, p99 latency, memory/CPU, and external API spend untouched first, forecasts Modest vs. Ambitious ROI, and optimizes losslessly with zero contract regressions.",
+        ecSetupBadge: "Contract QA · State/PBT & Fix Loop",
+        ecSetupDesc:
+          "Audits CLI/API contracts, end-to-end workloads, regression suites, and formal TLA+/PBT concurrency & security invariants with blind independent verification and rollback-safe patches.",
+        ecHeadline: "Run Automated Verification & Guarded Fix Loop",
+        ecEmptyDesc:
+          "Error Checker verifies CLI/API contracts, end-to-end workloads, and formal TLA+/PBT concurrency & security invariants into a SHA-256 hash-chained ledger with blind verification.",
+        ecPillarLabels: {
+          features: "Contracts & APIs",
+          "real-world": "E2E Workloads",
+          "state-pbt": "State / PBT",
+          "ui-adherence": "Output Format",
+        },
+      };
+    default: // macos
+      return {
+        fbSetupBadge: "6-Gate Adherence & Live Verify",
+        fbSetupDesc:
+          "Captures pre-change macOS window baselines, breaks every request into atomic requirements, confirms UI/scope alignment, builds your feature, and proves 100% completion live with Before/After diffs.",
+        optSetupBadge: "Gemini 4 Neon · Lossless RL",
+        optSetupDesc:
+          "Benchmarks frame rate, startup latency, RAM/energy, external API spend, and optional Lean 4 Arm64 assembly untouched first, forecasts ROI, and optimizes losslessly with zero regressions.",
+        ecSetupBadge: "macOS 4-Pillar QA & Guarded Fix Loop",
+        ecSetupDesc:
+          "Audits AppKit/SwiftUI/Uno features, real-world interaction & playback capture, AX/Display-P3 UI adherence, and concurrency/state invariants — with blind independent verification and rollback-safe patches.",
+        ecHeadline: "Run Live macOS QA & Guarded Fix Loop",
+        ecEmptyDesc:
+          "Error Checker audits macOS desktop features, real-world interaction/playback capture, AX/Display-P3 UI adherence, and concurrency/state invariants into a SHA-256 hash-chained ledger with blind verification.",
+        ecPillarLabels: {
+          features: "Features",
+          "real-world": "Real-World Capture",
+          "state-pbt": "State / PBT",
+          "ui-adherence": "UI Adherence",
+        },
+      };
+  }
+}
+
+export function renderLaunchingCard(opts: {
+  toolBadge: string;
+  title: string;
+  projectName: string;
+  platformLabel: string;
+  scopeLabel: string;
+  detail: string;
+  elapsed: string;
+  canMessage: boolean;
+  resendBtnId: string;
+  copyBtnId: string;
+  busyButtonId: string;
+  lastSentNote: string;
+}): string {
+  const isResending = opts.busyButtonId === opts.resendBtnId;
+  const isRefreshing = opts.busyButtonId === "btn-launch-refresh";
+  return `
+    <div class="mf-launch-card">
+      <div class="mf-section-head">
+        <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+          <span class="mf-pulse-dot" aria-hidden="true"></span>
+          <span class="mf-status-pill mf-pill-royal">${esc(opts.toolBadge)}</span>
+          <span class="mf-status-pill">${esc(opts.scopeLabel)}</span>
+          <span class="mf-status-pill mf-pill-success">Running · ${esc(opts.elapsed)}</span>
+        </div>
+        <button type="button" class="mf-btn mf-btn-frosted" id="btn-launch-refresh" ${isRefreshing ? "disabled" : ""}>
+          ${isRefreshing ? `<span class="mf-spinner"></span> Refreshing…` : `${ICONS.refresh} Refresh Now`}
+        </button>
+      </div>
+
+      <div>
+        <h3 class="mf-section-title" style="font-size:16.5px;">${esc(opts.title)}</h3>
+        <p class="mf-section-sub">${esc(opts.detail)}</p>
+      </div>
+
+      <div class="mf-launch-checklist">
+        <div class="mf-launch-row">
+          <span class="mf-check-glyph mf-check-glyph-fixed" style="width:20px;height:20px;font-size:11px;">✓</span>
+          <span>Confirmed <strong>${esc(opts.projectName)}</strong> (${esc(opts.platformLabel)}) and tool scope</span>
+        </div>
+        <div class="mf-launch-row">
+          <span class="mf-check-glyph ${opts.canMessage ? "mf-check-glyph-fixed" : "mf-check-glyph-parked"}" style="width:20px;height:20px;font-size:11px;">${opts.canMessage ? "✓" : "!"}</span>
+          <span>${
+            opts.canMessage
+              ? esc(opts.lastSentNote || "Launch directive sent to your active Antigravity thread — no second confirmation needed")
+              : "Opened in Global Sidebar (no active chat thread attached) — copy the prompt below into any conversation thread"
+          }</span>
+        </div>
+        <div class="mf-launch-row">
+          <span class="mf-spinner" style="color:var(--mf-royal-500);margin:3px;"></span>
+          <span>Auto-polling live — results, checks, and evidence will appear here automatically as the agent runs</span>
+        </div>
+      </div>
+
+      <div class="mf-card-footer">
+        <button type="button" class="mf-btn mf-btn-frosted" data-nav-screen="setup-tools">
+          ← Edit Tools / Scope
+        </button>
+        <div class="mf-action-grid">
+          ${
+            opts.canMessage
+              ? `<button type="button" class="mf-btn mf-btn-frosted" id="${esc(opts.resendBtnId)}" ${isResending ? "disabled" : ""}>
+                  ${isResending ? `<span class="mf-spinner"></span> Re-sending…` : "Re-send Prompt to Thread"}
+                </button>`
+              : `<button type="button" class="mf-btn mf-btn-primary" id="${esc(opts.copyBtnId)}">
+                  Copy Launch Prompt for Chat
+                </button>`
+          }
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+export const ICONS = {
+  brand: `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="4"/><path d="M8 9h8M8 13h5M8 17h6"/></svg>`,
+  setup: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>`,
+  feature: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>`,
+  optimizer: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>`,
+  checker: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></svg>`,
+  folder: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>`,
+  github: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M9 19c-5 1.5-5-2.5-7-3m14 6v-3.87a3.37 3.37 0 0 0-.94-2.61c3.14-.35 6.44-1.54 6.44-7A5.44 5.44 0 0 0 20 4.77 5.07 5.07 0 0 0 19.91 1S18.73.65 16 2.48a13.38 13.38 0 0 0-7 0C6.27.65 5.09 1 5.09 1A5.07 5.07 0 0 0 5 4.77a5.44 5.44 0 0 0-1.5 3.78c0 5.42 3.3 6.61 6.44 7A3.37 3.37 0 0 0 9 18.13V22"/></svg>`,
+  menu: `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>`,
+  close: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>`,
+  refresh: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>`,
+};
+
+/**
+ * Render a clean SVG line chart for Optimizer benchmarks or Feature Builder pass trajectory.
+ */
+export function renderLineChartSvg(
+  points: Array<{ label: string; value: number; good?: boolean }>,
+  unit = "",
+  baseline?: number | null
+): string {
+  if (!points.length) {
+    return `<div class="mf-card-subtle"><span class="mf-kpi-sub">No evaluation points recorded yet.</span></div>`;
+  }
+  const W = 620;
+  const H = 190;
+  const padL = 48;
+  const padR = 20;
+  const padT = 18;
+  const padB = 30;
+  const vals = points.map((p) => p.value);
+  if (typeof baseline === "number" && Number.isFinite(baseline)) vals.push(baseline);
+  let minV = Math.min(...vals);
+  let maxV = Math.max(...vals);
+  if (minV === maxV) {
+    minV = minV * 0.9 - 1;
+    maxV = maxV * 1.1 + 1;
+  }
+  const range = maxV - minV;
+  const xOf = (i: number) =>
+    points.length === 1 ? (padL + W - padR) / 2 : padL + (i / (points.length - 1)) * (W - padL - padR);
+  const yOf = (v: number) => padT + (1 - (v - minV) / range) * (H - padT - padB);
+
+  const pathD = points.map((p, i) => `${i === 0 ? "M" : "L"} ${xOf(i).toFixed(1)} ${yOf(p.value).toFixed(1)}`).join(" ");
+  const baseLineHtml =
+    typeof baseline === "number" && Number.isFinite(baseline)
+      ? `<line x1="${padL}" y1="${yOf(baseline).toFixed(1)}" x2="${W - padR}" y2="${yOf(baseline).toFixed(1)}" stroke="#586c85" stroke-dasharray="4 4" stroke-width="1.2"/>
+         <text x="${W - padR}" y="${(yOf(baseline) - 5).toFixed(1)}" text-anchor="end" font-size="10" fill="#586c85">Baseline ${baseline}${unit ? " " + esc(unit) : ""}</text>`
+      : "";
+
+  const dots = points
+    .map((p, i) => {
+      const cx = xOf(i).toFixed(1);
+      const cy = yOf(p.value).toFixed(1);
+      const fill = p.good === false ? "#b91c1c" : "#1f5698";
+      return `<circle cx="${cx}" cy="${cy}" r="4.5" fill="${fill}" stroke="#ffffff" stroke-width="1.8"><title>${esc(p.label)}: ${p.value} ${esc(unit)}</title></circle>
+              <text x="${cx}" y="${H - 8}" text-anchor="middle" font-size="10" fill="#586c85">${esc(p.label)}</text>`;
+    })
+    .join("");
+
+  return `
+    <div style="width:100%;overflow-x:auto;">
+      <svg viewBox="0 0 ${W} ${H}" style="width:100%;height:auto;max-height:210px;display:block;">
+        <line x1="${padL}" y1="${padT}" x2="${padL}" y2="${H - padB}" stroke="#e2eaf3" stroke-width="1"/>
+        <line x1="${padL}" y1="${H - padB}" x2="${W - padR}" y2="${H - padB}" stroke="#e2eaf3" stroke-width="1"/>
+        <text x="${padL - 6}" y="${padT + 4}" text-anchor="end" font-size="10" fill="#586c85">${maxV.toFixed(0)}</text>
+        <text x="${padL - 6}" y="${H - padB}" text-anchor="end" font-size="10" fill="#586c85">${minV.toFixed(0)}</text>
+        ${baseLineHtml}
+        <path d="${pathD}" fill="none" stroke="#1f5698" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+        ${dots}
+      </svg>
+    </div>
+  `;
+}
