@@ -110,4 +110,4 @@ node "$MQA" report --project "<dir>" --run "<runDir>"
 - [ ] Zero uncaught `pageerror`, `console.error`, failed HTTP `4xx`/`5xx`, or unexpected modal dialogs across all shards.
 - [ ] `CLS < 0.05` and zero Long Animation Frame (`> 50ms`) stalls (plus clean `<video>`/Canvas checks if applicable).
 - [ ] Desktop (`1440x900`), Narrow (`900x900`/`768x1024`), and Mobile (`390x844`) computed-DOM checks + `2x` `1:1` crops inspected.
-- [ ] All ready patches stored under `<runDir>/patches/` for owner YubiKey-signed commit; Builder Suite Side Pane (`open_builder_suite` + `bs_update_progress(done=true)`) updated to final state.
+- [ ] All ready patches stored under `<runDir>/patches/` for owner-approved / signed commit; Builder Suite Side Pane (`open_builder_suite` + `bs_update_progress(done=true)`) updated to final state.

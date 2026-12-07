@@ -2,12 +2,13 @@
 name: optimizer-macos
 description: >-
   macOS desktop optimization playbook for Builder Suite 2. Optimizer (AppKit,
-  SwiftUI macOS, Mac Catalyst, Uno/Skia macOS, Metal, VideoToolbox, native
-  C/C++/Rust/Swift, Electron/Tauri) on Gemini 4 Neon exclusively. Enforces
-  Phase 00A full codebase study + Phase 00B mandatory deep external research
-  before benchmarkable discovery inside Builder Suite (open_builder_suite),
-  lossless visual/output parity, zero macOS UI/menu/window regressions, and an
-  opt-in Lean 4 kernel-checked Arm64 assembly tier.
+  SwiftUI macOS, Mac Catalyst, .NET/Uno/Avalonia, Electron/Tauri, native
+  C/C++/Rust/Swift, plus Metal/VideoToolbox for media & graphics apps) on Gemini
+  4 Neon exclusively. Enforces Phase 00A full codebase study + Phase 00B
+  mandatory deep external research before benchmarkable discovery inside Builder
+  Suite (open_builder_suite), lossless visual/output parity, zero macOS
+  UI/menu/window regressions, and an opt-in Lean 4 kernel-checked Arm64 assembly
+  tier for native executables.
 ---
 
 # macOS Desktop RL Optimization (`optimizer` · macOS Playbook)
@@ -36,16 +37,16 @@ All scripts & playbooks live inside Builder Suite (`OPT_DIR="$HOME/.gemini/confi
 ## 2. Stage 1 (Phase 00A → 00B → 00C) — Full Codebase Study, Deep Research & Scope Selection *(NO BUDGET COMMITTED YET)*
 
 1. **Phase 00A — Exhaustive macOS Codebase Survey (`bs_update_progress`):**
-   - Call `bs_update_progress({ tool: "optimizer", kind: "discovering", title: "Phase 00A · Studying macOS Codebase…", step: "Mapping macOS subsystems, Metal/VideoToolbox/Skia hot paths, dependencies, and external calls…", percent: 20 })`.
-   - **`codebase`:** Sustained video/canvas/Metal/Skia FPS & 1% low pacing (`CVDisplayLink` / `CAMetalDisplayLink`), file-open-to-playback-ready latency (`ms`), cold/warm launch time (`os_signpost`), codec/demuxer/parser throughput, Swift/C++/Rust/.NET-Uno hot paths.
-   - **`internal-resource`:** Unified Memory / VRAM spikes (`vmmap` / `footprint`), Metal GPU pass time & shader stalls (Instruments `xctrace` / Metal System Trace), CPU/thermal/wattage draw (`powermetrics` / `sample`), disk read amplification, thread/MainActor lock contention.
-   - **`external-provider`:** Paid external AI/transcription/cloud API spend, redundant iCloud/S3/GCS transfers, uncached network calls, polling loops.
+   - Call `bs_update_progress({ tool: "optimizer", kind: "discovering", title: "Phase 00A · Studying macOS Codebase…", step: "Mapping macOS subsystems, hot paths, launch/memory/UI performance, dependencies, and external calls…", percent: 20 })`.
+   - **`codebase`:** Cold/warm launch time (`os_signpost`), UI interaction & scroll responsiveness (`CVDisplayLink` / `CAMetalDisplayLink`), file-open/save/search/indexing latency (`ms`), parser/serializer/codec throughput, Swift/C++/Rust/.NET/Electron hot paths (and sustained render/video FPS for graphics/media apps).
+   - **`internal-resource`:** Unified Memory / RAM spikes (`vmmap` / `footprint`), CPU/thermal/wattage draw (`powermetrics` / `sample`), disk read/write amplification, MainActor/thread lock contention (and Metal GPU pass time & shader stalls for GPU-heavy apps).
+   - **`external-provider`:** Paid external AI/cloud API spend, redundant iCloud/S3/GCS transfers, uncached network calls, polling loops.
 2. **Phase 00B — Mandatory Very Deep macOS Optimization Research (`record-research`):**
-   - Call `bs_update_progress({ tool: "optimizer", kind: "discovering", title: "Phase 00B · Running Deep macOS Research…", step: "Researching Apple Metal 3/VideoToolbox/Accelerate docs, compiler/runtime flags, SOTA papers, and lossless patterns…", percent: 55 })`.
+   - Call `bs_update_progress({ tool: "optimizer", kind: "discovering", title: "Phase 00B · Running Deep macOS Research…", step: "Researching Apple platform/framework/compiler docs, SOTA lossless algorithms, and hardware rooflines…", percent: 55 })`.
    - Use `search_web` (and parallel read-only `research` subagents with `Model: "inherit"` on large codebases) to research the **exact stack & bottlenecks** mapped in Phase 00A:
-     - Apple Developer / WWDC optimization docs (`MTLHeap` placement textures, `CVMetalTextureCache`, `VTDecompressionSession` reuse, `Accelerate`/`vDSP`/NEON, `os_signpost`, unified memory zero-copy).
-     - Framework/runtime-specific lossless wins (e.g., Swift 6 ownership/noncopyable/LTO, Uno Platform/Skia Metal backend, .NET Dynamic PGO/NativeAOT, Rust SIMD/rayon, FFmpeg/AVFoundation hardware decode flags).
-     - Hardware roofline ceilings on Apple Silicon (memory bandwidth, AMX/NEON, Media Engine concurrency) & pitfalls/lossy tricks to reject.
+     - Apple Developer / WWDC optimization docs (`os_signpost`, SwiftUI/AppKit diffing & lazy loading, `Accelerate`/`vDSP`/NEON, unified memory zero-copy — plus `MTLHeap`/`CVMetalTextureCache`/`VTDecompressionSession` for GPU/media apps).
+     - Framework/runtime-specific lossless wins (e.g., Swift 6 ownership/noncopyable/LTO, .NET Dynamic PGO/NativeAOT, Uno/Avalonia Skia backend, Rust SIMD/rayon, Electron/Tauri IPC & bundle trimming).
+     - Hardware roofline ceilings on Apple Silicon & Intel macOS, plus pitfalls/lossy tricks to reject.
    - Persist `research_dossier.json` via `"$OPT_DIR/dd_campaign.py" record-research --campaign-dir "$CAMPAIGN_DIR" --platform macos --scope <entire-app|task-area> --codebase-survey @survey.json --research-findings @findings.json --rejected-ideas @rejected.json`.
 3. **Fast Pure-CPU Arm64 Assembly Probe *(Defer Heavy `-O3 -S` Compilation Until User Opts In!)*:**
    - Run ONLY `lean_asm_gate.py probe-env` plus fast source/profile candidate listing (do **NOT** spend multiple turns manually compiling `-O3 -S` and slicing mangled symbols in Stage 1 while Assembly is OFF by default! If a `.s` file already exists, run 1-command `lean_asm_gate.py scan-asm --asm-file <FILE> --demangle`).
@@ -63,7 +64,7 @@ All scripts & playbooks live inside Builder Suite (`OPT_DIR="$HOME/.gemini/confi
    - **Live Side-Pane Status:** Immediately call `dd_campaign.py baseline-progress --campaign-dir "$CAMPAIGN_DIR" --status running --completed 0 --total <N> --current-project <id> --message "..."` and call `open_builder_suite({ screen: "optimizer", subview: "roi", campaignDir: "$CAMPAIGN_DIR" })` as targets complete so the Side Pane shows **`Running Untouched 4× Clean-Room Baselines…`** live!
    - **Unit & Integration Tests ($C_{\text{unit}}$):** `swift test` / `xcodebuild test` / `cargo test` / `ctest`.
    - **Surrounding macOS Features ($I_{\text{func}}$):** File open/save/export, `NSDocument` multi-window, undo/redo, preferences, sandbox bookmarks, CLI/IPC helpers.
-   - **macOS UI & Visual Parity ($I_{\text{UI}}$):** macOS XCUITest + menu/Cmd-shortcut/sheet/resize checks + **`real-world-qa`** 30–60 fps continuous temporal glitch audit (zero black flashes, zero quadrant/scissor blackouts, zero HDR↔SDR tone snaps, zero broken hover/drag/scrub states!).
+   - **macOS UI & Visual Parity ($I_{\text{UI}}$):** macOS XCUITest / AX checks + menu/`Cmd`-shortcut/sheet/resize checks (plus Error Checker's opt-in 60fps temporal glitch audit for video/canvas/3D apps!).
    - **Lossless Output Quality ($I_{\text{qual}}$):** Bit-exact rendered frame SHA-256 hashes (or lossless PSNR/SSIM + exact color-space/HDR metadata) & exported artifact checksums.
    - **Signing Integrity:** Verify `codesign --verify --deep --strict` on the baseline app bundle.
    - **Statistical Repeat Count:** Run **≥ 4 baseline repeats** when an eval finishes in `< 30s` (or ≥ 2 for slow multi-minute suites) so `df ≥ 3` avoids `15.95×` noise-floor inflation.
@@ -77,9 +78,9 @@ All scripts & playbooks live inside Builder Suite (`OPT_DIR="$HOME/.gemini/confi
 ## 4. Phase 1–4 — DuoDiscover RL Loop, Repair Loop & Opt-In Lean 4 Arm64 Assembly Pass
 
 1. **Standard DuoDiscover + Teamwork RL Search (Phases 1–3):**
-   - Execute full [core protocol](../teamwork-rl-optimize/SKILL.md) (co-discovered yardsticks, Eq. 1 fidelity testing, L1–L4 escalation, Keep-Gains-Fix-Regressions repair loop, live benchmark updates + `document-win` cards in the Visual Project Manager).
-2. **Opt-In Lean 4 Arm64 Assembly Pass *(ONLY if user explicitly enabled `assembly_addon` and approved the extra weekly tokens!)*:**
-   - Read [lean-arm64-equivalence.md](../teamwork-rl-optimize/references/lean-arm64-equivalence.md) and [macos-desktop-integration.md](../teamwork-rl-optimize/references/macos-desktop-integration.md).
+   - Execute full [core protocol](../SKILL.md) (co-discovered yardsticks, Eq. 1 fidelity testing, L1–L4 escalation, Keep-Gains-Fix-Regressions repair loop, live benchmark updates + `document-win` cards in Builder Suite).
+2. **Opt-In Lean 4 Arm64 Assembly Pass *(Native compiled executables ONLY, if user explicitly enabled `assembly_addon` and approved the extra weekly tokens!)*:**
+   - Read [lean-arm64-equivalence.md](./lean-arm64-equivalence.md) and [macos-desktop-integration.md](./macos-desktop-integration.md).
    - For each eligible pure-CPU Arm64 hot function:
      1. Rewrite the function in faster Arm64 assembly (e.g., hardware `crc32x`, register-resident pointers with original-code fallback, wide loads within original bounds).
      2. Prove **Lean 4 kernel-checked observational equivalence** ($\forall s.\; s \Downarrow_O t_1 \implies \exists t_2.\; s \Downarrow_R t_2 \land t_1 \approx t_2$) — 100% mathematically guaranteeing zero visual/output degradation!
@@ -87,4 +88,4 @@ All scripts & playbooks live inside Builder Suite (`OPT_DIR="$HOME/.gemini/confi
      4. Link via **macOS build-time `.s` substitution** (gated by `__aarch64__`, never runtime binary patching!) so Hardened Runtime, `lipo` universal binaries, `codesign --verify --deep --strict`, and Apple Notarization remain 100% intact.
      5. Re-extract linked bytes from the final binary, re-verify with `verify-proof`, and confirm real speedup via `lean_asm_gate.py ab-benchmark --runs 11` (`gain > 2 × control_spread`).
 3. **Phase 4 Victory Auditor Gate:**
-   - Re-run tests, benchmarks ($\ge 2\text{–}3\times$ for Student-$t$ LCB), surrounding macOS features, macOS UI/`real-world-qa` temporal checks, lossless output-quality hashes, `codesign --verify --deep --strict`, and `dd_campaign.py victory-check` before publishing.
+   - Re-run tests, benchmarks ($\ge 2\text{–}3\times$ for Student-$t$ LCB), surrounding macOS features, macOS UI parity checks, lossless output-quality hashes, `codesign --verify --deep --strict`, and `dd_campaign.py victory-check` before publishing.

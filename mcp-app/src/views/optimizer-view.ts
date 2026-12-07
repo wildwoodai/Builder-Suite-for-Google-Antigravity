@@ -381,7 +381,8 @@ export function renderOptimizerWorkspace(
         : "";
 
     const goals = opt.goals;
-    const asm = opt.discovery?.assembly_addon;
+    const isWebTarget = (opt.platform || payload.project.platform) === "web";
+    const asm = isWebTarget ? null : opt.discovery?.assembly_addon;
 
     subHtml = `
       ${progressHtml}
@@ -718,7 +719,7 @@ export function renderOptimizerWorkspace(
       ? `${wins.length} Lossless Optimization${wins.length === 1 ? "" : "s"} Verified & Ready`
       : opt.goals
         ? "Untouched Baselines & ROI Ready — Pick Your Goal Below"
-        : `Codebase Studied & Researched — ${items.length} Benchmarkable Opportunity${items.length === 1 ? "" : "ies"} Found`;
+        : `Codebase Studied & Researched — ${items.length} Benchmarkable ${items.length === 1 ? "Opportunity" : "Opportunities"} Found`;
   const optStageSub =
     wins.length > 0
       ? "Review the verified speedups in '5. Wins' below, or proceed to 3. Error Checker for final sign-off."

@@ -88,7 +88,7 @@ export function renderFeatureBuilderWorkspace(
         <span class="mf-status-pill mf-pill-royal">1. Feature Builder</span>
         <h3 class="mf-section-title" style="font-size:18px;">Ready to Build &amp; Verify Your Feature</h3>
         <p class="mf-section-sub" style="max-width:540px;">
-          Feature Builder turns every clause of your request into atomic requirements, captures a pre-change visual baseline, confirms UI/scope alignment, and proves 100% completion live across 6 mechanical gates (G1–G6).
+          Feature Builder turns every clause of your request into atomic requirements, captures a pre-change visual or runtime baseline, confirms scope alignment, and proves 100% completion live across 6 mechanical gates (G1–G6).
         </p>
         <div class="mf-action-grid" style="margin-top:6px;">
           ${
@@ -395,7 +395,7 @@ export function renderFeatureBuilderWorkspace(
       ? "Action Needed: Approve Scope & UI Alignment Below"
       : `${ev.passedReqs} of ${ev.totalReqs} Requirements Verified · ${Math.max(0, ev.totalReqs - ev.passedReqs)} Remaining`;
   const fbHeroSub = ev.passed
-    ? "Every clause passed live runtime verification with zero UI drift or broken regressions. Proceed to your next tool or commit with your YubiKey."
+    ? "Every clause passed live runtime verification with zero UI/output drift or broken regressions. Proceed to your next tool or commit your changes in your terminal."
     : ledger.alignment?.status === "pending-user"
       ? "Review Gemini's alignment questions directly below and click 'Approve & Continue Thread' so implementation can begin."
       : ev.blockers?.length

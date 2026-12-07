@@ -108,4 +108,4 @@ node "$MQA" report --project "<dir>" --run "<runDir>"
 - [ ] Single-seat `hid-lock` released; zero unexpected modals or window vanishes during interactive runs.
 - [ ] Per-Monitor-V2 DPI (`100%` and `150%/200%`) + High Contrast verified with `DWMWA_EXTENDED_FRAME_BOUNDS` and `epx` normalization.
 - [ ] Zero Windows Event Log errors (`1000`/`1002`/`1026`/`4101`), zero WER crash dumps, and zero `ERROR_SHARING_VIOLATION` unhandled failures.
-- [ ] All ready patches stored under `<runDir>/patches/` for owner YubiKey-signed commit; Builder Suite Side Pane (`open_builder_suite` + `bs_update_progress(done=true)`) updated to final state.
+- [ ] All ready patches stored under `<runDir>/patches/` for owner-approved / signed commit; Builder Suite Side Pane (`open_builder_suite` + `bs_update_progress(done=true)`) updated to final state.

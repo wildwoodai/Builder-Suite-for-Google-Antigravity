@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Flowbite + Tailwind Visual Project Manager Server for `teamwork-rl-optimize`.
+Flowbite + Tailwind Visual Project Manager Server for Builder Suite Optimizer.
 
 Zero-dependency Python 3 local HTTP server designed to run directly inside
 Google Antigravity's built-in browser at the outset of an optimization campaign.
@@ -824,7 +824,7 @@ def _seed_demo_campaign_inner(cdir: Path) -> None:
 
 
 def main(argv: Optional[List[str]] = None) -> int:
-    parser = argparse.ArgumentParser(description="Flowbite + Tailwind Visual Project Manager for teamwork-rl-optimize")
+    parser = argparse.ArgumentParser(description="Visual Project Manager for Builder Suite Optimizer")
     parser.add_argument("--campaign-dir", default=".duodiscover", help="Path to .duodiscover campaign directory")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=0, help="Port to bind (0 = auto-select ephemeral port)")

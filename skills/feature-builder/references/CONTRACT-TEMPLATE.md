@@ -1,33 +1,31 @@
-# Adherence Contract & Alignment Brief Templates
+# Feature Builder Contract & Alignment Brief Templates
 
-Use these structures when documenting the baseline, opening the native Task Adherence PM MCP App Side Pane, asking alignment questions, or presenting the final PM Benchmark Sign-Off.
+Use these structures when documenting the baseline, opening **Builder Suite → 1. Feature Builder** (`open_builder_suite`), asking alignment questions, or presenting the final PM Benchmark Sign-Off across any app type (Web, Desktop, Mobile, or Backend/API/CLI).
 
 ---
 
-## 1. Phase 1–2 · Initialize Contract & Open Native Antigravity Side Pane
+## 1. Phase 1–2 · Initialize Contract & Open Builder Suite Side Pane
 
-In **Google Antigravity**, call the `task-adherence_pm` MCP tools directly:
+In **Google Antigravity**, call the `builder-suite_suite` MCP tools directly:
 
 ```text
-1. ta_init_contract({ title: "Toolbar & Checkout Polish", target: "Web App · Header Toolbar & Cart Drawer" })
-2. ta_record_baseline({
+1. fb_init_contract({ title: "Billing Export & Filter Bar Polish", target: "Web App · Reports Page & CSV Export API" })
+2. fb_record_baseline({
      contractId,
-     ui: "Top toolbar measures 84px tall with dead vertical padding; mobile drawer overflows by 24px",
-     functionality: "Search bar, cart counter, Cmd+K shortcut, and sidebar navigation work",
-     screenshots: ["/abs/path/before_toolbar.png"],
-     protectedAreas: ["Left navigation sidebar", "Footer links", "Cmd+K quick search"]
+     ui: "Filter bar wraps onto 2 rows at 900px width; Export button sits misaligned 14px below the search input (or for CLI/API: current JSON schema and exit codes)",
+     functionality: "Date picker, pagination, CSV download, and Cmd/Ctrl+K search work cleanly",
+     screenshots: ["/abs/path/before_reports_bar.png"], // omit or [] for headless Backend/CLI projects
+     protectedAreas: ["Left navigation sidebar", "Pagination controls", "GET /api/reports JSON schema"]
    })
-3. ta_add_requirement({ ... })   # Repeat for every atomic REQ-01..REQ-N
-4. open_task_adherence({ contractId, view: "board" })
+3. fb_add_requirement({ ... })   # Repeat for every atomic REQ-01..REQ-N (include touchedFiles!)
+4. open_builder_suite({ screen: "feature-builder", subview: "board" })
 ```
 
-*(Users can also open the Side Pane anytime via `+` → **Task Adherence PM** in any conversation for live `Thread Connected` control, or from the Left Sidebar for `Board Only Mode` across all contracts.)*
-
-**CLI Fallback (Non-Antigravity Agents):**
+**CLI Fallback:**
 ```bash
-LEDGER="<skill_dir>/scripts/adherence-ledger.mjs"
+LEDGER="$HOME/.gemini/config/plugins/builder-suite/engines/feature-builder/adherence-ledger.mjs"
 node "$LEDGER" init --file "<scratch_dir>/adherence-contract.json" \
-  --title "Toolbar & Checkout Polish" --target "Web App · Header Toolbar & Cart Drawer"
+  --title "Billing Export & Filter Bar Polish" --target "Web App · Reports Page & CSV Export API"
 ```
 
 ---
@@ -36,10 +34,10 @@ node "$LEDGER" init --file "<scratch_dir>/adherence-contract.json" \
 
 Trigger this brief BEFORE editing code whenever ANY of the three conditions holds:
 1. Something in the user's prompt is ambiguous or underspecified.
-2. Implementing the ask requires UI changes whose exact layout/design wasn't specified.
+2. Implementing the ask requires UI or public API/CLI decisions whose exact design wasn't specified.
 3. The change will alter, relocate, hide, or impact any existing feature.
 
-Register the questions first with `ta_set_alignment({ contractId, status: "pending-user", questions, uiOptions, featureImpacts })` and call `open_task_adherence({ contractId })` so the interactive alignment banner renders in the Side Pane.
+Register the questions first with `fb_set_alignment({ contractId, status: "pending-user", questions, uiOptions, featureImpacts })` and call `open_builder_suite({ screen: "feature-builder" })` so the interactive alignment banner renders in the Side Pane.
 
 ### Template
 
@@ -49,15 +47,15 @@ Before I make changes, I inspected the current `<target area>` and want to align
 ### 1. Clarifying Questions
 - **Q1:** `<Specific ambiguity>` — should it behave as **A** (`<behavior>`) or **B** (`<behavior>`)?
 
-### 2. Proposed UI Options *(when UI design choices are needed)*
-- **Option A (Recommended):** `<Exact layout/visual description>` — *Pros:* `...` | *Trade-off:* `...`
-- **Option B:** `<Alternative layout/visual description>` — *Pros:* `...` | *Trade-off:* `...`
+### 2. Proposed Options *(when UI or API design choices are needed)*
+- **Option A (Recommended):** `<Exact layout or contract description>` — *Pros:* `...` | *Trade-off:* `...`
+- **Option B:** `<Alternative description>` — *Pros:* `...` | *Trade-off:* `...`
 
 ### 3. Impact on Existing Features *(whenever existing functionality is affected)*
 - **`<Existing feature name>`:** Currently `<how it works now>`. This change will `<exact effect>`.
   - *Keep as-is / alternative:* `<how we can preserve or adjust it if you prefer>`.
 
-Let me know your preferences here (or type your choice and click **Approve & Continue Thread →** right inside the Task Adherence PM Side Pane) and I'll implement and verify every item on the running app!
+Let me know your preferences here (or type your choice and click **Approve & Continue Thread →** inside Builder Suite's Side Pane) and I'll implement and verify every item live!
 ```
 
 *(Tip: When there are crisp discrete choices, prefer the `ask_question` tool so the user can pick in one click!)*
@@ -66,27 +64,27 @@ Let me know your preferences here (or type your choice and click **Approve & Con
 
 ## 3. Example Atomic Requirement Decomposition (Phase 2)
 
-Notice how a single paragraph from a user breaks into **atomic, measurable PM benchmark items** with `title`, `priority`, and `category`:
+A multi-part user request breaks into **atomic, measurable PM benchmark items** across UI, interaction, and backend/CLI clauses:
 
 | ID | Title / Priority / Category | Verbatim User Intent | Objective Pass Criteria (Benchmark) | Live Runtime Verification Method |
 |---|---|---|---|---|
-| `REQ-01` | Keep UI visible on video open · `critical` · `UI` | *"When you open up a video, the user interface should be there. It should not eliminate the user interface."* | Opening any video keeps the full control dock & window chrome visible immediately and still visible after 4+ seconds of playback and pause. | Launch fresh app with test video → capture at `t=0.5s` and `t=4.5s` (playing + paused) → confirm dock visible in both PNGs. |
-| `REQ-02` | Zero black bars on non-16:9 clips · `high` · `Layout` | *"No black bars on non-16:9 footage; the border around the footage should match the video's aspect ratio."* | `0px` pure-black letterbox/pillarbox rows inside the viewport bezel on `2.39:1`, `4:3`, and `9:16` clips in both windowed and maximized states; outer matte uses chassis color. | Open edge-colored `2.39:1` & `9:16` clips → capture windowed & maximized PNGs → run pixel border probe (`T/B/L/R == 0/0/0/0`) + inspect PNGs. |
-| `REQ-03` | Preserve Pro sidebars when maximized · `high` · `Layout` | *"When you maximize Pro mode, left menu and right menu must not disappear."* | Clicking Maximize / Full Screen in Pro Mode keeps Top Header, Left Sidebar, Right Panel, and Mode Toggle 100% visible. | Enter Pro Mode → Maximize → capture PNG across Player, Capture & Edit tabs → visually verify all 4 chrome regions present. |
-| `REQ-04` | Tight top toolstrip flush right · `medium` · `UI` | *"Make the box the top menu buttons sit inside tightly hug the buttons (no tall dead space above/below) and sit flush right."* | Outer strip `<= 42pt`, nested recessed button box `<= 34pt` around `24pt` buttons (`3–5pt` vertical padding), right cluster flush against right edge. | Capture Pro Mode top bar PNG → measure exact box height & right margin in logical `pt` + compare BEFORE vs AFTER PNGs side-by-side. |
+| `REQ-01` | Single-row aligned filter toolbar · `high` · `Layout` | *"Keep the search input, status dropdown, and Export CSV button on one centered horizontal row with matching heights."* | All 3 controls share identical `36px` height (`<= 2px` delta) and aligned horizontal baseline at `1440×900` and `900×900` with zero overflow. | Open live preview at `1440×900` & `900×900` → capture BEFORE & AFTER PNGs → verify `getBoundingClientRect()` heights & inspect crops via `read_file`. |
+| `REQ-02` | Preserve sidebar when window maximizes · `high` · `Layout` | *"Don't collapse the left navigation sidebar when maximizing the desktop window."* | Maximizing or entering full-screen keeps the left sidebar visible (`width >= 200px`) and all navigation links clickable. | Launch fresh desktop build → maximize window → capture AFTER PNG and click 2 sidebar routes live. |
+| `REQ-03` | CSV export includes UTC ISO timestamps · `critical` · `API / CLI` | *"Make sure exported CSV rows include an `updated_at` UTC ISO-8601 column and preserve existing columns in order."* | `GET /api/reports.csv` (or `mycli export --csv`) returns HTTP 200 / exit 0 with original headers intact plus valid UTC ISO-8601 `updated_at` on every row. | Call live endpoint / run compiled CLI against realistic test data → inspect actual output headers, row values, and exit code. |
 
 ### MCP Tool Registration Example
 
 ```text
-ta_add_requirement({
+fb_add_requirement({
   contractId: "<contractId>",
-  title: "Tight top toolstrip flush right",
-  priority: "medium",
-  category: "UI",
-  quote: "Make the box the top menu buttons sit inside tightly hug the buttons and sit flush right",
-  criteria: "Outer strip <= 42pt, recessed box <= 34pt around 24pt buttons, flush right",
-  verify: "Capture live Pro Mode top bar PNG and measure box height in logical pt",
-  beforeScreenshots: ["/abs/path/before_toolstrip.png"]
+  title: "Single-row aligned filter toolbar",
+  priority: "high",
+  category: "Layout",
+  quote: "Keep the search input, status dropdown, and Export CSV button on one centered horizontal row with matching heights",
+  criteria: "All 3 controls measure 36px height (<=2px delta) on one row at 1440px and 900px with 0px horizontal overflow",
+  verify: "Capture live preview PNGs at 1440x900 & 900x900, verify computed bounding rects, and inspect BEFORE vs AFTER PNGs",
+  beforeScreenshots: ["/abs/path/before_reports_bar.png"],
+  touchedFiles: ["src/components/ReportsToolbar.tsx", "src/styles/reports.css"]
 })
 ```
 
@@ -95,16 +93,16 @@ ta_add_requirement({
 ## 4. Final PM Benchmark Sign-Off Table (Include in Final User Reply)
 
 ```markdown
-### Project-Manager Adherence Sign-Off
+### Feature Builder Adherence Sign-Off
 
 | Req | Task / User Ask | Benchmark Result | Live Runtime Evidence (Before → After) |
 |---|---|---|---|
-| `REQ-01` | UI stays visible on video open | **PASS** (Round 1) | Verified on running app at `t=0.5s` & `t=4.5s`; dock visible vs hidden in baseline (`after_r1_open.png`). |
-| `REQ-02` | Zero black bars on non-16:9 | **PASS** (Round 2) | Pixel audit `0/0/0/0` black border rows on `2.39:1` & `9:16`, windowed & maximized (`after_r2_aspect.png`). |
-| ... | ... | ... | ... |
+| `REQ-01` | Single-row aligned filter toolbar | **PASS** (Round 1) | Verified live at `1440×900` & `900×900`; all 3 controls aligned at `36px` vs wrapped `58px` baseline (`after_r1_toolbar.png`). |
+| `REQ-02` | Sidebar stays visible on maximize | **PASS** (Round 1) | Maximized fresh desktop build; left sidebar remained `240px` wide and interactive (`after_r1_max.png`). |
+| `REQ-03` | CSV export includes `updated_at` | **PASS** (Round 1) | Hit live endpoint on sample dataset; HTTP 200, original columns preserved, valid UTC ISO-8601 values on all 12 rows. |
 
-- **Unintended UI Drift Audit:** **PASS** — Compared adjacent headers, sidebars, tabs, and docks against BEFORE baseline screenshots; zero unrequested visual changes.
-- **Existing Feature Integrity Audit:** **PASS** — Re-tested `<list of baseline features verified live>`; zero regressions.
+- **UI / Output Drift Audit (G5):** **PASS** — Compared adjacent views / unchanged API & CLI outputs against Phase 1 baseline; zero unrequested drift.
+- **Existing Feature Integrity Audit (G6):** **PASS** — Re-tested `<list of baseline features verified live>`; zero regressions.
 - **Adherence Benchmark Gate:** `PASS (N/N requirements, 6/6 gates)`.
-- **Task Adherence PM Side Pane:** Updated to `6/6 Gates PASS` (open **Verified & Baseline** tab for Before/After diffs and one-click Markdown sign-off export).
+- **Builder Suite Side Pane:** Updated to `6/6 Gates PASS` (open **Verified** tab for Before/After diffs and Markdown export).
 ```

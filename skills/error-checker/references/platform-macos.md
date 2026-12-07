@@ -112,4 +112,4 @@ node "$MQA" report --project "<dir>" --run "<runDir>"
 - [ ] Single-seat `hid-lock` released cleanly; zero unexpected OS modals or window vanishes during interactive runs.
 - [ ] Zero new crash/hang `.ips` reports, zero OS fault log spikes, and Display-P3 -> sRGB UI measurements verified against `design-contract.json`.
 - [ ] *(Media/Canvas/3D apps only)* If `real-world.json` defines video cases, two-sided `known_bad`/`known_good` temporal calibration fixtures pass cleanly.
-- [ ] All ready patches stored under `<runDir>/patches/` for owner YubiKey-signed commit; Builder Suite Side Pane (`open_builder_suite` + `bs_update_progress(done=true)`) updated to final state.
+- [ ] All ready patches stored under `<runDir>/patches/` for owner-approved / signed commit; Builder Suite Side Pane (`open_builder_suite` + `bs_update_progress(done=true)`) updated to final state.

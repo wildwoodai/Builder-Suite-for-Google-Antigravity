@@ -2,12 +2,13 @@
 name: optimizer-windows
 description: >-
   Windows desktop optimization playbook for Builder Suite 2. Optimizer (WinUI 3,
-  WPF, WinForms, Win32/C++/Rust, Direct3D/DX12/MediaFoundation, Windows
-  Electron/Tauri) on Gemini 4 Neon exclusively. Enforces Phase 00A full codebase
-  study + Phase 00B mandatory deep external research before benchmarkable
-  discovery inside Builder Suite (open_builder_suite), lossless visual/output
-  parity, zero Windows UI/DPI/file-lock regressions, and an opt-in verified
-  assembly/low-level tier (Lean 4 ARM64 / Alive2 x86-64).
+  WPF, WinForms, Win32/C++/Rust, .NET, Windows Electron/Tauri, plus Direct3D/DX12
+  for graphics & media apps) on Gemini 4 Neon exclusively. Enforces Phase 00A
+  full codebase study + Phase 00B mandatory deep external research before
+  benchmarkable discovery inside Builder Suite (open_builder_suite), lossless
+  visual/output parity, zero Windows UI/DPI/file-lock regressions, and an opt-in
+  verified assembly/low-level tier (Lean 4 ARM64 / Alive2 x86-64) for native
+  executables.
 ---
 
 # Windows Desktop RL Optimization (`optimizer` · Windows Playbook)
@@ -36,13 +37,13 @@ All scripts & playbooks live inside Builder Suite (`OPT_DIR="$HOME/.gemini/confi
 ## 2. Stage 1 (Phase 00A → 00B → 00C) — Full Codebase Study, Deep Research & Scope Selection *(NO BUDGET COMMITTED YET)*
 
 1. **Phase 00A — Exhaustive Windows Codebase Survey (`bs_update_progress`):**
-   - Call `bs_update_progress({ tool: "optimizer", kind: "discovering", title: "Phase 00A · Studying Windows Codebase…", step: "Mapping WinUI/WPF/DX12/ETW hot paths, dependencies, and external calls…", percent: 20 })`.
-   - **`codebase`:** Sustained DXGI/D3D12/MediaFoundation FPS & frame-pacing (`ms`/frame), file-open-to-ready latency, cold/warm app launch (MSIX / Win32 / .NET AOT), native C++/Rust/C# hot paths, IPC/serialization overhead.
-   - **`internal-resource`:** Working-set RAM & DXGI VRAM spikes, GPU pass timings (PIX for Windows / ETW / `wpr`), CPU utilization & DispatcherQueue UI-thread blocking (PerfView), NTFS file I/O & handle contention.
+   - Call `bs_update_progress({ tool: "optimizer", kind: "discovering", title: "Phase 00A · Studying Windows Codebase…", step: "Mapping Windows subsystems, UI/startup/memory hot paths, dependencies, and external calls…", percent: 20 })`.
+   - **`codebase`:** Cold/warm app launch (MSIX / Win32 / .NET AOT), UI responsiveness & frame pacing (`ms`/frame), file-open/save/query latency, native C++/Rust/C# hot paths, IPC/serialization overhead (and DXGI/D3D12/MediaFoundation FPS for graphics/media apps).
+   - **`internal-resource`:** Working-set RAM spikes, CPU utilization & DispatcherQueue UI-thread blocking (PerfView / ETW / `wpr`), NTFS file I/O & handle contention (and DXGI VRAM / PIX GPU timings for GPU-heavy apps).
    - **`external-provider`:** Paid external AI/cloud API spend, Azure/AWS/GCS egress & DB reads, uncached polling/retries.
 2. **Phase 00B — Mandatory Very Deep Windows Optimization Research (`record-research`):**
-   - Call `bs_update_progress({ tool: "optimizer", kind: "discovering", title: "Phase 00B · Running Deep Windows Research…", step: "Researching DirectX/DXGI, .NET Dynamic PGO/NativeAOT, WinUI/WPF virtualization, SIMD, and SOTA lossless patterns…", percent: 55 })`.
-   - Use `search_web` (and parallel read-only `research` subagents with `Model: "inherit"`) to deeply research the **exact Windows stack & bottlenecks** from Phase 00A: Microsoft DXGI flip-model & D3D12 descriptor/heap pooling, .NET Dynamic PGO / `Span<T>` / `Vector256`/`Vector512` / NativeAOT, MSVC/Clang-CL LTO/PGO, WinUI 3 / WPF layout virtualization, and NTFS async overlapped I/O.
+   - Call `bs_update_progress({ tool: "optimizer", kind: "discovering", title: "Phase 00B · Running Deep Windows Research…", step: "Researching .NET Dynamic PGO/NativeAOT, WinUI/WPF virtualization, SIMD, ETW/GPU, and SOTA lossless patterns…", percent: 55 })`.
+   - Use `search_web` (and parallel read-only `research` subagents with `Model: "inherit"`) to deeply research the **exact Windows stack & bottlenecks** from Phase 00A: .NET Dynamic PGO / `Span<T>` / `Vector256`/`Vector512` / NativeAOT, MSVC/Clang-CL LTO/PGO, WinUI 3 / WPF layout virtualization, NTFS async overlapped I/O, and (for graphics/media apps) DXGI flip-model & D3D12 descriptor/heap pooling.
    - Persist `research_dossier.json` via `"$OPT_DIR/dd_campaign.py" record-research --campaign-dir "$CAMPAIGN_DIR" --platform windows --scope <entire-app|task-area> --codebase-survey @survey.json --research-findings @findings.json --rejected-ideas @rejected.json`.
 3. **Fast Low-Level / Assembly Tier Probe *(Defer Heavy Disassembly Until User Opts In!)*:**
    - Run ONLY `lean_asm_gate.py probe-env` to detect **Windows ARM64 (Snapdragon X / ARM64EC)** vs. **Windows x86-64 (Intel/AMD)** (and use 1-command `lean_asm_gate.py scan-asm` only if an ARM64 `.s` file already exists):
@@ -61,7 +62,7 @@ All scripts & playbooks live inside Builder Suite (`OPT_DIR="$HOME/.gemini/confi
    - Immediately call `dd_campaign.py baseline-progress --campaign-dir "$CAMPAIGN_DIR" --status running ...` and refresh `open_builder_suite({ screen: "optimizer", subview: "roi", campaignDir: "$CAMPAIGN_DIR" })` as targets complete so the Side Pane shows **`Running Untouched 4× Clean-Room Baselines…`** live.
    - **Unit & Integration Tests ($C_{\text{unit}}$):** `dotnet test` / `ctest` / `cargo test` / MSBuild test suite.
    - **Surrounding Windows Features ($I_{\text{func}}$):** File open/save/export without `ERROR_SHARING_VIOLATION` lock leaks, MSIX packaging/registry/AppData persistence, shortcuts, tray/menu actions.
-   - **Windows UI & Visual Parity ($I_{\text{UI}}$):** FlaUI UIA3 automated UI flows + multi-DPI (`100%/150%`) layout checks + modal z-order & focus restoration + `real-world-qa` visual/temporal glitch checks where applicable.
+   - **Windows UI & Visual Parity ($I_{\text{UI}}$):** FlaUI UIA3 automated UI flows + multi-DPI (`100%/150%`) layout checks + modal z-order & focus restoration (plus Error Checker's opt-in temporal glitch checks for graphics/media apps).
    - **Lossless Output Quality ($I_{\text{qual}}$):** Bit-exact rendered frame/output hashes or strict lossless visual/audio/data parity.
    - **Statistical Repeat Count:** Run **≥ 4 baseline repeats** for `< 30s` evals (or ≥ 2 for slow suites) so `df ≥ 3` avoids `15.95×` noise-floor blowup.
 2. **Publish Per-Project Measured ROI Comparison Table & Modest vs. Ambitious Goals (Screen 2):**
@@ -74,9 +75,9 @@ All scripts & playbooks live inside Builder Suite (`OPT_DIR="$HOME/.gemini/confi
 ## 4. Phase 1–4 — DuoDiscover RL Loop, Repair Loop & Opt-In Assembly Tier
 
 1. **Standard DuoDiscover + Teamwork RL Search (Phases 1–3):**
-   - Execute full [core protocol](../teamwork-rl-optimize/SKILL.md) (co-discovered yardsticks, Eq. 1 fidelity testing, L1–L4 escalation, Keep-Gains-Fix-Regressions repair loop, live benchmark updates + `document-win` cards in the Visual Project Manager).
-2. **Opt-In Assembly / Low-Level Verification Pass *(ONLY if user explicitly enabled `assembly_addon` and approved extra tokens!)*:**
-   - Read [lean-arm64-equivalence.md](../teamwork-rl-optimize/references/lean-arm64-equivalence.md) and [macos-desktop-integration.md](../teamwork-rl-optimize/references/macos-desktop-integration.md) (§3 Windows/x86-64).
+   - Execute full [core protocol](../SKILL.md) (co-discovered yardsticks, Eq. 1 fidelity testing, L1–L4 escalation, Keep-Gains-Fix-Regressions repair loop, live benchmark updates + `document-win` cards in Builder Suite).
+2. **Opt-In Assembly / Low-Level Verification Pass *(Native compiled executables ONLY, if user explicitly enabled `assembly_addon` and approved extra tokens!)*:**
+   - Read [lean-arm64-equivalence.md](./lean-arm64-equivalence.md) and [macos-desktop-integration.md](./macos-desktop-integration.md) (§3 Windows/x86-64).
    - **On Windows ARM64:** Rewrite eligible pure-CPU Arm64 function → prove Lean 4 kernel equivalence → run `lean_asm_gate.py check-security` & `verify-proof --run-kernel` → build-time `.s` link (preserving Authenticode signing) → confirm speedup via `lean_asm_gate.py ab-benchmark --runs 11` (`gain > 2 × control_spread`).
    - **On Windows x86-64:** Optimize hot pure-CPU C/C++/Rust/AVX2 kernel → formally verify equivalence via **`alive-tv` (LLVM-IR Alive2)** and/or **Lean 4 `bv_decide`** → confirm speedup via `lean_asm_gate.py ab-benchmark --runs 11` (`gain > 2 × control_spread`).
 3. **Phase 4 Victory Auditor Gate:**

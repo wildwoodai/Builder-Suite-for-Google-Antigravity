@@ -83,4 +83,4 @@ node "$MQA" report --project "<dir>" --run "<runDir>"
 - [ ] Zero unhandled exceptions/panics, zero leaked secrets in stdout/stderr logs, and zero corrupted files/DB rows on retry or kill.
 - [ ] All API/CLI contracts in `feature-map.json` verified with raw response/stdout evidence and blind `ec-checker` agreement.
 - [ ] Applicable `everystate` TLA+/PBT concurrency, persistence, and security invariants verified (with `ec-state-auditor` in `Deep` mode).
-- [ ] All ready patches stored under `<runDir>/patches/` for owner YubiKey-signed commit; Builder Suite Side Pane updated via `bs_update_progress(done=true)` and `open_builder_suite`.
+- [ ] All ready patches stored under `<runDir>/patches/` for owner-approved / signed commit; Builder Suite Side Pane updated via `bs_update_progress(done=true)` and `open_builder_suite`.

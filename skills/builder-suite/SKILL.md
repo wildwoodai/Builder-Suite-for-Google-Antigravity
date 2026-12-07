@@ -12,7 +12,7 @@ description: >-
 
 # Builder Suite for Google Antigravity (`/builder-suite`)
 
-Use this skill as the unified entrypoint for building, optimizing, and QA-verifying any project across **macOS, Web, iOS, Windows, and Backend/CLI** using one cohesive native Antigravity MCP App (`builder-suite_suite`, styled in **Wildwood Design System v2027.4**).
+Use this skill as the unified entrypoint for building, optimizing, and QA-verifying any project across **macOS, Windows, Linux, Web, iOS/Mobile, and Backend/API/CLI** using one cohesive native Antigravity MCP App (`builder-suite_suite`, styled in **Wildwood Design System v2027.4**). Everything works uniformly across both desktop and web apps (with native-binary-only add-ons such as the opt-in assembly optimizer automatically restricted to compiled executables).
 
 > **Canonical Tool Order (Always Preserved):**
 > 1. **Feature Builder** *(6-gate requirement building & live visual/runtime verification)*
@@ -61,7 +61,7 @@ Once the user confirms their tool selection, execute ONLY the enabled stages in 
 - **Scope Handoff Contract:** Record all modified files via `touchedFiles` on `fb_add_requirement` / `fb_update_requirement`. When all 6 gates (`G1–G6`) pass, automatically pass those `touchedFiles`, `protectedAreas`, and baseline screenshots forward to Stage 2 and/or Stage 3!
 
 ### Stage 2 · Optimizer *(if enabled)*
-- Load the [`optimizer`](../optimizer/SKILL.md) skill and the matching platform playbook (`platform-macos.md`, `platform-windows.md`, `platform-ios.md`, `platform-web.md`).
+- Load the [`optimizer`](../optimizer/SKILL.md) skill and the matching platform playbook (`platform-macos.md`, `platform-windows.md`, `platform-ios.md`, `platform-web.md`, or `platform-backend.md`). *(Skip executable-only assembly add-ons on pure web JS/TS targets.)*
 - **Mandatory Phase 00A → Phase 00B Research Gate (BEFORE proposing targets):**
   - **Phase 00A (Full Scoped Codebase Study):**
     - If `optimizerScope === "task-area"`: thoroughly map Feature Builder's `touchedFiles` / affected component area (or `customFocusArea`) plus direct callers as the discovery focus and `--allowlist` scope. Still verify surrounding features ($I_{\text{func}}$), UI ($I_{\text{UI}}$), and lossless quality ($I_{\text{qual}}$) across the app so nothing outside the task regresses.

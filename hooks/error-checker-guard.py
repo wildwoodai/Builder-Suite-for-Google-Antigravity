@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""Opt-in Antigravity PreToolUse & Stop guard hook for master-qa-loop.
+"""Opt-in Antigravity PreToolUse & Stop guard hook for Builder Suite Error Checker.
 
-Zero external dependencies (Python 3 stdlib only).
+Zero external dependencies (Python 3 stdlib only, works on macOS, Windows, and Linux).
 Conforms to Antigravity hooks.json camelCase stdin/stdout JSON contract:
   - PreToolUse: blocks direct agent writes to locked `.qa/master-qa-loop/*`,
     `.qa/master-qa-loop/.active-run`, `VERIFICATION.md`, `MANIFEST.sha256`,
     `<runDir>/ledger.jsonl`, `<runDir>/locked/*`, `<runDir>/.stop-hook-count`,
     gate/driver/detector/dashboard scripts, MCP App bundle/launcher/config
-    (`mcp-app/dist/*`, `mcp_config.json`, `bin/mqa-mcp-server`, both project-local
+    (`mcp-app/dist/*`, `mcp_config.json`, `bin/run-server`, both project-local
     and installed plugin root), and inner-loop `git commit`/`tag`/`rebase`/`cherry-pick`
     or signing-bypass commands while an active run marker is present.
   - Stop: prevents premature exit while an active run has not recorded a
@@ -45,12 +45,12 @@ ALWAYS_LOCKED_FILES = {
     "verification.md",
     "formal/verification.md",
     "scripts/mqa.mjs",
-    "scripts/install-antigravity-plugin.mjs",
+    "engines/error-checker/scripts/mqa.mjs",
+    "scripts/install-plugin.mjs",
     "manifest.sha256",
+    "engines/error-checker/manifest.sha256",
     "mcp_config.json",
-    "bin/mqa-mcp-server",
-    "antigravity-plugin/mcp_config.json",
-    "antigravity-plugin/bin/mqa-mcp-server",
+    "bin/run-server",
 }
 
 ALWAYS_LOCKED_PREFIXES = (
@@ -59,6 +59,7 @@ ALWAYS_LOCKED_PREFIXES = (
     "scripts/detectors/",
     "scripts/drivers/",
     "scripts/dashboard/",
+    "engines/error-checker/scripts/",
     "hooks/",
     "mcp-app/dist/",
 )
@@ -167,7 +168,7 @@ def is_locked_target(target_path: str, project_root: Path, marker: dict[str, Any
     rel_lower = rel.lower()
 
     if rel_lower in ALWAYS_LOCKED_FILES:
-        return f"Locked judging file cannot be edited during an active master-qa-loop run: {rel}"
+        return f"Locked judging file cannot be edited during an active Error Checker run: {rel}"
     for pref in ALWAYS_LOCKED_PREFIXES:
         if rel_lower.startswith(pref):
             return f"Locked gate/skill path cannot be edited during an active run: {rel}"
@@ -189,14 +190,14 @@ def is_locked_target(target_path: str, project_root: Path, marker: dict[str, Any
             abs_target = None
         if abs_target is not None:
             for plug_root in derived_plugin_roots():
-                for protected_sub in ("scripts", "hooks", "bin"):
+                for protected_sub in ("scripts", "engines/error-checker/scripts", "hooks", "bin"):
                     sub_dir = plug_root / protected_sub
                     if sub_dir.exists() and _is_under(abs_target, sub_dir):
                         return f"Plugin {protected_sub} under {plug_root.name}/{protected_sub} are read-only during runs: {target_path}"
                 mcp_dist_dir = plug_root / "mcp-app" / "dist"
                 if mcp_dist_dir.exists() and _is_under(abs_target, mcp_dist_dir):
                     return f"Plugin MCP App bundle under {plug_root.name}/mcp-app/dist is read-only during runs: {target_path}"
-                for protected_file in ("MANIFEST.sha256", "plugin.json", "hooks.json", "mcp_config.json"):
+                for protected_file in ("MANIFEST.sha256", "engines/error-checker/MANIFEST.sha256", "plugin.json", "hooks.json", "mcp_config.json"):
                     pf = (plug_root / protected_file).resolve()
                     if abs_target == pf:
                         return f"Plugin file {protected_file} is read-only during runs: {target_path}"
@@ -292,11 +293,11 @@ def contains_forbidden_git_mutation(cmd: str) -> bool:
             continue
 
         exe = Path(tokens[idx]).name.lower()
-        if exe in ("sh", "bash", "zsh", "dash") and idx + 2 < len(tokens) and tokens[idx + 1] in ("-c", "-lc"):
+        if exe in ("sh", "bash", "zsh", "dash", "pwsh", "powershell", "powershell.exe", "cmd", "cmd.exe") and idx + 2 < len(tokens) and tokens[idx + 1].lower() in ("-c", "-lc", "/c", "-command"):
             if contains_forbidden_git_mutation(tokens[idx + 2]):
                 return True
             continue
-        if exe != "git":
+        if exe not in ("git", "git.exe"):
             continue
 
         # Walk global git options (including option-with-value flags like -C <dir>, -c k=v, --git-dir <dir>)
@@ -373,21 +374,25 @@ def shell_locked_tokens(marker: dict[str, Any]) -> list[str]:
         "scripts/drivers/",
         "scripts/dashboard/",
         "scripts/mqa.mjs",
-        "scripts/install-antigravity-plugin.mjs",
-        "hooks/mqa-guard-hook.py",
+        "engines/error-checker/scripts/",
+        "engines/error-checker/manifest.sha256",
+        "scripts/install-plugin.mjs",
+        "hooks/error-checker-guard.py",
         "mcp-app/dist/",
         "mcp_config.json",
-        "bin/mqa-mcp-server",
+        "bin/run-server",
     ]
     for plug_root in derived_plugin_roots():
         pr = plug_root.as_posix().lower()
         tokens.extend(
             [
                 f"{pr}/scripts",
+                f"{pr}/engines/error-checker/scripts",
                 f"{pr}/hooks",
                 f"{pr}/bin",
                 f"{pr}/mcp-app/dist",
                 f"{pr}/manifest.sha256",
+                f"{pr}/engines/error-checker/manifest.sha256",
                 f"{pr}/hooks.json",
                 f"{pr}/plugin.json",
                 f"{pr}/mcp_config.json",
@@ -430,7 +435,7 @@ def check_pre_tool_use(payload: dict[str, Any], project_root: Path, marker: dict
         # Optional information firewall for blind verifiers
         role = str(marker.get("role") or "").lower()
         target = str(args.get("Path") or args.get("path") or "")
-        if role in ("checker", "mqa-checker", "patch-reviewer", "mqa-patch-reviewer"):
+        if role in ("checker", "ec-checker", "mqa-checker", "patch-reviewer", "ec-patch-reviewer", "mqa-patch-reviewer"):
             rel = normalize_rel(target, project_root).lower()
             if "/fixer-notes/" in f"/{rel}":
                 violation = f"Blind verifier role ({role}) cannot read fixer notes: {rel}"
@@ -439,7 +444,7 @@ def check_pre_tool_use(payload: dict[str, Any], project_root: Path, marker: dict
         cmd = str(args.get("CommandLine") or args.get("command") or "")
         if contains_forbidden_git_mutation(cmd):
             violation = (
-                "Autonomous master-qa-loop runs must never run git commit/tag/rebase/cherry-pick or disable commit signing; "
+                "Autonomous Error Checker runs must never run git commit/tag/rebase/cherry-pick or disable commit signing; "
                 "export .patch files for owner review instead."
             )
         elif not is_clean_mqa_cli_invocation(cmd) and SHELL_WRITE_HINTS_RE.search(cmd):
@@ -511,7 +516,7 @@ def check_stop(payload: dict[str, Any], project_root: Path, marker: dict[str, An
         return {}
 
     reason = (
-        "Active master-qa-loop run has not recorded a terminal gate verdict "
+        "Active Error Checker run has not recorded a terminal gate verdict "
         "(CLEAN, NEEDS_YOU, OUT_OF_BUDGET, STALLED, OSCILLATION, or check report). "
         "Run `mqa check` / `mqa loop-status` and record the gate outcome before stopping."
     )
@@ -532,7 +537,7 @@ def check_stop(payload: dict[str, Any], project_root: Path, marker: dict[str, An
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="master-qa-loop Antigravity lifecycle guard hook")
+    ap = argparse.ArgumentParser(description="Builder Suite Error Checker Antigravity lifecycle guard hook")
     ap.add_argument("--mode", choices=["observe", "enforce"], default="observe", help="observe (log only) or enforce (block)")
     ap.add_argument("--max-stop-blocks", type=int, default=3, help="Max consecutive Stop continuations before allowing exit")
     args = ap.parse_args()

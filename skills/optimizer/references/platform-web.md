@@ -18,6 +18,7 @@ Specialized web application optimization playbook for Builder Suite **2. Optimiz
 > 2. **Mandatory Phase 00A/00B Deep Codebase Survey + Deep External Research FIRST:** Study the entire scoped web codebase, then conduct deep external research (`search_web` + web.dev/framework/bundler/DB/cloud docs & benchmarks) and run `dd_campaign.py record-research` BEFORE `record-discovery`.
 > 3. **Lossless Visual, Media & Output Quality by Default:** Never silently degrade image/video compression quality (WebP/AVIF lossy drops), remove visual polish/animations, strip accessibility (`aria-*`), or drop features to boost Lighthouse/LCP without explicit user opt-in.
 > 4. **Zero Web UI, Responsive & Runtime Regressions:** Desktop (`1440×900`) and mobile (`390×844`) layouts, interactive flows, auth/cookies, SSR hydration, a11y landmarks, and zero new console/network errors must remain 100% intact.
+> 5. **No Native Assembly Tier on Pure Web Targets:** Skip `lean_asm_gate.py` / `--assembly-addon` on web JS/TS/SPA/PWA apps (the assembly optimizer applies strictly to compiled native executables/kernels).
 
 ---
 

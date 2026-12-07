@@ -1,5 +1,5 @@
 {
-  "mqa-protect-judging-files": {
+  "ec-protect-judging-files": {
     "enabled": false,
     "PreToolUse": [
       {
@@ -7,19 +7,19 @@
         "hooks": [
           {
             "type": "command",
-            "command": "/usr/bin/python3 ./hooks/mqa-guard-hook.py --mode observe",
+            "command": "python3 ./hooks/error-checker-guard.py --mode observe",
             "timeout": 10
           }
         ]
       }
     ]
   },
-  "mqa-stop-gate": {
+  "ec-stop-gate": {
     "enabled": false,
     "Stop": [
       {
         "type": "command",
-        "command": "/usr/bin/python3 ./hooks/mqa-guard-hook.py --mode observe --max-stop-blocks 3",
+        "command": "python3 ./hooks/error-checker-guard.py --mode observe --max-stop-blocks 3",
         "timeout": 15
       }
     ]

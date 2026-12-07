@@ -175,7 +175,7 @@ export function renderSetupProjectScreen(
           <label class="mf-label" for="bs-folder-input">Local Project Folder</label>
           <div class="mf-input-row">
             <button type="button" class="mf-btn mf-btn-frosted" id="btn-pick-folder" ${draft.pickingFolder ? "disabled" : ""}>
-              ${ICONS.folder} ${draft.pickingFolder ? "Opening Finder…" : "Pick Folder…"}
+              ${ICONS.folder} ${draft.pickingFolder ? "Opening Folder Picker…" : "Pick Folder…"}
             </button>
             <input type="text" class="mf-input" id="bs-folder-input" placeholder="/path/to/your/project" value="${esc(draft.folderInput)}" />
             <button type="button" class="mf-btn mf-btn-primary" id="btn-scan-folder" ${draft.detecting ? "disabled" : ""}>

@@ -26,8 +26,8 @@ Before running any research query or listing a single target, study the **entire
 
 | Category (`category`) | What to Scan For | Concrete Examples |
 |---|---|---|
-| **`codebase`** *(Always included)* | Compute hot paths, render/playback loops, startup/load time, latency, throughput, memory allocations, DB queries/indexes, bundle/binary size, lock contention | Video playback FPS; file-open-to-playback-ready latency; SQL query p95; parser throughput; cold start ms; bundle KB |
-| **`internal-resource`** | Expensive local compute & hardware resources: RAM/VRAM spikes, GPU/Metal/CUDA utilization, disk I/O thrashing, CPU/battery/thermal burn, redundant background threads/caches | Peak VRAM MB during 4K decode; CPU wattage/utilization during idle/playback; disk read amplification; worker pool idle memory |
+| **`codebase`** *(Always included)* | Compute hot paths, startup/load time, latency, throughput, memory allocations, DB queries/indexes, bundle/binary size, lock contention, render loops | API/SQL query p95; Web LCP/INP & bundle KB; cold start ms; parser/job throughput; UI frame pacing or video FPS |
+| **`internal-resource`** | Expensive local compute & hardware resources: RAM/heap/VRAM spikes, CPU/GPU/battery/thermal burn, disk I/O thrashing, redundant background threads/caches | Peak heap/RAM MB; CPU/wattage under load; DB connection saturation; disk read amplification; worker pool idle memory |
 | **`external-provider`** | Paid external services & metered usage: LLM/AI API token spend, redundant external API calls, uncached cloud DB/storage/egress queries, polling loops, excessive retries, cloud GPU/compute hours | Paid LLM/transcription API \$ per 100 jobs; redundant cloud DB reads/sec; S3/GCS egress MB per session; paid third-party webhook/geocoding calls |
 
 *(In `entire-app` scope, `record-research` requires ALL 3 lenses to be explicitly audited and listed in `lenses_covered` — if a lens has no opportunities, e.g., an offline app with zero paid APIs, record that confirmation explicitly in `lens_notes` rather than silently skipping it.)*
@@ -52,7 +52,7 @@ Before running any research query or listing a single target, study the **entire
    OPT_CLI="$HOME/.gemini/config/plugins/builder-suite/engines/optimizer/dd_campaign.py"
    python3 "$OPT_CLI" record-research \
      --campaign-dir "$CAMPAIGN_DIR" \
-     --platform <core|macos|windows|ios|web> \
+     --platform <backend|web|macos|windows|ios|linux|core> \
      --scope <entire-app|task-area> \
      --codebase-survey @/path/to/survey.json \
      --research-findings @/path/to/findings.json \
@@ -65,9 +65,10 @@ Before running any research query or listing a single target, study the **entire
 - **NEVER list an item without linking it to Phase 00B research:** Every item passed to `record-discovery` MUST include `researched_mechanisms` (≥ 1 concrete lossless technique discovered in Phase 00B) and `research_refs` (≥ 1 valid finding ID from `research_dossier.json`).
 - Skip vague hygiene items ("cleaner code", "better readability", "general refactoring") unless they directly move a measurable benchmark.
 - Every listed item MUST include a **brief, plain-English explanation of what will be benchmarked** (exact metric, unit, direction, workload/fixture, and how it is measured):
-  - *Example (desktop video app):*
-    1. **Video Playback FPS** (`codebase`) — *Benchmarked on:* median sustained FPS and 1% low frame-pacing jitter playing canonical 4K/60 test clips under strict bit-exact / lossless visual frame parity.
-    2. **File-Open to Playback-Ready Time** (`internal-resource`) — *Benchmarked on:* elapsed milliseconds from file-open trigger to first decoded playable frame rendered on cold & warm cache.
+  - *Examples across app types:*
+    1. **Web / SaaS — Largest Contentful Paint & Bundle Size** (`codebase`) — *Benchmarked on:* median LCP (`ms`) and gzipped main-bundle `KB` on built production preview under identical visual/DOM parity.
+    2. **Backend / API — Order Search p95 Latency** (`codebase`) — *Benchmarked on:* p95 SQL + JSON response latency (`ms`) on a realistic 500k-row fixture asserting byte-identical query results.
+    3. **Desktop / Native — Cold Launch & Document Open Latency** (`internal-resource`) — *Benchmarked on:* elapsed milliseconds from process launch / document open to interactive window ready, with identical UI & file fidelity.
 
 ---
 
@@ -124,9 +125,9 @@ python3 "$OPT_CLI" estimate-budget \
 ## 5. Strict Zero-Output-Quality-Degradation Policy (Lossless by Default)
 
 - **Default Rule = ALWAYS NO** to any optimization that degrades output quality — visual fidelity, rendered frames, color/HDR accuracy, audio quality, model/LLM output quality, compression quality, or numerical precision.
-- For example, when optimizing video playback FPS on a desktop video editor:
-  - **ALLOWED:** Zero-copy GPU texture uploads, better decode queue pipelining, hardware decoder reuse, reduced mutex contention, smarter frame prefetching, SIMD/memory-layout optimizations that produce **identical visual output**.
-  - **STRICTLY FORBIDDEN (unless explicitly approved by the user):** Dropping frames, lowering decode resolution/bitrate, disabling HDR/tone-mapping/anti-aliasing, aggressive chroma subsampling, or loosening visual quality tolerances.
+- For example, whether optimizing a web app, backend service, or desktop app:
+  - **ALLOWED:** Better algorithms, query indexing/batching, caching with exact invalidation, zero-copy memory/texture reuse, reduced lock contention, SIMD/compiler tuning, and code-splitting that produce **identical visual, functional, and data output**.
+  - **STRICTLY FORBIDDEN (unless explicitly approved by the user):** Lossy image/media downscaling, dropping frames, skipping validation/a11y/error guards, loosening numerical tolerances, or returning approximate results.
 - During the Phase 00 selection prompt, **flag any discovered item where `may_affect_output_quality=true`** and state:
   > *"By default, all optimizations will be strictly lossless (zero degradation to visual, audio, numerical, or exported output quality). Would you like to keep lossless quality strictly enforced (Recommended), or are you open to any controlled quality trade-offs on specific items?"*
 - Only pass `--allow-quality-degradation` to `dd_campaign.py init` if the user explicitly opts in; otherwise `allow_quality_degradation=false` is frozen in `contract.json` and machine-enforced by `record-eval`, `fidelity-test`, `cleanroom-audit`, `select-best`, and `victory-check`.
@@ -149,7 +150,7 @@ open_builder_suite({
 
 - **5-Subview Workflow, Deep Research Dossier & Two-Way Thread Messaging:**
   - **Targets (`subview: "targets"`):** Displays the **Phase 00A/00B Deep Codebase Survey & Research Dossier** (files scanned, subsystems mapped, dependencies audited, expandable researched techniques with cited URLs, and rejected ideas) right above the selectable benchmarkable targets (each showing its linked researched mechanisms). Zero budget slider clutter; user checks which targets to benchmark and clicks **`Run Baselines & Forecast ROI →`**, saving `benchmark_scope.json` and messaging the active thread directly!
-  - **ROI & Goals (`subview: "roi"`):** Streams live **`Running Untouched 4× Clean-Room Baselines…`** progress, then renders the **Measured Baselines & Expected Lossless ROI Table** + Modest vs. Ambitious Goal cards + optional Assembly-Level Optimization Explainer (macOS/Windows only, OFF by default).
+  - **ROI & Goals (`subview: "roi"`):** Streams live **`Running Untouched 4× Clean-Room Baselines…`** progress, then renders the **Measured Baselines & Expected Lossless ROI Table** + Modest vs. Ambitious Goal cards + optional Assembly-Level Optimization Explainer (compiled native executables only — never web JS/TS — OFF by default).
   - **Budget Tuning (`subview: "budget"`):** Optional fine-tuning of per-target `0.25h` Time Budgets, `1–8` Neon Worker counts, Hard Caps (`Max Wall-Clock Hours`, `Max Weekly Ultra Quota %`), and lossless quality policy.
   - **Live Benchmarks (`subview: "benchmarks"`):** Active Goal Progress Banner, KPI cards, clean-room SVG trajectory chart, Co-Discovered Yardsticks (`Eq. 1 Kendall's τ`), Bandit Directives, and the Regression-Repair Loop tracker.
   - **Wins & Thread (`subview: "wins"`):** Live Thread Steering box (persists directly to `MEMORY.md` AND calls `app.sendMessage()`), documented lossless optimization cards (`dd_campaign.py document-win`), and confirmed `LESSONS.md`.

@@ -43,6 +43,36 @@ export function utcNow() {
   return new Date().toISOString().replace(/\.\d{3}Z$/, "Z");
 }
 
+let cachedPythonCmd = null;
+function resolvePythonCommand() {
+  if (cachedPythonCmd) return cachedPythonCmd;
+  const candidates =
+    process.platform === "win32"
+      ? [
+          { bin: "python", prefix: [] },
+          { bin: "py", prefix: ["-3"] },
+          { bin: "python3", prefix: [] },
+        ]
+      : [
+          { bin: "python3", prefix: [] },
+          { bin: "python", prefix: [] },
+        ];
+  for (const cand of candidates) {
+    try {
+      execFileSync(cand.bin, [...cand.prefix, "--version"], {
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+        timeout: 3000,
+      });
+      cachedPythonCmd = cand;
+      return cand;
+    } catch {
+      // try next candidate
+    }
+  }
+  return candidates[0];
+}
+
 function readJson(filePath, fallback = null) {
   try {
     if (!fs.existsSync(filePath)) return fallback;
@@ -1099,7 +1129,8 @@ export class BuilderSuiteManager {
     }
 
     try {
-      const out = execFileSync("python3", [this.optPmServerPy, "--campaign-dir", campaignDir, "--dump-state"], {
+      const py = resolvePythonCommand();
+      const out = execFileSync(py.bin, [...py.prefix, this.optPmServerPy, "--campaign-dir", campaignDir, "--dump-state"], {
         encoding: "utf8",
         env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1" },
         maxBuffer: 8 * 1024 * 1024,
@@ -1775,7 +1806,7 @@ export class BuilderSuiteManager {
     }
     if (isDone) {
       recommendedNextSteps.push(
-        "When you're happy with the changes, commit them in your terminal with your YubiKey (Builder Suite never runs autonomous git commits)."
+        "When you're happy with the changes, commit them in your terminal using your configured git/signing setup (Builder Suite never runs autonomous git commits)."
       );
     } else if (!isActivelyRunning) {
       recommendedNextSteps.push("Ask Gemini in your chat thread to continue or finish the remaining verification checks.");
@@ -2036,8 +2067,9 @@ export class BuilderSuiteManager {
     fs.mkdirSync(path.join(dummyRepo, "Sources", "Engine"), { recursive: true });
     fs.writeFileSync(path.join(dummyRepo, "Sources", "Engine", "RenderLoop.swift"), "// baseline\n", "utf8");
 
+    const py = resolvePythonCommand();
     const runDd = (args) =>
-      execFileSync("python3", [this.optDdCampaignPy, ...args], {
+      execFileSync(py.bin, [...py.prefix, this.optDdCampaignPy, ...args], {
         encoding: "utf8",
         env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1" },
       });

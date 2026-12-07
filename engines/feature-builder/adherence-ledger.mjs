@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 /**
  * adherence-ledger.mjs
- * Zero-dependency Project-Manager benchmark ledger, exit-code gate, and
- * Flowbite PM dashboard launcher for the `task-adherence` skill.
+ * Zero-dependency Project-Manager benchmark ledger and 6-gate evaluator
+ * for Builder Suite → 1. Feature Builder (Web, Desktop, Mobile, Backend/CLI).
  */
 
 import fs from 'node:fs';
@@ -792,25 +792,25 @@ export function evaluateGates(rawLedger) {
   });
   blockers.push(...g4Blockers);
 
-  // G5: Unintended UI drift audit
+  // G5: Unintended UI or Output-Contract drift audit
   const g5Blockers = [];
   const uiDrifts = (ledger.regressions || []).filter((r) => r.kind === 'ui-drift');
   if (uiDrifts.length === 0) {
     g5Blockers.push(
-      'G5 [UI Drift]: No unintended UI drift regression check recorded (run record-regression --kind ui-drift).'
+      'G5 [UI / Output Drift]: No unintended UI or output-contract drift check recorded (run fb_record_regression / record-regression with kind="ui-drift").'
     );
   } else {
     for (const d of uiDrifts) {
       if (d.status !== 'PASS') {
-        g5Blockers.push(`G5 [UI Drift]: "${d.area}" is ${d.status} — ${d.evidence}`);
+        g5Blockers.push(`G5 [UI / Output Drift]: "${d.area}" is ${d.status} — ${d.evidence}`);
       }
     }
   }
   gates.push({
     id: 'G5',
-    name: 'Zero UI Drift',
+    name: 'Zero UI / Output Drift',
     passed: g5Blockers.length === 0,
-    detail: g5Blockers[0] || `${uiDrifts.length} UI-drift audit(s) PASS`,
+    detail: g5Blockers[0] || `${uiDrifts.length} drift audit(s) PASS`,
   });
   blockers.push(...g5Blockers);
 
@@ -1057,8 +1057,8 @@ async function runSelfTest() {
     assert(!g.passed && g.blockers.length >= 5, 'fresh ledger must fail gate');
 
     recordBaseline(ledgerPath, {
-      ui: 'Toolstrip box is 74pt tall with dead vertical padding',
-      functionality: 'Play/Pause, zoom, scopes, and tabs work',
+      ui: 'Header toolbar is 74px tall with dead vertical padding',
+      functionality: 'Search, filters, navigation, and tabs work',
       screenshots: [beforeShot],
       protectedAreas: ['Left sidebar', 'bottom dock'],
     });
@@ -1067,8 +1067,8 @@ async function runSelfTest() {
       priority: 'high',
       category: 'Layout',
       quote: 'Make top menu box tightly hug the buttons',
-      criteria: 'Box <= 34pt tall around 24pt buttons',
-      verify: 'Capture live Pro Mode screenshot and measure box height in pt',
+      criteria: 'Box <= 36px tall around 24px buttons',
+      verify: 'Capture live header screenshot and measure box height',
       beforeScreenshots: [beforeShot],
     });
 
@@ -1096,7 +1096,7 @@ async function runSelfTest() {
     recordCheck(ledgerPath, {
       id: 'REQ-01',
       status: 'FAIL',
-      evidence: 'Captured live Pro Mode PNG; box still rendered 74pt tall due to image intrinsic height.',
+      evidence: 'Captured live header PNG; box still rendered 74px tall due to wrapper padding.',
     });
     g = evaluateGates(loadLedger(ledgerPath));
     assert(!g.passed && g.blockers.some((b) => b.includes('REQ-01')), 'FAIL req must fail gate');
@@ -1112,7 +1112,7 @@ async function runSelfTest() {
     g = evaluateGates(loadLedger(ledgerPath));
     assert(
       !g.passed &&
-        g.blockers.some((b) => b.includes('G5 [UI Drift]')) &&
+        g.blockers.some((b) => b.includes('G5 [UI / Output Drift]')) &&
         g.blockers.some((b) => b.includes('G6 [Feature Regression]')),
       'missing regression checks must fail gate'
     );
@@ -1167,7 +1167,7 @@ async function runSelfTest() {
 }
 
 function printHelp() {
-  console.log(`adherence-ledger.mjs — Project-Manager Benchmark Gate for task-adherence plugin
+  console.log(`adherence-ledger.mjs — Project-Manager Benchmark Gate for Builder Suite Feature Builder
 
 Commands:
   init               --file <json> --title <str> --target <str>

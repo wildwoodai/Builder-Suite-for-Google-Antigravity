@@ -28803,31 +28803,31 @@ var PLATFORMS = [
     id: "macos",
     label: "macOS Desktop",
     shortLabel: "macOS",
-    desc: "AppKit, SwiftUI macOS, Metal, .NET/Uno/Avalonia macOS, Electron/Tauri"
+    desc: "AppKit, SwiftUI macOS, .NET/Uno/Avalonia, Electron/Tauri, native"
   },
   {
     id: "web",
     label: "Web App",
     shortLabel: "Web",
-    desc: "React, Next.js, Vue, Svelte, SPA, PWA, Cloudflare Workers"
+    desc: "React, Next.js, Vue, Svelte, SPA, PWA, full-stack & edge apps"
   },
   {
     id: "ios",
     label: "iOS / iPadOS",
     shortLabel: "iOS",
-    desc: "SwiftUI iOS, UIKit, Xcode Simulator, Expo / React Native"
+    desc: "SwiftUI, UIKit, Xcode Simulator, React Native / Expo, Flutter"
   },
   {
     id: "windows",
     label: "Windows Desktop",
     shortLabel: "Windows",
-    desc: "WinUI 3, WPF, WinForms, Win32/C++, Electron/Tauri Windows"
+    desc: "WinUI 3, WPF, WinForms, Win32/C++, .NET, Electron/Tauri Windows"
   },
   {
     id: "backend",
-    label: "Backend / CLI / Kernels",
+    label: "Backend / CLI / Linux",
     shortLabel: "Backend",
-    desc: "APIs, libraries, Rust/C++/Python/Go services, CLIs, GPU kernels"
+    desc: "APIs, services, CLIs, libraries, Linux apps, Rust/Python/Go/Java/C++"
   }
 ];
 var VALID_PLATFORM_IDS = new Set(PLATFORMS.map((p2) => p2.id));
@@ -29058,8 +29058,8 @@ ${infoPlistText}`;
         scores.windows += 34;
         reasons.push("Cross-platform .NET desktop project (targeting Windows on this host)");
       } else {
-        scores.macos += 18;
-        scores.windows += 18;
+        scores.backend += 34;
+        reasons.push("Cross-platform .NET desktop project (targeting Linux on this host)");
       }
       if (hasWinTfm) {
         scores.windows += 14;
@@ -29096,13 +29096,15 @@ ${infoPlistText}`;
     if (hasDep("electron") || hasDep("electron-builder") || hasDep("electron-vite")) {
       frameworks.add("Electron");
       if (process.platform === "win32") scores.windows += 36;
-      else scores.macos += 36;
+      else if (process.platform === "darwin") scores.macos += 36;
+      else scores.backend += 36;
       reasons.push("Detected Electron desktop application in package.json");
     }
     if (hasDep("@tauri-apps/api") || hasDep("@tauri-apps/cli") || names.has("src-tauri")) {
       frameworks.add("Tauri");
       if (process.platform === "win32") scores.windows += 36;
-      else scores.macos += 36;
+      else if (process.platform === "darwin") scores.macos += 36;
+      else scores.backend += 36;
       reasons.push("Detected Tauri desktop application");
     }
     if (hasDep("react-native") || hasDep("expo")) {
@@ -29175,12 +29177,17 @@ ${infoPlistText}`;
   }
   if (names.has("cargo.toml")) {
     frameworks.add("Rust");
-    if (/tauri|eframe|egui|iced|cocoa|objc2/i.test(cargoToml)) {
-      scores.macos += 28;
-      reasons.push("Detected Rust desktop UI crate in Cargo.toml");
+    if (/cocoa|objc2/i.test(cargoToml)) {
+      scores.macos += 32;
+      reasons.push("Detected Rust macOS UI crate in Cargo.toml");
     } else if (/windows-rs|winapi|windows\s*=/i.test(cargoToml)) {
-      scores.windows += 28;
+      scores.windows += 32;
       reasons.push("Detected Rust Windows API crate in Cargo.toml");
+    } else if (/tauri|eframe|egui|iced|gtk/i.test(cargoToml)) {
+      if (process.platform === "win32") scores.windows += 28;
+      else if (process.platform === "darwin") scores.macos += 28;
+      else scores.backend += 28;
+      reasons.push("Detected cross-platform Rust desktop UI crate in Cargo.toml");
     } else {
       scores.backend += 32;
       reasons.push("Detected Rust project (Cargo.toml)");
@@ -29199,6 +29206,26 @@ ${infoPlistText}`;
     frameworks.add("Go");
     scores.backend += 30;
     reasons.push("Detected Go module (go.mod)");
+  }
+  if (names.has("pom.xml") || names.has("build.gradle") || names.has("build.gradle.kts")) {
+    frameworks.add(names.has("build.gradle.kts") ? "Kotlin / Gradle" : "Java / JVM");
+    scores.backend += 26;
+    reasons.push("Detected Java / Kotlin Gradle or Maven project");
+  }
+  if (names.has("gemfile")) {
+    frameworks.add("Ruby");
+    scores.backend += 24;
+    reasons.push("Detected Ruby project (Gemfile)");
+  }
+  if (names.has("composer.json")) {
+    frameworks.add("PHP");
+    scores.backend += 24;
+    reasons.push("Detected PHP project (composer.json)");
+  }
+  if (names.has("mix.exs")) {
+    frameworks.add("Elixir");
+    scores.backend += 26;
+    reasons.push("Detected Elixir project (mix.exs)");
   }
   if (names.has("cmakelists.txt")) {
     frameworks.add("C / C++");
@@ -29583,6 +29610,31 @@ var MAX_SCREENSHOT_BYTES = 8 * 1024 * 1024;
 var MAX_TEXT_PREVIEW_BYTES = 256 * 1024;
 function utcNow() {
   return (/* @__PURE__ */ new Date()).toISOString().replace(/\.\d{3}Z$/, "Z");
+}
+var cachedPythonCmd = null;
+function resolvePythonCommand() {
+  if (cachedPythonCmd) return cachedPythonCmd;
+  const candidates = process.platform === "win32" ? [
+    { bin: "python", prefix: [] },
+    { bin: "py", prefix: ["-3"] },
+    { bin: "python3", prefix: [] }
+  ] : [
+    { bin: "python3", prefix: [] },
+    { bin: "python", prefix: [] }
+  ];
+  for (const cand of candidates) {
+    try {
+      execFileSync2(cand.bin, [...cand.prefix, "--version"], {
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+        timeout: 3e3
+      });
+      cachedPythonCmd = cand;
+      return cand;
+    } catch {
+    }
+  }
+  return candidates[0];
 }
 function readJson(filePath, fallback = null) {
   try {
@@ -30496,7 +30548,8 @@ var BuilderSuiteManager = class {
       };
     }
     try {
-      const out = execFileSync2("python3", [this.optPmServerPy, "--campaign-dir", campaignDir, "--dump-state"], {
+      const py = resolvePythonCommand();
+      const out = execFileSync2(py.bin, [...py.prefix, this.optPmServerPy, "--campaign-dir", campaignDir, "--dump-state"], {
         encoding: "utf8",
         env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1" },
         maxBuffer: 8 * 1024 * 1024,
@@ -31132,7 +31185,7 @@ var BuilderSuiteManager = class {
     }
     if (isDone) {
       recommendedNextSteps.push(
-        "When you're happy with the changes, commit them in your terminal with your YubiKey (Builder Suite never runs autonomous git commits)."
+        "When you're happy with the changes, commit them in your terminal using your configured git/signing setup (Builder Suite never runs autonomous git commits)."
       );
     } else if (!isActivelyRunning) {
       recommendedNextSteps.push("Ask Gemini in your chat thread to continue or finish the remaining verification checks.");
@@ -31375,7 +31428,8 @@ var BuilderSuiteManager = class {
     const dummyRepo = path2.join(this.dataDir, "demo", "kestrel-studio-repo");
     fs2.mkdirSync(path2.join(dummyRepo, "Sources", "Engine"), { recursive: true });
     fs2.writeFileSync(path2.join(dummyRepo, "Sources", "Engine", "RenderLoop.swift"), "// baseline\n", "utf8");
-    const runDd = (args) => execFileSync2("python3", [this.optDdCampaignPy, ...args], {
+    const py = resolvePythonCommand();
+    const runDd = (args) => execFileSync2(py.bin, [...py.prefix, this.optDdCampaignPy, ...args], {
       encoding: "utf8",
       env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1" }
     });

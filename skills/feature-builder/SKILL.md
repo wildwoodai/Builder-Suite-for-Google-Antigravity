@@ -2,16 +2,17 @@
 name: feature-builder
 description: >-
   Stage 1 of Builder Suite: enforces strict 6-gate Project-Manager task
-  adherence so every single detail of a user's request is built, visually and
-  behaviorally verified live in the running app or website, and proven free of
-  unintended UI drift or broken features inside the Builder Suite Side Pane.
+  adherence across any app type (Web, macOS, Windows, Linux, iOS/Mobile, and
+  Backend/API/CLI) so every detail of a user's request is built, verified live
+  at runtime, and proven free of unintended UI/output drift or broken features
+  inside the Builder Suite Side Pane.
 ---
 
 # 1. Feature Builder (`feature-builder`)
 
-Treat every user request as a **scored acceptance benchmark** where **100% of requested items** must be proven complete on the real running app or website, with **zero unintended UI drift** and **zero broken existing features**, tracked live inside **Builder Suite → 1. Feature Builder** (`builder-suite_suite`).
+Treat every user request as a **scored acceptance benchmark** across **any platform or app type** (Web/SaaS, macOS/Windows/Linux desktop, iOS/Mobile, or Backend/API/CLI/Library) where **100% of requested items** must be proven complete on the real running software, with **zero unintended UI or output-contract drift** and **zero broken existing features**, tracked live inside **Builder Suite → 1. Feature Builder** (`builder-suite_suite`).
 
-> **Core Anti-Failure Rule:** Never mark a requirement done by reading code, trusting a clean build, or skimming a diff. Every requirement must pass live runtime/visual verification via `fb_record_check`.
+> **Core Anti-Failure Rule:** Never mark a requirement done by reading code, trusting a clean build, or skimming a diff. Every requirement must pass live runtime verification via `fb_record_check`.
 
 ---
 
@@ -33,24 +34,26 @@ Treat every user request as a **scored acceptance benchmark** where **100% of re
 
 1. **Phase 1 · Pre-Change Baseline (G1 — BEFORE Any Edits):**
    - Call `fb_init_contract({ title, target })`.
-   - Run and inspect the current live app/website; capture real **BEFORE screenshots** of every affected view/state.
-   - Document current UI geometry, working functionality, and `protectedAreas` via `fb_record_baseline`.
+   - Run and inspect the current live software:
+     - **GUI / Web / Desktop / Mobile apps:** Capture real **BEFORE screenshots** of every affected view/state and document current UI geometry, working functionality, and `protectedAreas`.
+     - **Backend / API / CLI / Libraries:** Capture real **BEFORE command outputs, HTTP responses, exit codes, schemas, or existing test pass counts** (`screenshots` may be `[]`) and document unchanged endpoints/commands in `protectedAreas`.
+   - Persist via `fb_record_baseline`.
 2. **Phase 2 · Atomic Benchmark Contract (G3):**
-   - Break every clause of the user's request into atomic `REQ-01..REQ-N` items using `fb_add_requirement` (quote, measurable criteria, live verify method, priority, category, `beforeScreenshots`, `touchedFiles`).
+   - Break every clause of the user's request into atomic `REQ-01..REQ-N` items using `fb_add_requirement` (quote, measurable criteria, live verify method, priority, category, `beforeScreenshots` when GUI, `touchedFiles`).
    - Call `open_builder_suite({ screen: "feature-builder", subview: "board" })`.
    - See [references/CONTRACT-TEMPLATE.md](./references/CONTRACT-TEMPLATE.md).
-3. **Phase 3 · Clarification, UI Options & Feature-Impact Alignment Gate (G2):**
-   - Check ambiguity, unrequested UI visual decisions (present 2–3 concrete options if needed), and impacts on existing features.
+3. **Phase 3 · Clarification, UI/API Options & Feature-Impact Alignment Gate (G2):**
+   - Check ambiguity, unrequested visual or public-API design decisions (present 2–3 concrete options if needed), and impacts on existing features.
    - Record with `fb_set_alignment({ status: "pending-user" | "approved" | "clear", ... })` and refresh `open_builder_suite`.
-   - Fast-path to `clear` if 100% unambiguous with zero unrequested visual/feature changes.
+   - Fast-path to `clear` if 100% unambiguous with zero unrequested visual/API/feature changes.
 4. **Phase 4 · Implementation With Live Side Pane Updates:**
    - Advance each requirement through `IN_PROGRESS` / `IN_REVIEW` with `fb_update_requirement`, keeping `touchedFiles` up to date for downstream Builder Suite handoff.
 5. **Phase 5 · Looping PM Runtime Verification (G4):**
    - Read [references/PM-VERIFICATION-PLAYBOOK.md](./references/PM-VERIFICATION-PLAYBOOK.md).
-   - Rebuild/restart the real app, exercise every `REQ-XX` interactively, capture fresh **AFTER screenshots**, visually diff BEFORE vs AFTER with `read_file`, and log via `fb_record_check`.
+   - Rebuild/restart the real app, server, or CLI; exercise every `REQ-XX` interactively (or end-to-end with realistic inputs); capture fresh **AFTER screenshots** (for UI) or raw runtime output/JSON evidence (for Backend/CLI), compare BEFORE vs AFTER, and log via `fb_record_check`.
    - If ANY item is `FAIL` or `PARTIAL`, diagnose root cause, fix, rebuild, re-capture, and re-verify until 100% of `REQ-XX` pass.
-6. **Phase 6 · UI-Drift (G5), Feature Regression (G6) & Hard Gate Sign-Off:**
-   - Record `fb_record_regression` checks for both `ui-drift` and `feature` across all baseline protected areas.
+6. **Phase 6 · UI / Output-Contract Drift (G5), Feature Regression (G6) & Hard Gate Sign-Off:**
+   - Record `fb_record_regression` checks for both `ui-drift` (visual/layout drift for GUI/Web apps, or unintended CLI/JSON/API output-format drift for Backend/CLI projects) and `feature` across all baseline protected areas.
    - Call `fb_evaluate_gate` and verify **6/6 Gates PASS** (`0` blockers).
    - Refresh `open_builder_suite({ screen: "feature-builder", subview: "verified" })`.
    - If **2. Optimizer** or **3. Error Checker** is queued next in the confirmed Builder Suite workflow, hand off the exact `touchedFiles` and `protectedAreas` cleanly!

@@ -21,31 +21,31 @@ export const PLATFORMS = [
     id: "macos",
     label: "macOS Desktop",
     shortLabel: "macOS",
-    desc: "AppKit, SwiftUI macOS, Metal, .NET/Uno/Avalonia macOS, Electron/Tauri",
+    desc: "AppKit, SwiftUI macOS, .NET/Uno/Avalonia, Electron/Tauri, native",
   },
   {
     id: "web",
     label: "Web App",
     shortLabel: "Web",
-    desc: "React, Next.js, Vue, Svelte, SPA, PWA, Cloudflare Workers",
+    desc: "React, Next.js, Vue, Svelte, SPA, PWA, full-stack & edge apps",
   },
   {
     id: "ios",
     label: "iOS / iPadOS",
     shortLabel: "iOS",
-    desc: "SwiftUI iOS, UIKit, Xcode Simulator, Expo / React Native",
+    desc: "SwiftUI, UIKit, Xcode Simulator, React Native / Expo, Flutter",
   },
   {
     id: "windows",
     label: "Windows Desktop",
     shortLabel: "Windows",
-    desc: "WinUI 3, WPF, WinForms, Win32/C++, Electron/Tauri Windows",
+    desc: "WinUI 3, WPF, WinForms, Win32/C++, .NET, Electron/Tauri Windows",
   },
   {
     id: "backend",
-    label: "Backend / CLI / Kernels",
+    label: "Backend / CLI / Linux",
     shortLabel: "Backend",
-    desc: "APIs, libraries, Rust/C++/Python/Go services, CLIs, GPU kernels",
+    desc: "APIs, services, CLIs, libraries, Linux apps, Rust/Python/Go/Java/C++",
   },
 ];
 
@@ -322,8 +322,8 @@ function scorePlatformSignals({
         scores.windows += 34;
         reasons.push("Cross-platform .NET desktop project (targeting Windows on this host)");
       } else {
-        scores.macos += 18;
-        scores.windows += 18;
+        scores.backend += 34;
+        reasons.push("Cross-platform .NET desktop project (targeting Linux on this host)");
       }
       if (hasWinTfm) {
         scores.windows += 14;
@@ -364,13 +364,15 @@ function scorePlatformSignals({
     if (hasDep("electron") || hasDep("electron-builder") || hasDep("electron-vite")) {
       frameworks.add("Electron");
       if (process.platform === "win32") scores.windows += 36;
-      else scores.macos += 36;
+      else if (process.platform === "darwin") scores.macos += 36;
+      else scores.backend += 36;
       reasons.push("Detected Electron desktop application in package.json");
     }
     if (hasDep("@tauri-apps/api") || hasDep("@tauri-apps/cli") || names.has("src-tauri")) {
       frameworks.add("Tauri");
       if (process.platform === "win32") scores.windows += 36;
-      else scores.macos += 36;
+      else if (process.platform === "darwin") scores.macos += 36;
+      else scores.backend += 36;
       reasons.push("Detected Tauri desktop application");
     }
     if (hasDep("react-native") || hasDep("expo")) {
@@ -454,15 +456,20 @@ function scorePlatformSignals({
     reasons.push("Found Flutter pubspec.yaml");
   }
 
-  // Rust / Python / Go / C++
+  // Rust / Python / Go / C++ / Java / Ruby / PHP / Elixir
   if (names.has("cargo.toml")) {
     frameworks.add("Rust");
-    if (/tauri|eframe|egui|iced|cocoa|objc2/i.test(cargoToml)) {
-      scores.macos += 28;
-      reasons.push("Detected Rust desktop UI crate in Cargo.toml");
+    if (/cocoa|objc2/i.test(cargoToml)) {
+      scores.macos += 32;
+      reasons.push("Detected Rust macOS UI crate in Cargo.toml");
     } else if (/windows-rs|winapi|windows\s*=/i.test(cargoToml)) {
-      scores.windows += 28;
+      scores.windows += 32;
       reasons.push("Detected Rust Windows API crate in Cargo.toml");
+    } else if (/tauri|eframe|egui|iced|gtk/i.test(cargoToml)) {
+      if (process.platform === "win32") scores.windows += 28;
+      else if (process.platform === "darwin") scores.macos += 28;
+      else scores.backend += 28;
+      reasons.push("Detected cross-platform Rust desktop UI crate in Cargo.toml");
     } else {
       scores.backend += 32;
       reasons.push("Detected Rust project (Cargo.toml)");
@@ -481,6 +488,26 @@ function scorePlatformSignals({
     frameworks.add("Go");
     scores.backend += 30;
     reasons.push("Detected Go module (go.mod)");
+  }
+  if (names.has("pom.xml") || names.has("build.gradle") || names.has("build.gradle.kts")) {
+    frameworks.add(names.has("build.gradle.kts") ? "Kotlin / Gradle" : "Java / JVM");
+    scores.backend += 26;
+    reasons.push("Detected Java / Kotlin Gradle or Maven project");
+  }
+  if (names.has("gemfile")) {
+    frameworks.add("Ruby");
+    scores.backend += 24;
+    reasons.push("Detected Ruby project (Gemfile)");
+  }
+  if (names.has("composer.json")) {
+    frameworks.add("PHP");
+    scores.backend += 24;
+    reasons.push("Detected PHP project (composer.json)");
+  }
+  if (names.has("mix.exs")) {
+    frameworks.add("Elixir");
+    scores.backend += 26;
+    reasons.push("Detected Elixir project (mix.exs)");
   }
   if (names.has("cmakelists.txt")) {
     frameworks.add("C / C++");

@@ -35,9 +35,9 @@ Antigravity's swarm board is public to all members in a channel. Prevent fixer r
 
 ---
 
-## 3. YubiKey-Safe `workspace: "share"` Patch Handoff
+## 3. Signing-Safe `workspace: "share"` Patch Handoff
 
-Because `swarm(action="kill")` permanently deletes a worker's `share` workspace and signed commits require a physical YubiKey tap:
+Because `swarm(action="kill")` permanently deletes a worker's `share` workspace and signed commits require owner approval / hardware key interaction:
 1. Fixer makes edits in its isolated `workspace: "share"`, runs local unit/Tier-1 tests and `mqa ui-lint`, and writes `git diff > "<absRunDir>/patches/<cause>-a<k>.patch"` (plus SHA-256 digest and `diagnosis.json`).
 2. Fixer runs `node "$HOME/.gemini/config/plugins/builder-suite/engines/error-checker/scripts/mqa.mjs" patch-audit --project "<dir>" --patch "<patch>" --json` and fixes any Layer-A violations before handoff.
 3. `@ec-patch-reviewer` inspects the `.patch` + Layer-A JSON + issue record blindly and replies `ACCEPT`, `REJECT`, or `FLAG_OWNER`.

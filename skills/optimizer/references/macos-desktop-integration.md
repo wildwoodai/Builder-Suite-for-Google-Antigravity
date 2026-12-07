@@ -1,4 +1,6 @@
-# Desktop App Integration: Apple Silicon macOS Build-Time Linking & x86-64 Fallbacks
+# Native Binary Integration: macOS, Windows & Linux Build-Time Linking & x86-64 Fallbacks
+
+*(Applies ONLY to compiled native executables and libraries — C, C++, Rust, Swift. Skip for pure Web/JS/TS/Python apps.)*
 
 ---
 
@@ -20,7 +22,7 @@ In Tacit Research's Linux server setup, a small startup loader patches the execu
 ### Post-Link Verification Checklist (macOS)
 1. Disassemble the linked function from the **final compiled binary** using `otool -tV` / `llvm-objdump --disassemble-symbols=<sym>` and extract its exact bytes to confirm the linker/assembler did NOT silently rewrite instructions!
 2. Run `lean_asm_gate.py verify-proof --proof-file <Proof.lean> --assembled-bin <extracted.bin> --run-kernel` against those **exact linked bytes**!
-3. Run `codesign --verify --deep --strict <App.app>` + the app's full test suite + UI/visual verification (e.g., `real-world-qa` for video/desktop apps).
+3. Run `codesign --verify --deep --strict <App.app>` + the app's full test suite + UI/visual verification via **Builder Suite → 3. Error Checker**.
 
 ---
 
@@ -33,7 +35,7 @@ Desktop CPUs (especially Apple Silicon laptops with P-cores/E-cores and thermal 
 - **Acceptance Rule:** Speedup counts ONLY if `(median_speedup - 1.0) > 2.0 × control_spread` on **inputs unseen during optimization**!
 
 ```bash
-python3 ~/.gemini/config/plugins/teamwork-rl-optimize/skills/teamwork-rl-optimize/scripts/lean_asm_gate.py ab-benchmark \
+python3 "$HOME/.gemini/config/plugins/builder-suite/engines/optimizer/lean_asm_gate.py" ab-benchmark \
   --orig-cmd "./bench_orig --input heldout.bin" \
   --rewrite-cmd "./bench_opt --input heldout.bin" \
   --runs 11
@@ -41,11 +43,11 @@ python3 ~/.gemini/config/plugins/teamwork-rl-optimize/skills/teamwork-rl-optimiz
 
 ---
 
-## 3. Honest Guidance for Windows / Intel x86-64 Desktop Apps
+## 3. Honest Guidance for Windows, Linux & Intel/AMD x86-64 Native Apps
 
-Tacit Research's Lean 4 ISA model currently targets **Arm64** (and explicitly notes bringing the method to x86-64 as future work). When optimizing a desktop app on **Windows or Intel x86-64**:
+Tacit Research's Lean 4 ISA model currently targets **Arm64** (covering Apple Silicon macOS, Linux `aarch64`, and Windows ARM64) and explicitly notes bringing the method to x86-64 as future work. When optimizing a native executable on **Windows or Linux x86-64**:
 1. **Do NOT fabricate an unsound toy x86-64 semantics in Lean.**
 2. Use the two sound alternatives available today:
    - **LLVM-IR Translation Validation (`Alive2` / `alive-tv`):** Optimize at the C/C++/Rust/LLVM-IR/intrinsics level (e.g., AVX2/AVX-512 vectorization, branchless bit tricks, strength reduction) and formally verify IR equivalence with `alive-tv`!
-   - **Lean 4 `bv_decide` (Bit-Vector Equivalence):** For pure straight-line bit-manipulation, hashing, checksum, or fixed-width pixel-packing expressions, prove bit-vector equivalence in Lean 4 via `bv_decide` before lowering through Clang/LLVM, then gate with `ab-benchmark` + full app parity tests!
-3. For broader architectural, GPU, I/O, or UI speedups on Windows or macOS, hand off to **`teamwork-rl-optimize`**.
+   - **Lean 4 `bv_decide` (Bit-Vector Equivalence):** For pure straight-line bit-manipulation, hashing, checksum, or fixed-width packing expressions, prove bit-vector equivalence in Lean 4 via `bv_decide` before lowering through Clang/LLVM, then gate with `ab-benchmark` + full app parity tests!
+3. For broader architectural, GPU, I/O, or UI speedups on any OS, run the standard **Builder Suite → 2. Optimizer** DuoDiscover RL loop.

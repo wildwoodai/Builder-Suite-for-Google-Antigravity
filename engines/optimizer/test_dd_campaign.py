@@ -863,6 +863,36 @@ class TestEndToEndCLIAndRepairLoop(unittest.TestCase):
             self.assertEqual(ev["event"], "scope_ready")
             self.assertEqual(ev["data"]["selected_projects"][0]["id"], "ffv1_decode")
 
+    def test_backend_and_linux_platforms_supported_and_web_excludes_assembly(self) -> None:
+        for plat in ("backend", "linux", "web"):
+            with tempfile.TemporaryDirectory() as td:
+                repo = Path(td) / "repo"
+                repo.mkdir()
+                subprocess.run(["git", "init", "-q", str(repo)], check=True)
+                cdir = Path(td) / f"camp-{plat}"
+                self._record_sample_research(cdir, ["api_p95"], platform=plat)
+                items = json.dumps([{
+                    "id": "api_p95",
+                    "category": "codebase",
+                    "title": "API p95 Latency",
+                    "benchmark_metric": "p95_ms",
+                    "benchmark_unit": "ms",
+                    "direction": "minimize",
+                    "benchmark_summary": "Median p95 response latency on canonical fixture.",
+                    "researched_mechanisms": ["Batch SQL queries and reuse prepared statements"],
+                    "research_refs": ["res_primary"],
+                    "estimated_hours": 1.0,
+                }])
+                args = ["record-discovery", "--campaign-dir", str(cdir), "--platform", plat, "--items", items]
+                if plat == "web":
+                    args.extend(["--assembly-addon", json.dumps({"backend": "Lean 4 Arm64", "summary": "Should be excluded on web"})])
+                rd = self._run_cli(*args)
+                self.assertEqual(rd.returncode, 0, rd.stderr)
+                cat = json.loads(rd.stdout)
+                self.assertEqual(cat["platform"], plat)
+                if plat == "web":
+                    self.assertIsNone(cat.get("assembly_addon"))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

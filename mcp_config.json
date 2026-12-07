@@ -1,8 +1,14 @@
 {
   "mcpServers": {
     "suite": {
-      "command": "bash",
-      "args": ["${PLUGIN_ROOT}/bin/run-server", "--data-dir=${PLUGIN_DATA}"]
+      "command": "node",
+      "type": "stdio",
+      "args": [
+        "${PLUGIN_ROOT}/mcp-app/dist/server.mjs",
+        "--plugin-root",
+        "${PLUGIN_ROOT}",
+        "--data-dir=${PLUGIN_DATA}"
+      ]
     }
   }
 }

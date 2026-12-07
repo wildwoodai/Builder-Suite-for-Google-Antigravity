@@ -47,8 +47,8 @@ For any web app, desktop app, or mobile UI, capture objective baseline artifacts
    - Record expected DOM/accessibility-tree landmarks and post-action states.
 3. **Runtime Cleanliness Baselines**:
    - Record baseline browser console error count, uncaught page exception count, React/Vue/Svelte hydration warning count, and failed (`>= 400`) network request count. Rule: **0 new console errors, 0 new uncaught exceptions, 0 new failed requests**.
-4. **Rich Media / Desktop / High-Motion UIs**:
-   - If optimizing rendering, animation, canvas/WebGL/Metal, video, or desktop UI responsiveness, pair with the user's installed `real-world-qa` methodology (30–60 fps continuous video + temporal glitch check: zero black flashes, zero flicker, zero broken hover/drag states) and `ui-craft-enforcer` / `task-adherence` checks where applicable.
+4. **Rich Media / Desktop / High-Motion UIs:**
+   - If optimizing rendering, animation, canvas/WebGL/Metal, video, or desktop UI responsiveness, pair with **Builder Suite → 3. Error Checker**'s opt-in 60fps continuous temporal glitch check (zero black flashes, zero flicker, zero broken hover/drag states) and UI adherence / Feature Builder checks where applicable.
    - For live web pages, delegate visual/interactive checks to Antigravity's `browser` subagent (remembering `Model: "inherit"` per user rules!) or run headless Playwright / Chrome DevTools MCP verification scripts.
 
 ### Step 0.3b — Capture & Verify Lossless Output-Quality Baseline ($I_{\text{qual}}$) *(Default: Strictly Lossless)*
@@ -61,10 +61,11 @@ Unless the user **explicitly approved** a controlled quality trade-off during Ph
 ### Step 0.4 — Freeze `baseline_manifest.json`
 Capture the baseline snapshot hash and record the verified manifest:
 ```bash
-python3 ~/.gemini/config/plugins/teamwork-rl-optimize/skills/teamwork-rl-optimize/scripts/dd_campaign.py snapshot \
+OPT_CLI="$HOME/.gemini/config/plugins/builder-suite/engines/optimizer/dd_campaign.py"
+python3 "$OPT_CLI" snapshot \
   --campaign-dir .duodiscover --worktree . --label baseline
 
-python3 ~/.gemini/config/plugins/teamwork-rl-optimize/skills/teamwork-rl-optimize/scripts/dd_campaign.py record-baseline \
+python3 "$OPT_CLI" record-baseline \
   --campaign-dir .duodiscover \
   --baseline-snapshot-hash <BASE_HASH> \
   --surrounding-features '[{"id":"feat_1","name":"...","check_cmd":"...","expected_behavior":"...","verified_on_baseline":true}]' \

@@ -30,7 +30,7 @@ Builder Suite merges three full-scale engineering workflows into one seamless An
 
 ### Screen 1 · Automatic Project & Platform Identification
 At the outset, Builder Suite automatically checks whether your Antigravity thread has an attached workspace folder (via MCP `roots/list`) or a GitHub repository URL:
-- **Identifies the project name, local folder, git remote/branch, framework stack, and target platform** (`macOS Desktop`, `Web App`, `iOS / iPadOS`, `Windows Desktop`, or `Backend / CLI / Kernels`).
+- **Identifies the project name, local folder, git remote/branch, framework stack, and target platform** (`macOS Desktop`, `Web App`, `iOS / iPadOS`, `Windows Desktop`, or `Backend / CLI / Linux`) — runs natively on **macOS, Windows, and Linux** hosts via cross-platform Node/Python tooling.
 - **States what it detected clearly on Screen 1** so you can confirm in one click — or switch immediately by clicking **Pick Folder…** (native OS folder dialog) or pasting any **GitHub repository URL** (`https://github.com/owner/repo` or `owner/repo`).
 
 ### Screen 2 · Choose Any Combination of the 3 Tools + Scope
@@ -43,6 +43,7 @@ After confirming your project and platform, choose **all three**, **any two**, o
    - Runs **Task-Related Area Only** (optimizing strictly the files/components touched by Feature Builder) **or Entire App** (3-lens survey across codebase, local RAM/energy, and paid external API spend).
    - **Mandatory Deep Codebase Study + Very Deep External Research First (Phase 00A → 00B):** Studies the entire scoped codebase and then conducts multi-source external research (`search_web`, official platform/runtime docs, papers, benchmarks, provider caching docs) persisted via `dd_campaign.py record-research` BEFORE proposing any targets.
    - Benchmark-first workflow: measures untouched baselines first with zero budget committed, publishes honest Modest vs. Ambitious ROI tables with Ultra 5x/20x weekly quota guards, and guarantees 100% lossless quality & zero regressions.
+   - Works identically across **Web Apps, Desktop Apps (macOS/Windows/Linux), Mobile Apps, and Backend/API/CLI projects**; executable-only add-ons (such as the opt-in formally verified native assembly pass) apply strictly to compiled native binaries and are automatically excluded on web targets.
 3. **Error Checker** *(Anti-Self-Grading 4-Pillar QA & Guarded Fix Loop)*
    - Runs **Feature / Changed Area Only** (scoped via `mqa impact-map` to affected components + impacted neighbors) **or Entire App**.
    - App-type-adaptive 4-pillar QA across **Web/SaaS**, **macOS & Windows Desktop**, **iOS**, **Backend/API/CLI**, and opt-in **60fps Video/Canvas/3D** apps (Features/Contracts, Real-World Verification, UI Design Adherence, and Formal TLA+/PBT State invariants) into a SHA-256 hash-chained ledger with blind read-only verifier subagents (`ec-checker`, `ec-patch-reviewer`, `ec-state-auditor`) and rollback-safe `.patch` fixes.

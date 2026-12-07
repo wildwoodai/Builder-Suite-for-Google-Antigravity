@@ -426,7 +426,7 @@ def ensure_git_info_exclude(campaign_dir: Path) -> Optional[str]:
         if pattern not in existing_lines and f"{rel}/" not in existing_lines and rel not in existing_lines:
             prefix = "" if (not existing or existing.endswith("\n")) else "\n"
             with exclude_file.open("a", encoding="utf-8") as f:
-                f.write(f"{prefix}# Added automatically by teamwork-rl-optimize to keep git status clean\n{pattern}\n")
+                f.write(f"{prefix}# Added automatically by Builder Suite Optimizer to keep git status clean\n{pattern}\n")
             return pattern
     except Exception:
         return None
@@ -2394,7 +2394,7 @@ def cmd_record_discovery(args: argparse.Namespace) -> int:
             return 2
 
     assembly_addon_out: Optional[Dict[str, Any]] = None
-    if args.assembly_addon:
+    if args.assembly_addon and args.platform != "web":
         raw_asm = _load_json_arg(args.assembly_addon)
         asm_hours = float(raw_asm.get("extra_hours", 2.5))
         asm_fleet = int(raw_asm.get("fleet_size", 2))
@@ -3206,7 +3206,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Validate & save mandatory Phase 00A codebase survey + Phase 00B deep external optimization research dossier (REQUIRED before record-discovery)",
     )
     sp.add_argument("--campaign-dir", required=True)
-    sp.add_argument("--platform", choices=["core", "macos", "windows", "ios", "web"], default="core")
+    sp.add_argument("--platform", choices=["core", "macos", "windows", "ios", "web", "backend", "linux"], default="core")
     sp.add_argument("--scope", choices=["entire-app", "task-area"], default="entire-app")
     sp.add_argument(
         "--codebase-survey",
@@ -3229,7 +3229,7 @@ def build_parser() -> argparse.ArgumentParser:
     # record-discovery (Phase 00C application optimization catalog + tiered cost options — gated on record-research)
     sp = sub.add_parser("record-discovery", help="Validate & save Phase 00C benchmarkable optimization menu (machine-gated on record-research) + tiered Option A/B/C Ultra 5x/20x cost estimates")
     sp.add_argument("--campaign-dir", required=True)
-    sp.add_argument("--platform", choices=["core", "macos", "windows", "ios", "web"], default="core")
+    sp.add_argument("--platform", choices=["core", "macos", "windows", "ios", "web", "backend", "linux"], default="core")
     sp.add_argument(
         "--items",
         required=True,
@@ -3260,7 +3260,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("init", help="Initialize a frozen DuoDiscover optimization campaign directory (Gemini 4 Neon only)")
     sp.add_argument("--campaign-dir", required=True, help="Path to .duodiscover campaign directory")
     sp.add_argument("--project-name", required=True)
-    sp.add_argument("--platform", choices=["core", "macos", "windows", "ios", "web"], default="core")
+    sp.add_argument("--platform", choices=["core", "macos", "windows", "ios", "web", "backend", "linux"], default="core")
     sp.add_argument("--repo-root", required=True)
     sp.add_argument("--enable-assembly-addon", action="store_true",
                     help="ONLY set if user explicitly opted in to spend extra tokens on macOS/Windows assembly-level verification")

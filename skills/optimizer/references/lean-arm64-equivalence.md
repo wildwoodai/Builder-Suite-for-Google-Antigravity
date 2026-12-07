@@ -58,7 +58,7 @@ Functions that fit Tacit's Arm64 Lean model **TODAY**:
 - Bounded memory footprint: wide loads (`ldr x11` / 8-byte CRC) over bytes the original already touches are allowed; **speculative read-ahead past original buffer bounds** (common in naive auto-vectorization) cannot currently be proved
 - No indirect jump tables (`br`), no direct `svc` syscalls, no non-tail recursion, no C++/ObjC exception unwinding through the function
 
-Functions that **DO NOT** fit (route back to `teamwork-rl-optimize` + `real-world-qa`):
+Functions that **DO NOT** fit (route back to **Builder Suite → 2. Optimizer** DuoDiscover RL loop + **3. Error Checker**):
 - GPU shaders / Metal / VideoToolbox / Vulkan / Direct3D kernels
 - Multi-threaded queues, lock-free atomics across threads, async I/O, AppKit/SwiftUI/WinUI event loops
 - Cross-function inlining / whole-pipeline architecture refactors

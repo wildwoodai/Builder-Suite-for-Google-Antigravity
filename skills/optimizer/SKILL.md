@@ -2,10 +2,11 @@
 name: optimizer
 description: >-
   Stage 2 of Builder Suite: runs multi-agent autonomous DuoDiscover RL
-  optimization exclusively on Gemini 4 Neon across macOS, Windows, iOS, Web, and
-  Backend/Kernels with benchmark-first Modest vs. Ambitious ROI forecasting,
-  Ultra 5x/20x cost guards, lossless output-quality parity, and zero regressions
-  (scoped either to the Feature Builder task area or the entire app).
+  optimization exclusively on Gemini 4 Neon across macOS, Windows, Linux, iOS,
+  Web, and Backend/CLI/Library projects with benchmark-first Modest vs.
+  Ambitious ROI forecasting, Ultra 5x/20x cost guards, lossless output-quality
+  parity, and zero regressions (scoped either to the Feature Builder task area
+  or the entire app).
 ---
 
 # 2. Optimizer (`optimizer`)
@@ -28,7 +29,7 @@ Read the platform reference matching the confirmed project platform from Screen 
 - **Windows Desktop:** [references/platform-windows.md](./references/platform-windows.md) *(includes opt-in ARM64 Lean 4 / x86-64 Alive2 tier)*
 - **iOS / iPadOS:** [references/platform-ios.md](./references/platform-ios.md)
 - **Web App / SPA / PWA / Workers:** [references/platform-web.md](./references/platform-web.md)
-- **Backend / CLI / Kernels:** Core loop below + [references/rl-workloads-playbook.md](./references/rl-workloads-playbook.md)
+- **Backend / API / CLI / Libraries / Linux:** [references/platform-backend.md](./references/platform-backend.md) *(+ [references/rl-workloads-playbook.md](./references/rl-workloads-playbook.md) for ML/RL systems)*
 
 ---
 

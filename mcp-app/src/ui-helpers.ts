@@ -98,7 +98,7 @@ export function getPlatformToolCopy(platform: string): PlatformToolCopy {
           "Captures pre-change Simulator baselines, breaks every request into atomic requirements, confirms UI/scope alignment, builds your feature, and proves completion live with Before/After visual diffs.",
         optSetupBadge: "Gemini 4 Neon · Lossless iOS RL",
         optSetupDesc:
-          "Studies your full scoped codebase, runs mandatory deep external research on Apple/SwiftUI/Metal lossless techniques, benchmarks frame pacing/launch/memory/API spend untouched first, forecasts ROI, and optimizes with zero regressions.",
+          "Studies your full scoped codebase, runs mandatory deep external research on Apple/SwiftUI/UIKit/memory/GPU lossless techniques, benchmarks responsiveness/launch/memory/API spend untouched first, forecasts ROI, and optimizes with zero regressions.",
         ecSetupBadge: "iOS Simulator QA & Guarded Fix Loop",
         ecSetupDesc:
           "Audits SwiftUI/UIKit flows on Simulator, real-world touch & animation capture, Display-P3 & 44pt UI adherence, and multi-touch/lifecycle state invariants with blind verification and safe patches.",
@@ -119,7 +119,7 @@ export function getPlatformToolCopy(platform: string): PlatformToolCopy {
           "Captures pre-change Windows app baselines, tracks atomic requirements, confirms UI/scope alignment, builds your feature, and proves completion live with Before/After visual diffs.",
         optSetupBadge: "Gemini 4 Neon · Lossless RL",
         optSetupDesc:
-          "Studies your full scoped codebase, runs mandatory deep external research on DX12/.NET/WinUI/SIMD techniques, benchmarks speed/startup/RAM untouched first, forecasts ROI, and optimizes losslessly with zero regressions.",
+          "Studies your full scoped codebase, runs mandatory deep external research on .NET/WinUI/native/SIMD/GPU techniques, benchmarks latency/startup/RAM/API spend untouched first, forecasts ROI, and optimizes losslessly with zero regressions.",
         ecSetupBadge: "Windows QA & Guarded Fix Loop",
         ecSetupDesc:
           "Audits WinUI/WPF/Win32/Electron features, real-world interaction (plus opt-in 60fps DXGI capture for media/canvas apps), DPI-normalized UI adherence, and DispatcherQueue/file-lock state invariants with blind verification and rollback-safe patches.",
@@ -161,7 +161,7 @@ export function getPlatformToolCopy(platform: string): PlatformToolCopy {
           "Captures pre-change macOS window baselines, breaks every request into atomic requirements, confirms UI/scope alignment, builds your feature, and proves 100% completion live with Before/After diffs.",
         optSetupBadge: "Gemini 4 Neon · Lossless RL",
         optSetupDesc:
-          "Studies your full scoped codebase, runs mandatory deep external research on Metal/VideoToolbox/runtime/SIMD techniques, benchmarks FPS/startup/RAM/API spend untouched first, forecasts ROI, and optimizes losslessly.",
+          "Studies your full scoped codebase, runs mandatory deep external research on platform/runtime/compiler/SIMD/GPU techniques, benchmarks latency/throughput/startup/RAM/API spend untouched first, forecasts ROI, and optimizes losslessly.",
         ecSetupBadge: "macOS 4-Pillar QA & Guarded Fix Loop",
         ecSetupDesc:
           "Audits AppKit/SwiftUI/Electron/Uno features, real-world interaction (plus opt-in 60fps capture for media/canvas apps), AX/Display-P3 UI adherence, and concurrency/state invariants — with blind independent verification and rollback-safe patches.",

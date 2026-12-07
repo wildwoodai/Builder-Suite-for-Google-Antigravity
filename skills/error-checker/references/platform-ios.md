@@ -107,4 +107,4 @@ node "$MQA" report --project "<dir>" --run "<runDir>"
 - [ ] Dynamic Type `AX5`, Light/Dark modes, Portrait/Landscape rotations, and Universal Link deep links over sheets all verified.
 - [ ] Touch targets meet `>= 44pt` HIG floor, Safe Area / Dynamic Island unobstructed, and Display-P3 colors mapped to sRGB contract.
 - [ ] *(Media/Animation apps only)* If `real-world.json` defines video cases, recordings waited for `Recording started` and closed via `SIGINT` with VFR PTS audit clean.
-- [ ] Physical device spot-checks listed explicitly; ready patches stored under `<runDir>/patches/` for owner YubiKey-signed commit; Builder Suite Side Pane updated via `open_builder_suite` + `bs_update_progress(done=true)`.
+- [ ] Physical device spot-checks listed explicitly; ready patches stored under `<runDir>/patches/` for owner-approved / signed commit; Builder Suite Side Pane updated via `open_builder_suite` + `bs_update_progress(done=true)`.
