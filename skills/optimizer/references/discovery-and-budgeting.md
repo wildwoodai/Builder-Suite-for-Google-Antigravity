@@ -1,9 +1,12 @@
-# 3-Stage Benchmark-First Discovery, Expected ROI Forecasting, Lossless Quality & Gemini Ultra Quota Budgeting
+# 3-Stage Research-Backed, Benchmark-First Discovery, Expected ROI Forecasting, Lossless Quality & Gemini Ultra Quota Budgeting
 
-Before writing a single optimization edit (and before asking the user to commit a time budget or launch RL optimization), `teamwork-rl-optimize` follows a **3-Stage Benchmark-First Flow** inside the native **Antigravity MCP App (`open_rl_manager`)**:
-1. **Stage 1 (Phase 00 — Pick Options to Benchmark):** Present *everything worthwhile and benchmarkable* across the app (`codebase`, `internal-resource`, `external-provider`) with clear explanations of what will be benchmarked. **Do NOT ask for budget/RL confirmation yet!** The user simply checks which options to benchmark and clicks **`Run Baselines & Forecast ROI →`** — saving `benchmark_scope.json` AND immediately messaging the active Antigravity thread via `app.sendMessage()`.
-2. **Stage 2 (Phase 0 & 0.5 — Measure Baselines & Forecast Expected ROI):** Run untouched $x_0$ baselines (`≥ 4×` repeats for `< 30s` evals so `df ≥ 3` avoids `15.95×` noise-floor blowup) ONLY on the user's selected options, stream `dd_campaign.py baseline-progress`, compute honest per-project expected ROI forecasts (`--project-forecasts`, explicitly flagging low-ROI items to skip) + Modest vs. Ambitious goals via `dd_campaign.py set-goals`, and refresh `open_rl_manager(screen="roi")`.
-3. **Stage 3 (Phase 0.75 — Review ROI, Set Budget & Launch RL):** ONLY AFTER seeing real measured baselines and expected ROI does the user choose their Modest/Ambitious/Custom goal, optionally tune per-project Time Budgets (`0.25h` steps), Neon Worker sliders, Hard Caps, Lossless Quality policy, and Assembly opt-in on Screen 3, and click **`Confirm Budget & Launch RL Optimization`** — saving `user_selection.json` AND immediately notifying the active Antigravity thread via `app.sendMessage()`.
+Before writing a single optimization edit — and **BEFORE presenting any candidate optimization list to the user** — Builder Suite **2. Optimizer** follows a **3-Stage Research-Backed, Benchmark-First Flow** inside the native **Builder Suite MCP App (`open_builder_suite`)**:
+1. **Stage 1 (Phase 00A → 00B → 00C — Deep Codebase Study, Mandatory Deep External Research & Scope Selection):**
+   - **Phase 00A (Exhaustive Codebase Study):** Study the entire scoped codebase, runtime configs, dependencies, build/compiler flags, memory/GPU/I/O hot paths, and external SDK/API clients across all 3 lenses (`codebase`, `internal-resource`, `external-provider`).
+   - **Phase 00B (Mandatory Very Deep External Research):** After finishing the codebase study, run deep multi-source external research (`search_web`, official platform/runtime/compiler docs, papers, engineering benchmarks, release notes, and provider caching/pricing docs — using parallel read-only `research` subagents with `Model: "inherit"` on large stacks) specifically tailored to the bottlenecks and versions discovered in Phase 00A. Persist the complete survey & cited findings via **`dd_campaign.py record-research`**.
+   - **Phase 00C (Evidence-Backed Target Menu):** Call **`dd_campaign.py record-discovery`** (mechanically gated on `research_dossier.json` and valid `research_refs` + `researched_mechanisms` per item!). Present *everything worthwhile, researched, and benchmarkable* inside **2. Optimizer → Targets** with the collapsible Research Dossier right above the targets. **Do NOT ask for budget/RL confirmation yet!** The user inspects the research & checks which options to benchmark, then clicks **`Run Baselines & Forecast ROI →`** — saving `benchmark_scope.json` AND immediately messaging the active Antigravity thread via `app.sendMessage()`.
+2. **Stage 2 (Phase 0 & 0.5 — Measure Baselines & Forecast Expected ROI):** Run untouched $x_0$ baselines (`≥ 4×` repeats for `< 30s` evals so `df ≥ 3` avoids `15.95×` noise-floor blowup) ONLY on the user's selected options, stream `dd_campaign.py baseline-progress` + `bs_update_progress`, compute honest per-project expected ROI forecasts (`--project-forecasts`, explicitly flagging low-ROI items to skip) + Modest vs. Ambitious goals via `dd_campaign.py set-goals`, and refresh `open_builder_suite({ screen: "optimizer", subview: "roi" })`.
+3. **Stage 3 (Phase 0.75 — Review ROI, Set Budget & Launch RL):** ONLY AFTER seeing real measured baselines and expected ROI does the user choose their Modest/Ambitious/Custom goal, optionally tune per-project Time Budgets (`0.25h` steps), Neon Worker sliders, Hard Caps, Lossless Quality policy, and Assembly opt-in on Budget Tuning, and click **`Confirm Budget & Launch Optimizer →`** — saving `user_selection.json` AND immediately notifying the active Antigravity thread via `app.sendMessage()`.
 
 > **Git Hygiene:** Always place `--campaign-dir` in a scratch/temp folder outside the git repo (e.g. `<scratch>/duodiscover`) OR add `.duodiscover/` to `.git/info/exclude` so campaign artifacts never dirty `git status`.
 
@@ -17,9 +20,9 @@ Before writing a single optimization edit (and before asking the user to commit 
 
 ---
 
-## 2. Studying the Application: 3 Optimization Lenses (Benchmarkable Only!)
+## 2. Phase 00A — Exhaustive Codebase Study Across 3 Optimization Lenses
 
-Study the full repository, runtime configs, dependencies, build scripts, and external SDK/API clients across **three lenses**:
+Before running any research query or listing a single target, study the **entire scoped repository** (every subsystem, entry point, hot loop, dependency manifest, build/compiler configuration, profiler/benchmark fixture, and external SDK/API client) across **three lenses**:
 
 | Category (`category`) | What to Scan For | Concrete Examples |
 |---|---|---|
@@ -27,8 +30,39 @@ Study the full repository, runtime configs, dependencies, build scripts, and ext
 | **`internal-resource`** | Expensive local compute & hardware resources: RAM/VRAM spikes, GPU/Metal/CUDA utilization, disk I/O thrashing, CPU/battery/thermal burn, redundant background threads/caches | Peak VRAM MB during 4K decode; CPU wattage/utilization during idle/playback; disk read amplification; worker pool idle memory |
 | **`external-provider`** | Paid external services & metered usage: LLM/AI API token spend, redundant external API calls, uncached cloud DB/storage/egress queries, polling loops, excessive retries, cloud GPU/compute hours | Paid LLM/transcription API \$ per 100 jobs; redundant cloud DB reads/sec; S3/GCS egress MB per session; paid third-party webhook/geocoding calls |
 
-### Hard Benchmarkability Filter
+*(In `entire-app` scope, `record-research` requires ALL 3 lenses to be explicitly audited and listed in `lenses_covered` — if a lens has no opportunities, e.g., an offline app with zero paid APIs, record that confirmation explicitly in `lens_notes` rather than silently skipping it.)*
+
+---
+
+## 2.5. Phase 00B — Mandatory Very Deep External Research (BEFORE Showing Targets!)
+
+**NEVER rely solely on static memory or quick guesswork.** Once Phase 00A has mapped the real codebase architecture, exact library/compiler/SDK versions, and concrete bottlenecks, conduct **very deep, multi-angle external research** BEFORE running `record-discovery`:
+
+1. **Research Every Major Bottleneck & Stack Dependency Deeply:**
+   - Use `search_web` directly — and for large codebases or ≥ 3 distinct bottlenecks, fan out parallel read-only **`research` subagents** (`Model: "inherit"`, never downgraded) to investigate separate subsystems simultaneously!
+   - Search across at least **4 authoritative angles**:
+     1. **Official Platform / Framework / Runtime Docs & Release Notes:** Latest zero-copy APIs, compiler/JIT/AOT flags (e.g., Metal 3 `MTLHeap`, `.NET` Dynamic PGO / NativeAOT, Swift `Span`/ownership, React Compiler / streaming SSR, Cloudflare Workers/R2/D1 caching).
+     2. **SOTA Lossless Algorithms, Data Structures & Papers:** Recent academic papers (arXiv/SIGGRAPH/OSDI/VLDB/PLDI), engineering deep dives, SIMD/vectorization, lock-free structures, cache-conscious layouts (SoA, arena/slab pools, incremental indexing).
+     3. **Hardware / Browser / Engine Roofline Ceilings & Empirical Benchmarks:** What theoretical throughput or latency floor the target hardware/runtime can actually achieve, and which widely-cited tricks actually fail or regress in practice.
+     4. **External Provider Efficiency & Pricing Docs (if applicable):** Context/prompt caching, batch APIs, deduplication, streaming, local pre-filtering (VAD/hashing), query batching, and egress-free storage tiers that keep output quality 100% identical.
+2. **Document Rejected / Lossy Ideas Explicitly:**
+   - Record promising-sounding ideas you researched and intentionally **rejected** (e.g., lossy downscaling, unsafe shortcuts, already-saturated I/O bottlenecks, or deprecated APIs) in `--rejected-ideas` so the user gets full transparency and workers don't waste search budget re-discovering dead ends.
+3. **Pass the Machine Gate (`dd_campaign.py record-research`):**
+   ```bash
+   OPT_CLI="$HOME/.gemini/config/plugins/builder-suite/engines/optimizer/dd_campaign.py"
+   python3 "$OPT_CLI" record-research \
+     --campaign-dir "$CAMPAIGN_DIR" \
+     --platform <core|macos|windows|ios|web> \
+     --scope <entire-app|task-area> \
+     --codebase-survey @/path/to/survey.json \
+     --research-findings @/path/to/findings.json \
+     --rejected-ideas @/path/to/rejected.json
+   ```
+   *(The CLI mechanically enforces: `files_scanned_count >= 1`, mapped subsystems, audited dependencies, all 3 lenses covered for `entire-app`, substantive `survey_summary`, `>= 2` deep research findings, `>= 3` distinct `queries_run`, `>= 2` cited authoritative `sources` with valid URLs, concrete `key_techniques`, `expected_impact`, `lossless_guarantees`, and `pitfalls_and_tradeoffs`. Supports inline JSON or `@path/to/file.json`.)*
+
+### Hard Benchmarkability & Research-Provenance Filter (Phase 00C)
 - **NEVER list anything that cannot be objectively benchmarked** with a repeatable, automated scalar (or multi-objective geometric mean) command.
+- **NEVER list an item without linking it to Phase 00B research:** Every item passed to `record-discovery` MUST include `researched_mechanisms` (≥ 1 concrete lossless technique discovered in Phase 00B) and `research_refs` (≥ 1 valid finding ID from `research_dossier.json`).
 - Skip vague hygiene items ("cleaner code", "better readability", "general refactoring") unless they directly move a measurable benchmark.
 - Every listed item MUST include a **brief, plain-English explanation of what will be benchmarked** (exact metric, unit, direction, workload/fixture, and how it is measured):
   - *Example (desktop video app):*
@@ -51,15 +85,16 @@ Always present **both**:
 | **Option B** | **Everything in Option A** + rewriting the hot query/ingest engine in Rust with FFI benchmarks | ~4.0 h | ~32% *(27–37%)* | ~8.0% *(6.7–9.3%)* |
 | **Option C — Optimize Everything** | Option B + paid external API call caching & token-spend reduction (`external-provider`) | ~5.5 h | ~44% *(37–51%)* | ~11.0% *(9.2–12.8%)* |
 
-Validate and compute exact estimates automatically using `dd_campaign.py record-discovery`:
+Validate and compute exact estimates automatically using `dd_campaign.py record-discovery` (after `record-research` has passed!):
 ```bash
-python3 ~/.gemini/config/plugins/teamwork-rl-optimize/skills/teamwork-rl-optimize/scripts/dd_campaign.py record-discovery \
-  --campaign-dir .duodiscover \
+OPT_CLI="$HOME/.gemini/config/plugins/builder-suite/engines/optimizer/dd_campaign.py"
+python3 "$OPT_CLI" record-discovery \
+  --campaign-dir "$CAMPAIGN_DIR" \
   --fleet-size 4 \
-  --items '<JSON_ARRAY_OF_BENCHMARKABLE_ITEMS>' \
-  --options '<JSON_ARRAY_OF_OPTION_A_B_C_PACKAGES>'
+  --items @/path/to/items.json \
+  --options @/path/to/options.json
 ```
-*(The CLI rejects any item missing `benchmark_metric`, `benchmark_unit`, or `benchmark_summary`, or marked `benchmarkable: false`.)*
+*(The CLI blocks with exit code 2 if `research_dossier.json` is missing, or if any item is missing `benchmark_metric`, `benchmark_unit`, `benchmark_summary`, `researched_mechanisms`, valid `research_refs`, or is marked `benchmarkable: false`.)*
 
 ---
 
@@ -68,7 +103,8 @@ python3 ~/.gemini/config/plugins/teamwork-rl-optimize/skills/teamwork-rl-optimiz
 Use `dd_campaign.py estimate-budget` to compute transparent, calibrated estimates before asking the user for approval:
 
 ```bash
-python3 ~/.gemini/config/plugins/teamwork-rl-optimize/skills/teamwork-rl-optimize/scripts/dd_campaign.py estimate-budget \
+OPT_CLI="$HOME/.gemini/config/plugins/builder-suite/engines/optimizer/dd_campaign.py"
+python3 "$OPT_CLI" estimate-budget \
   --hours 4.0 --fleet-size 4 --num-targets 1
 ```
 
@@ -97,24 +133,23 @@ python3 ~/.gemini/config/plugins/teamwork-rl-optimize/skills/teamwork-rl-optimiz
 
 ---
 
-## 6. Native Antigravity MCP App (`open_rl_manager` — Midnight Navy · Frosted Glassmorphism)
+## 6. Native Antigravity MCP App (`open_builder_suite` — Wildwood Design System v2027.4)
 
-To avoid dumping giant walls of text into chat and to enable true two-way interaction with your active Antigravity thread, open the native **Midnight Navy · Frosted Glassmorphism MCP App** (`teamwork-rl-optimize_rlpm`) right after `record-discovery`:
+To avoid dumping giant walls of text into chat and to enable true two-way interaction with your active Antigravity thread, open **Builder Suite → 2. Optimizer** (`builder-suite_suite`) right after `record-research` + `record-discovery`:
 
 ```json
-open_rl_manager({
-  "campaignDir": "<CAMPAIGN_DIR>",
-  "screen": "projects",
-  "note": "Discovered benchmarkable targets. Pick which options to benchmark first."
+open_builder_suite({
+  "screen": "optimizer",
+  "subview": "targets",
+  "campaignDir": "<CAMPAIGN_DIR>"
 })
 ```
 
-*(Optional standalone browser fallback only when running outside an MCP App host: `PYTHONDONTWRITEBYTECODE=1 python3 ~/.gemini/config/plugins/teamwork-rl-optimize/skills/teamwork-rl-optimize/scripts/pm_server.py --campaign-dir "$CAMPAIGN_DIR" --port 0`.)*
+*(Optional standalone browser fallback only when running outside an MCP App host: `PYTHONDONTWRITEBYTECODE=1 python3 "$HOME/.gemini/config/plugins/builder-suite/engines/optimizer/pm_server.py" --campaign-dir "$CAMPAIGN_DIR" --port 0`.)*
 
-- **5-Screen Workflow, Two-Way Thread Messaging & Actionable Cross-Screen Blocker Alerts:**
-  - **Screen 1 (`1. Pick Options` — `select_scope` → `running_baselines`):** Clean scope selection with zero budget slider clutter; user checks which benchmarkable projects to benchmark (or uses Option A/B/C / Select All) and clicks **`Run Baselines & Forecast ROI →`**, which writes `benchmark_scope.json`, switches immediately to live baseline tracking, and directly messages the active Antigravity thread via `app.sendMessage()`.
-  - **Screen 2 (`2. ROI & Goals` — Live Baselines → ROI Table & Goals):** Streams live **`Running Untouched 4× Clean-Room Baselines…`** progress, then renders the **Measured Baselines & Expected Lossless ROI Table** (`Keep` checkbox, `Target & Lossless Mechanism`, `Measured Baseline`, `Expected Lossless Gain`, `ROI Verdict`, `Budget Est.` + **`Keep Recommended Only`** + dynamic **Cumulative Kept Scope** summary footer), **Modest vs. Ambitious Goal** cards (clicking either automatically sets recommended per-project hours & Neon workers so the user can immediately click **`Confirm Budget & Launch RL Optimization`**!), and the **Plain-English 3-Card Assembly-Level Optimization Explainer** (macOS/Windows only, OFF by default).
-  - **Screen 3 (`3. Budget Tuning` — Optional):** Optional fine-tuning screen — users never have to change anything here unless they want to adjust individual `0.25h`-step Time Budgets, `1–8` Neon Worker counts, Hard Caps (`Max Wall-Clock Hours`, `Max Weekly Ultra Quota %`), or lossless quality overrides, with one-click Modest/Ambitious preset reset buttons.
-  - **Zero Silent Disabled Buttons:** Clicking the primary CTA when prerequisites are missing raises an amber **Blocker Alert Bar** above the floating capsule dock listing every missing item with a one-click **`Jump to ... →`** button that switches screens if needed, smooth-scrolls to, and pulses the exact control.
-  - **Screen 4 (`4. Live Benchmarks`):** Active **Goal Progress Banner**, 4-column equal-track KPI cards, clean-room SVG trajectory chart (with dashed Baseline + Target Goal lines), Co-Discovered Yardsticks (`Eq. 1 Kendall's τ`), Bandit Directives, and the Regression-Repair Loop tracker.
-  - **Screen 5 (`5. Wins & Thread`):** Embedded **Live Thread Steering & Antigravity Chat** (messages persist directly to `MEMORY.md` AND call `app.sendMessage()`, plus `Sync Model Context` via `app.updateModelContext()`), documented lossless optimization cards (`dd_campaign.py document-win`), and confirmed `LESSONS.md`.
+- **5-Subview Workflow, Deep Research Dossier & Two-Way Thread Messaging:**
+  - **Targets (`subview: "targets"`):** Displays the **Phase 00A/00B Deep Codebase Survey & Research Dossier** (files scanned, subsystems mapped, dependencies audited, expandable researched techniques with cited URLs, and rejected ideas) right above the selectable benchmarkable targets (each showing its linked researched mechanisms). Zero budget slider clutter; user checks which targets to benchmark and clicks **`Run Baselines & Forecast ROI →`**, saving `benchmark_scope.json` and messaging the active thread directly!
+  - **ROI & Goals (`subview: "roi"`):** Streams live **`Running Untouched 4× Clean-Room Baselines…`** progress, then renders the **Measured Baselines & Expected Lossless ROI Table** + Modest vs. Ambitious Goal cards + optional Assembly-Level Optimization Explainer (macOS/Windows only, OFF by default).
+  - **Budget Tuning (`subview: "budget"`):** Optional fine-tuning of per-target `0.25h` Time Budgets, `1–8` Neon Worker counts, Hard Caps (`Max Wall-Clock Hours`, `Max Weekly Ultra Quota %`), and lossless quality policy.
+  - **Live Benchmarks (`subview: "benchmarks"`):** Active Goal Progress Banner, KPI cards, clean-room SVG trajectory chart, Co-Discovered Yardsticks (`Eq. 1 Kendall's τ`), Bandit Directives, and the Regression-Repair Loop tracker.
+  - **Wins & Thread (`subview: "wins"`):** Live Thread Steering box (persists directly to `MEMORY.md` AND calls `app.sendMessage()`), documented lossless optimization cards (`dd_campaign.py document-win`), and confirmed `LESSONS.md`.

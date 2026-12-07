@@ -40,11 +40,12 @@ After confirming your project and platform, choose **all three**, **any two**, o
    - Captures pre-change visual/functional baselines (`G1`), breaks every prompt detail into atomic requirements (`G3`), confirms UI/scope alignment (`G2`), builds live on the Kanban board, proves completion via live runtime checks + Before/After screenshot diffs (`G4`), and verifies zero UI drift & zero feature regressions (`G5–G6`).
    - Tracks `touchedFiles` and `protectedAreas` for automatic handoff to downstream tools.
 2. **Optimizer** *(Gemini 4 Neon DuoDiscover RL Optimization)*
-   - Runs **Task-Related Area Only** (optimizing strictly the files/components touched by Feature Builder) **or Entire App** (3-lens discovery across codebase, local RAM/energy, and paid external API spend).
+   - Runs **Task-Related Area Only** (optimizing strictly the files/components touched by Feature Builder) **or Entire App** (3-lens survey across codebase, local RAM/energy, and paid external API spend).
+   - **Mandatory Deep Codebase Study + Very Deep External Research First (Phase 00A → 00B):** Studies the entire scoped codebase and then conducts multi-source external research (`search_web`, official platform/runtime docs, papers, benchmarks, provider caching docs) persisted via `dd_campaign.py record-research` BEFORE proposing any targets.
    - Benchmark-first workflow: measures untouched baselines first with zero budget committed, publishes honest Modest vs. Ambitious ROI tables with Ultra 5x/20x weekly quota guards, and guarantees 100% lossless quality & zero regressions.
 3. **Error Checker** *(Anti-Self-Grading 4-Pillar QA & Guarded Fix Loop)*
    - Runs **Feature / Changed Area Only** (scoped via `mqa impact-map` to affected components + impacted neighbors) **or Entire App**.
-   - Audits Features, 60fps Real-World Video, UI Design Adherence, and Formal TLA+/PBT State invariants into a SHA-256 hash-chained ledger with blind read-only verifier subagents (`ec-checker`, `ec-patch-reviewer`, `ec-state-auditor`) and rollback-safe `.patch` fixes.
+   - Platform-tailored 4-pillar QA (Features/User Flows, Live Real-World Capture / Browser Rendering, UI Design Adherence, and Formal TLA+/PBT State invariants) into a SHA-256 hash-chained ledger with blind read-only verifier subagents (`ec-checker`, `ec-patch-reviewer`, `ec-state-auditor`) and rollback-safe `.patch` fixes.
 
 ---
 

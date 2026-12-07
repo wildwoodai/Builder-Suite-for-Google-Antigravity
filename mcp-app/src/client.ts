@@ -17,7 +17,7 @@ import type {
   SuitePayload,
   TopScreen,
 } from "./types";
-import { esc, ICONS, showToast } from "./ui-helpers";
+import { type ActionGuardState, esc, guardedBtn, ICONS, showToast } from "./ui-helpers";
 import {
   renderSetupProjectScreen,
   renderSetupToolsScreen,
@@ -46,6 +46,154 @@ const fbScreenshotCache = new Map<string, string>();
 const fbScreenshotInFlight = new Set<string>();
 const ecMediaCache = new Map<string, any>();
 const ecMediaInFlight = new Set<string>();
+
+// ── GLOBAL DOUBLE-CLICK & DUPLICATE-PROMPT GUARD ────────────────────────────
+const RECENT_PROMPT_DEDUP_MS = 20_000;
+const RECENT_GROUP_DEDUP_MS = 15_000;
+const inFlightActions = new Set<string>();
+const actionCooldownUntil = new Map<string, number>();
+const recentSentPrompts = new Map<string, number>();
+const recentSentGroups = new Map<string, number>();
+let threadSendInFlight = false;
+let cooldownTimer: number | null = null;
+
+function normalizePromptKey(text: string): string {
+  return text.trim().replace(/\s+/g, " ");
+}
+
+function getCooldownRemainingSec(key: string): number {
+  const until = actionCooldownUntil.get(key) || 0;
+  const remMs = until - Date.now();
+  return remMs > 0 ? Math.ceil(remMs / 1000) : 0;
+}
+
+function getActionGuardState(): ActionGuardState {
+  const cooldownSec: Record<string, number> = {};
+  const now = Date.now();
+  for (const [k, until] of actionCooldownUntil.entries()) {
+    const rem = until - now;
+    if (rem > 0) cooldownSec[k] = Math.ceil(rem / 1000);
+    else actionCooldownUntil.delete(k);
+  }
+  return {
+    busyKey: uiState.busyButtonId,
+    cooldownSec,
+    threadSending: threadSendInFlight,
+  };
+}
+
+function ensureCooldownTimer(): void {
+  if (cooldownTimer !== null) return;
+  cooldownTimer = window.setInterval(() => {
+    const now = Date.now();
+    let expiredAny = false;
+    let activeAny = false;
+    for (const [key, until] of actionCooldownUntil.entries()) {
+      const rem = until - now;
+      if (rem <= 0) {
+        actionCooldownUntil.delete(key);
+        expiredAny = true;
+      } else {
+        activeAny = true;
+        const sec = Math.ceil(rem / 1000);
+        document.querySelectorAll<HTMLButtonElement>(`button[data-guard-key="${CSS.escape(key)}"]`).forEach((btn) => {
+          const sentLabel = btn.dataset.sentLabel || "Sent";
+          if (btn.classList.contains("mf-btn-sent")) {
+            btn.textContent = `✓ ${sentLabel} (${sec}s)`;
+          }
+        });
+      }
+    }
+    if (!activeAny && cooldownTimer !== null) {
+      clearInterval(cooldownTimer);
+      cooldownTimer = null;
+    }
+    if (expiredAny) {
+      const activeTag = document.activeElement?.tagName;
+      if (activeTag !== "INPUT" && activeTag !== "TEXTAREA" && activeTag !== "SELECT") {
+        render();
+      } else {
+        // Re-enable expired buttons in place without disturbing active text input focus
+        document.querySelectorAll<HTMLButtonElement>("button.mf-btn-sent[data-guard-key]").forEach((btn) => {
+          const k = btn.dataset.guardKey || "";
+          if (!actionCooldownUntil.has(k) && !inFlightActions.has(k)) {
+            btn.disabled = false;
+            btn.classList.remove("mf-btn-sent");
+            btn.textContent = btn.dataset.sentLabel === "Sent" ? "Send →" : "Ready";
+          }
+        });
+      }
+    }
+  }, 1000);
+}
+
+function setActionCooldown(key: string, ms: number): void {
+  if (ms <= 0) return;
+  actionCooldownUntil.set(key, Date.now() + ms);
+  ensureCooldownTimer();
+}
+
+function clearActionCooldown(key: string): void {
+  if (actionCooldownUntil.delete(key)) {
+    const activeTag = document.activeElement?.tagName;
+    if (activeTag !== "INPUT" && activeTag !== "TEXTAREA" && activeTag !== "SELECT") {
+      render();
+    } else {
+      document.querySelectorAll<HTMLButtonElement>(`button.mf-btn-sent[data-guard-key="${CSS.escape(key)}"]`).forEach((btn) => {
+        btn.disabled = false;
+        btn.classList.remove("mf-btn-sent");
+      });
+    }
+  }
+}
+
+async function runGuardedAction(
+  actionKey: string,
+  fn: () => Promise<boolean | void>,
+  opts: {
+    cooldownMs?: number;
+    alsoCooldownKeys?: string[];
+    sendsPrompt?: boolean;
+    setGlobalBusy?: boolean;
+  } = {}
+): Promise<void> {
+  if (inFlightActions.has(actionKey)) return;
+  const cdSec = getCooldownRemainingSec(actionKey);
+  if (cdSec > 0) {
+    showToast(`Already sent — wait ${cdSec}s before triggering again.`, "default");
+    return;
+  }
+  if (opts.sendsPrompt && threadSendInFlight) {
+    showToast("A prompt is already being sent to your thread — please wait.", "default");
+    return;
+  }
+
+  inFlightActions.add(actionKey);
+  uiState.busyButtonId = actionKey;
+  if (opts.setGlobalBusy) uiState.busy = true;
+  // Synchronously disable matching buttons in DOM before any microtask/render
+  document.querySelectorAll<HTMLButtonElement>(`button[data-guard-key="${CSS.escape(actionKey)}"]`).forEach((b) => {
+    b.disabled = true;
+  });
+  render();
+
+  let succeeded = false;
+  try {
+    const res = await fn();
+    succeeded = res !== false;
+  } finally {
+    inFlightActions.delete(actionKey);
+    if (uiState.busyButtonId === actionKey) uiState.busyButtonId = "";
+    if (opts.setGlobalBusy) uiState.busy = false;
+    if (succeeded && opts.cooldownMs) {
+      setActionCooldown(actionKey, opts.cooldownMs);
+      for (const extraKey of opts.alsoCooldownKeys || []) {
+        setActionCooldown(extraKey, opts.cooldownMs);
+      }
+    }
+    render();
+  }
+}
 
 const uiState = {
   payload: null as SuitePayload | null,
@@ -197,22 +345,59 @@ async function callServer(name: string, args: Record<string, any> = {}): Promise
   return res?.structuredContent ?? null;
 }
 
-async function sendThreadMessage(text: string): Promise<boolean> {
+type SendOutcome = "sent" | "deduped" | "busy" | "no-thread" | "error";
+
+async function sendThreadMessage(text: string, groupKey?: string): Promise<SendOutcome> {
+  const normalized = normalizePromptKey(text);
   uiState.lastLaunchPrompt = text;
   if (!uiState.canMessage) {
     uiState.lastSentNote = "Saved in Builder Suite — copy prompt below into any conversation thread to run.";
     showToast("Opened outside a thread — click 'Copy Launch Prompt' to paste into chat.", "default");
-    return false;
+    return "no-thread";
   }
+  if (threadSendInFlight) {
+    showToast("Previous prompt is still sending — prevented duplicate send.", "default");
+    return "busy";
+  }
+  const now = Date.now();
+  // Prune stale dedup entries
+  for (const [k, ts] of recentSentPrompts.entries()) {
+    if (now - ts > RECENT_PROMPT_DEDUP_MS) recentSentPrompts.delete(k);
+  }
+  for (const [k, ts] of recentSentGroups.entries()) {
+    if (now - ts > RECENT_GROUP_DEDUP_MS) recentSentGroups.delete(k);
+  }
+  const lastTs = recentSentPrompts.get(normalized);
+  if (lastTs && now - lastTs < RECENT_PROMPT_DEDUP_MS) {
+    const remSec = Math.ceil((RECENT_PROMPT_DEDUP_MS - (now - lastTs)) / 1000);
+    showToast(`Same prompt was already sent — duplicate blocked (${remSec}s cooldown).`, "default");
+    return "deduped";
+  }
+  if (groupKey) {
+    const grpTs = recentSentGroups.get(groupKey);
+    if (grpTs && now - grpTs < RECENT_GROUP_DEDUP_MS) {
+      const remSec = Math.ceil((RECENT_GROUP_DEDUP_MS - (now - grpTs)) / 1000);
+      showToast(`Workflow prompt was just sent — duplicate blocked (${remSec}s cooldown).`, "default");
+      return "deduped";
+    }
+  }
+
+  threadSendInFlight = true;
+  render();
   try {
     await app.sendMessage({ role: "user", content: [{ type: "text", text }] });
+    const sentAt = Date.now();
+    recentSentPrompts.set(normalized, sentAt);
+    if (groupKey) recentSentGroups.set(groupKey, sentAt);
     uiState.lastSentNote = `Sent to Antigravity thread at ${new Date().toLocaleTimeString([], { hour: "numeric", minute: "2-digit", second: "2-digit" })} ✓`;
-    return true;
+    return "sent";
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     uiState.lastSentNote = `Could not auto-send (${msg}) — use Re-send or copy prompt.`;
     showToast(`Could not message thread: ${msg}`, "error");
-    return false;
+    return "error";
+  } finally {
+    threadSendInFlight = false;
   }
 }
 
@@ -449,18 +634,25 @@ function renderNavContent(isMobileDrawer = false): string {
   `;
 }
 
-function renderFloatingDock(): string {
+function renderFloatingDock(guard: ActionGuardState): string {
   const p = uiState.payload;
   if (!p) return "";
 
   let statText = "";
   let ctaId = "";
   let ctaLabel = "";
+  let actionKey = "";
+  let busyText = "Working…";
+  let sentText = "Sent";
+  let sendsPrompt = false;
 
   if (uiState.screen === "setup-project") {
     statText = `${uiState.setup.projectName || "No project yet"} · ${p.platforms.find((x) => x.id === uiState.setup.platform)?.shortLabel || uiState.setup.platform}`;
     ctaId = "dock-confirm-project";
-    ctaLabel = "Confirm Project & Platform →";
+    ctaLabel = "Confirm Project &amp; Platform →";
+    actionKey = "confirm-project";
+    busyText = "Confirming…";
+    sentText = "Confirmed";
   } else if (uiState.screen === "setup-tools") {
     const count =
       (uiState.setup.featureBuilder ? 1 : 0) +
@@ -468,21 +660,34 @@ function renderFloatingDock(): string {
       (uiState.setup.errorChecker ? 1 : 0);
     statText = `${count} tool${count === 1 ? "" : "s"} selected`;
     ctaId = "dock-confirm-workflow";
-    ctaLabel = "Confirm Tools & Begin Workflow →";
+    ctaLabel = "Confirm Tools &amp; Begin Workflow →";
+    actionKey = "confirm-workflow";
+    busyText = "Launching Workflow…";
+    sentText = "Workflow Sent";
+    sendsPrompt = true;
   } else if (uiState.screen === "optimizer" && p.optimizer?.has_campaign) {
     const t = computeOptTotals(p.optimizer, uiState.opt);
     if (uiState.opt.view === "targets") {
       statText = `${t.count} target${t.count === 1 ? "" : "s"} selected · No budget committed`;
       ctaId = "dock-opt-baselines";
-      ctaLabel = "Run Baselines & Forecast ROI →";
+      ctaLabel = "Run Baselines &amp; Forecast ROI →";
+      actionKey = "opt-run-baselines";
+      busyText = "Starting Baselines…";
+      sentText = "Baselines Sent";
+      sendsPrompt = true;
     } else if (uiState.opt.view === "roi" || uiState.opt.view === "tuning") {
       statText = `${t.hours}h · ~${t.u5}% U5x / ~${t.u20}% U20x`;
       ctaId = "dock-opt-launch";
-      ctaLabel = "Confirm Budget & Launch →";
+      ctaLabel = "Confirm Budget &amp; Launch →";
+      actionKey = "opt-launch";
+      busyText = "Launching…";
+      sentText = "Launch Sent";
+      sendsPrompt = true;
     }
   }
 
   if (!ctaId) return "";
+  const btn = guardedBtn(actionKey, guard, ctaLabel, { busyText, sentText, sendsPrompt });
 
   return `
     <div class="mf-floating-dock-wrap">
@@ -497,8 +702,8 @@ function renderFloatingDock(): string {
       <div class="mf-floating-dock" data-soft-refract="true" data-radius="9999" data-blur="20" data-disp="7">
         <span class="mf-dock-stat mf-hide-xs">${esc(statText)}</span>
         <span class="mf-dock-divider"></span>
-        <button type="button" class="mf-btn mf-btn-primary" id="${ctaId}" ${uiState.busy ? "disabled" : ""}>
-          ${uiState.busy ? `<span class="mf-spinner"></span> Working…` : ctaLabel}
+        <button type="button" class="mf-btn mf-btn-primary ${btn.extraCls}" id="${ctaId}" ${btn.attrs}>
+          ${btn.html}
         </button>
       </div>
     </div>
@@ -541,9 +746,10 @@ function renderActivityStrip(): string {
   `;
 }
 
-function renderModals(): string {
+function renderModals(guard: ActionGuardState): string {
   if (!uiState.modal) return "";
   if (uiState.modal === "new-contract") {
+    const submitBtn = guardedBtn("submit-new-contract", guard, "Create Contract", { busyText: "Creating…" });
     return `
       <div class="mf-modal-backdrop" id="modal-backdrop">
         <div class="mf-modal" role="dialog" aria-label="New Feature Builder Contract">
@@ -562,12 +768,13 @@ function renderModals(): string {
           </div>
           <div class="mf-card-footer">
             <button type="button" class="mf-btn mf-btn-frosted" id="btn-cancel-modal">Cancel</button>
-            <button type="button" class="mf-btn mf-btn-primary" id="btn-submit-new-contract">Create Contract</button>
+            <button type="button" class="mf-btn mf-btn-primary ${submitBtn.extraCls}" id="btn-submit-new-contract" ${submitBtn.attrs}>${submitBtn.html}</button>
           </div>
         </div>
       </div>
     `;
   }
+  const reqBtn = guardedBtn("submit-new-req", guard, "Add Requirement", { busyText: "Adding…" });
   return `
     <div class="mf-modal-backdrop" id="modal-backdrop">
       <div class="mf-modal" role="dialog" aria-label="Add Requirement">
@@ -609,7 +816,7 @@ function renderModals(): string {
         </div>
         <div class="mf-card-footer">
           <button type="button" class="mf-btn mf-btn-frosted" id="btn-cancel-modal">Cancel</button>
-          <button type="button" class="mf-btn mf-btn-primary" id="btn-submit-new-req">Add Requirement</button>
+          <button type="button" class="mf-btn mf-btn-primary ${reqBtn.extraCls}" id="btn-submit-new-req" ${reqBtn.attrs}>${reqBtn.html}</button>
         </div>
       </div>
     </div>
@@ -637,17 +844,20 @@ function render(): void {
   }
 
   const p = uiState.payload;
+  const guard = getActionGuardState();
+  const topRefreshBtn = guardedBtn("refresh-top", guard, `${ICONS.refresh} Refresh`, { busyText: "Refreshing…" });
+  const topDemoBtn = guardedBtn("load-demo", guard, "Demo", { busyText: "Loading…" });
   let mainContent = "";
   if (uiState.screen === "setup-project") {
-    mainContent = renderSetupProjectScreen(p, uiState.setup, uiState.canMessage);
+    mainContent = renderSetupProjectScreen(p, uiState.setup, uiState.canMessage, guard);
   } else if (uiState.screen === "setup-tools") {
-    mainContent = renderSetupToolsScreen(p, uiState.setup, uiState.busyButtonId);
+    mainContent = renderSetupToolsScreen(p, uiState.setup, guard);
   } else if (uiState.screen === "feature-builder") {
-    mainContent = renderFeatureBuilderWorkspace(p, uiState.fb, uiState.canMessage, uiState.busyButtonId, uiState.lastSentNote);
+    mainContent = renderFeatureBuilderWorkspace(p, uiState.fb, uiState.canMessage, guard, uiState.lastSentNote);
   } else if (uiState.screen === "optimizer") {
-    mainContent = renderOptimizerWorkspace(p, uiState.opt, uiState.canMessage, uiState.busyButtonId, uiState.lastSentNote);
+    mainContent = renderOptimizerWorkspace(p, uiState.opt, uiState.canMessage, guard, uiState.lastSentNote);
   } else {
-    mainContent = renderErrorCheckerWorkspace(p, uiState.ec, uiState.canMessage, uiState.busyButtonId, uiState.lastSentNote);
+    mainContent = renderErrorCheckerWorkspace(p, uiState.ec, uiState.canMessage, guard, uiState.lastSentNote);
   }
 
   root.innerHTML = `
@@ -687,11 +897,11 @@ function render(): void {
               }
             </div>
             <div class="mf-toolbar-group">
-              <button type="button" class="mf-btn mf-btn-frosted" id="btn-refresh-suite" ${uiState.busyButtonId === "btn-refresh-suite" ? "disabled" : ""}>
-                ${uiState.busyButtonId === "btn-refresh-suite" ? `<span class="mf-spinner"></span> Refreshing…` : `${ICONS.refresh} Refresh`}
+              <button type="button" class="mf-btn mf-btn-frosted ${topRefreshBtn.extraCls}" id="btn-refresh-suite" ${topRefreshBtn.attrs}>
+                ${topRefreshBtn.html}
               </button>
-              <button type="button" class="mf-btn mf-btn-frosted" id="btn-top-demo" ${uiState.busyButtonId === "btn-top-demo" ? "disabled" : ""}>
-                ${uiState.busyButtonId === "btn-top-demo" ? `<span class="mf-spinner"></span> Loading…` : "Demo"}
+              <button type="button" class="mf-btn mf-btn-frosted ${topDemoBtn.extraCls}" id="btn-top-demo" ${topDemoBtn.attrs}>
+                ${topDemoBtn.html}
               </button>
             </div>
           </header>
@@ -738,10 +948,10 @@ function render(): void {
         </div>
       </dialog>
 
-      ${renderFloatingDock()}
-      ${renderFbRequirementDrawer(p, uiState.fb, fbScreenshotCache, uiState.canMessage)}
+      ${renderFloatingDock(guard)}
+      ${renderFbRequirementDrawer(p, uiState.fb, fbScreenshotCache, uiState.canMessage, guard)}
       ${renderEcEvidenceDrawer(p, uiState.ec, ecMediaCache)}
-      ${renderModals()}
+      ${renderModals(guard)}
     </div>
   `;
 
@@ -772,24 +982,28 @@ async function handleConfirmProject(): Promise<void> {
     return;
   }
 
-  uiState.busy = true;
-  render();
-  try {
-    const res = await callServer("bs_confirm_project", {
-      projectName: projectName || "Project",
-      sourceType: isDemo ? "demo" : uiState.setup.sourceTab,
-      localPath: localPath || undefined,
-      githubUrl: githubUrl || undefined,
-      platform: uiState.setup.platform,
-    });
-    if (res) syncDraftsFromPayload(res, true);
-    showToast("Project & platform confirmed — now choose your tools.", "success");
-  } catch (err) {
-    uiState.setup.blockerMessage = err instanceof Error ? err.message : String(err);
-  } finally {
-    uiState.busy = false;
-    render();
-  }
+  await runGuardedAction(
+    "confirm-project",
+    async () => {
+      try {
+        const res = await callServer("bs_confirm_project", {
+          projectName: projectName || "Project",
+          sourceType: isDemo ? "demo" : uiState.setup.sourceTab,
+          localPath: localPath || undefined,
+          githubUrl: githubUrl || undefined,
+          platform: uiState.setup.platform,
+        });
+        if (res) syncDraftsFromPayload(res, true);
+        showToast("Project & platform confirmed — now choose your tools.", "success");
+        return true;
+      } catch (err) {
+        uiState.setup.blockerMessage = err instanceof Error ? err.message : String(err);
+        showToast(uiState.setup.blockerMessage, "error");
+        return false;
+      }
+    },
+    { cooldownMs: 2500, setGlobalBusy: true }
+  );
 }
 
 async function handleConfirmWorkflow(): Promise<void> {
@@ -801,60 +1015,67 @@ async function handleConfirmWorkflow(): Promise<void> {
     return;
   }
 
-  uiState.busy = true;
-  uiState.busyButtonId = "btn-confirm-workflow";
-  render();
-  try {
-    const res = await callServer("bs_confirm_workflow", {
-      featureBuilder: uiState.setup.featureBuilder,
-      optimizer: uiState.setup.optimizer,
-      errorChecker: uiState.setup.errorChecker,
-      optimizerScope: uiState.setup.optimizerScope,
-      errorCheckerScope: uiState.setup.errorCheckerScope,
-      errorCheckerMode: uiState.setup.errorCheckerMode,
-      taskBrief: uiState.setup.taskBrief.trim(),
-      customFocusArea: uiState.setup.customFocusArea.trim(),
-    });
-    if (res) syncDraftsFromPayload(res, true);
+  await runGuardedAction(
+    "confirm-workflow",
+    async () => {
+      try {
+        const res = await callServer("bs_confirm_workflow", {
+          featureBuilder: uiState.setup.featureBuilder,
+          optimizer: uiState.setup.optimizer,
+          errorChecker: uiState.setup.errorChecker,
+          optimizerScope: uiState.setup.optimizerScope,
+          errorCheckerScope: uiState.setup.errorCheckerScope,
+          errorCheckerMode: uiState.setup.errorCheckerMode,
+          taskBrief: uiState.setup.taskBrief.trim(),
+          customFocusArea: uiState.setup.customFocusArea.trim(),
+        });
+        if (res) syncDraftsFromPayload(res, true);
 
-    const p = uiState.payload!.project;
-    const wf = uiState.payload!.workflow;
-    const stepsText = wf.order
-      .map((id) => {
-        if (id === "feature-builder") return "1. Feature Builder (6-gate adherence & live verification)";
-        if (id === "optimizer") {
-          const sc = wf.optimizerScope === "entire-app" ? "Entire App" : "Task-Related Area Only";
-          return `2. Optimizer (Scope: ${sc})`;
+        const p = uiState.payload!.project;
+        const wf = uiState.payload!.workflow;
+        const stepsText = wf.order
+          .map((id) => {
+            if (id === "feature-builder") return "1. Feature Builder (6-gate adherence & live verification)";
+            if (id === "optimizer") {
+              const sc = wf.optimizerScope === "entire-app" ? "Entire App" : "Task-Related Area Only";
+              return `2. Optimizer (Scope: ${sc} — mandatory Phase 00A full codebase survey + Phase 00B deep external research via \`record-research\` before \`record-discovery\`)`;
+            }
+            const sc = wf.errorCheckerScope === "entire-app" ? "Entire App" : "Feature / Changed Area Only";
+            return `3. Error Checker (Scope: ${sc}, Mode: ${wf.errorCheckerMode})`;
+          })
+          .join("\n- ");
+
+        const msg = [
+          `Confirmed Builder Suite workflow for **${p.projectName}** (${p.platformLabel}):`,
+          p.localPath ? `- Local Folder: \`${p.localPath}\`` : null,
+          p.githubUrl ? `- GitHub Repo: ${p.githubUrl}` : null,
+          `- Enabled Pipeline:\n- ${stepsText}`,
+          wf.taskBrief ? `- Task Brief: ${wf.taskBrief}` : null,
+          wf.customFocusArea ? `- Focus Area: ${wf.customFocusArea}` : null,
+          `\nPlease begin the first enabled stage now using the Builder Suite skills and stream live progress via \`bs_update_progress\` + \`open_builder_suite\`.`,
+        ]
+          .filter(Boolean)
+          .join("\n");
+
+        const outcome = await sendThreadMessage(msg, "workflow-launch");
+        if (outcome === "sent") {
+          showToast(`Sent workflow to Antigravity thread — starting ${wf.order[0].replace("-", " ")} ✓`, "success");
+          return true;
         }
-        const sc = wf.errorCheckerScope === "entire-app" ? "Entire App" : "Feature / Changed Area Only";
-        return `3. Error Checker (Scope: ${sc}, Mode: ${wf.errorCheckerMode})`;
-      })
-      .join("\n- ");
-
-    const msg = [
-      `Confirmed Builder Suite workflow for **${p.projectName}** (${p.platformLabel}):`,
-      p.localPath ? `- Local Folder: \`${p.localPath}\`` : null,
-      p.githubUrl ? `- GitHub Repo: ${p.githubUrl}` : null,
-      `- Enabled Pipeline:\n- ${stepsText}`,
-      wf.taskBrief ? `- Task Brief: ${wf.taskBrief}` : null,
-      wf.customFocusArea ? `- Focus Area: ${wf.customFocusArea}` : null,
-      `\nPlease begin the first enabled stage now using the Builder Suite skills and stream live progress via \`bs_update_progress\` + \`open_builder_suite\`.`,
-    ]
-      .filter(Boolean)
-      .join("\n");
-
-    const sent = await sendThreadMessage(msg);
-    if (sent) {
-      showToast(`Sent workflow to Antigravity thread — starting ${wf.order[0].replace("-", " ")} ✓`, "success");
+        return outcome === "deduped";
+      } catch (err) {
+        uiState.setup.blockerMessage = err instanceof Error ? err.message : String(err);
+        showToast(uiState.setup.blockerMessage, "error");
+        return false;
+      }
+    },
+    {
+      cooldownMs: 15_000,
+      alsoCooldownKeys: ["btn-fb-start-thread", "btn-opt-start-discovery", "btn-ec-start-qa"],
+      sendsPrompt: true,
+      setGlobalBusy: true,
     }
-  } catch (err) {
-    uiState.setup.blockerMessage = err instanceof Error ? err.message : String(err);
-    showToast(uiState.setup.blockerMessage, "error");
-  } finally {
-    uiState.busy = false;
-    uiState.busyButtonId = "";
-    render();
-  }
+  );
 }
 
 function bindEvents(): void {
@@ -894,23 +1115,25 @@ function bindEvents(): void {
   });
 
   // Refresh & Demo buttons
-  const doRefresh = async (btnId = "btn-refresh-suite") => {
-    uiState.busyButtonId = btnId;
-    render();
-    try {
-      const res = await callServer("bs_get_state", { focusScreen: uiState.screen });
-      if (res) syncDraftsFromPayload(res, false);
-      showToast("Refreshed Builder Suite state ✓", "success");
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : String(err), "error");
-    } finally {
-      uiState.busyButtonId = "";
-      render();
-    }
-  };
-  document.getElementById("btn-refresh-suite")?.addEventListener("click", () => doRefresh("btn-refresh-suite"));
-  document.getElementById("btn-mobile-refresh")?.addEventListener("click", () => doRefresh("btn-refresh-suite"));
-  document.getElementById("btn-launch-refresh")?.addEventListener("click", () => doRefresh("btn-launch-refresh"));
+  const doRefresh = (actionKey = "refresh-top") =>
+    runGuardedAction(
+      actionKey,
+      async () => {
+        try {
+          const res = await callServer("bs_get_state", { focusScreen: uiState.screen });
+          if (res) syncDraftsFromPayload(res, false);
+          showToast("Refreshed Builder Suite state ✓", "success");
+          return true;
+        } catch (err) {
+          showToast(err instanceof Error ? err.message : String(err), "error");
+          return false;
+        }
+      },
+      { cooldownMs: 1200 }
+    );
+  document.getElementById("btn-refresh-suite")?.addEventListener("click", () => doRefresh("refresh-top"));
+  document.getElementById("btn-mobile-refresh")?.addEventListener("click", () => doRefresh("refresh-top"));
+  document.getElementById("btn-launch-refresh")?.addEventListener("click", () => doRefresh("refresh-launch"));
 
   document.getElementById("btn-copy-launch-prompt")?.addEventListener("click", async () => {
     const p = uiState.payload!;
@@ -923,22 +1146,22 @@ function bindEvents(): void {
     }
   });
 
-  const doDemo = async () => {
-    uiState.busy = true;
-    uiState.busyButtonId = "btn-top-demo";
-    render();
-    try {
-      const res = await callServer("bs_load_demo", {});
-      if (res) syncDraftsFromPayload(res, true);
-      showToast("Loaded anonymized Kestrel Studio (Demo) across all 3 tools ✓", "success");
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : String(err), "error");
-    } finally {
-      uiState.busy = false;
-      uiState.busyButtonId = "";
-      render();
-    }
-  };
+  const doDemo = () =>
+    runGuardedAction(
+      "load-demo",
+      async () => {
+        try {
+          const res = await callServer("bs_load_demo", {});
+          if (res) syncDraftsFromPayload(res, true);
+          showToast("Loaded anonymized Kestrel Studio (Demo) across all 3 tools ✓", "success");
+          return true;
+        } catch (err) {
+          showToast(err instanceof Error ? err.message : String(err), "error");
+          return false;
+        }
+      },
+      { cooldownMs: 2500, setGlobalBusy: true }
+    );
   document.getElementById("btn-top-demo")?.addEventListener("click", doDemo);
   document.getElementById("btn-load-suite-demo")?.addEventListener("click", doDemo);
   document.getElementById("btn-dismiss-blocker")?.addEventListener("click", () => {
@@ -951,7 +1174,7 @@ function bindEvents(): void {
     el.addEventListener("click", () => {
       uiState.setup.sourceTab = el.dataset.sourceTab as "folder" | "github";
       uiState.setup.blockerMessage = "";
-      showToast(`Preset applied: ${btn.textContent?.trim() || preset} ✓`, "success");
+      showToast(uiState.setup.sourceTab === "github" ? "Switched to GitHub Repository source" : "Switched to Local Folder source", "default");
       render();
     });
   });
@@ -966,77 +1189,86 @@ function bindEvents(): void {
     uiState.setup.projectName = (e.target as HTMLInputElement).value;
   });
 
-  document.getElementById("btn-pick-folder")?.addEventListener("click", async () => {
-    uiState.setup.pickingFolder = true;
-    uiState.setup.blockerMessage = "";
-    render();
-    try {
-      const res = await callServer("bs_pick_folder", {});
-      if (res?.cancelled) {
-        showToast("Folder selection cancelled.");
-      } else if (res?.unsupported) {
-        uiState.setup.blockerMessage = res.reason || "Paste your project folder path below.";
-      } else if (res?.project) {
-        syncDraftsFromPayload(res, false);
-        showToast(`Detected ${res.project.projectName} (${res.project.platformLabel})`, "success");
-      }
-    } catch (err) {
-      uiState.setup.blockerMessage = err instanceof Error ? err.message : String(err);
-    } finally {
-      uiState.setup.pickingFolder = false;
+  document.getElementById("btn-pick-folder")?.addEventListener("click", () =>
+    runGuardedAction("pick-folder", async () => {
+      uiState.setup.pickingFolder = true;
+      uiState.setup.blockerMessage = "";
       render();
-    }
-  });
+      try {
+        const res = await callServer("bs_pick_folder", {});
+        if (res?.cancelled) {
+          showToast("Folder selection cancelled.");
+        } else if (res?.unsupported) {
+          uiState.setup.blockerMessage = res.reason || "Paste your project folder path below.";
+        } else if (res?.project) {
+          syncDraftsFromPayload(res, false);
+          showToast(`Detected ${res.project.projectName} (${res.project.platformLabel})`, "success");
+        }
+        return true;
+      } catch (err) {
+        uiState.setup.blockerMessage = err instanceof Error ? err.message : String(err);
+        return false;
+      } finally {
+        uiState.setup.pickingFolder = false;
+      }
+    })
+  );
 
-  const scanFolder = async (folderPath: string) => {
+  const scanFolder = (folderPath: string) => {
     if (!folderPath.trim()) {
       uiState.setup.blockerMessage = "Enter or pick a local folder path first.";
       render();
       return;
     }
-    uiState.setup.detecting = true;
-    uiState.setup.blockerMessage = "";
-    render();
-    try {
-      const res = await callServer("bs_detect_project", { folderPath: folderPath.trim() });
-      if (res) {
-        syncDraftsFromPayload(res, false);
-        showToast(`Detected ${res.project.projectName} (${res.project.platformLabel})`, "success");
-      }
-    } catch (err) {
-      uiState.setup.blockerMessage = err instanceof Error ? err.message : String(err);
-    } finally {
-      uiState.setup.detecting = false;
+    return runGuardedAction("scan-folder", async () => {
+      uiState.setup.detecting = true;
+      uiState.setup.blockerMessage = "";
       render();
-    }
+      try {
+        const res = await callServer("bs_detect_project", { folderPath: folderPath.trim() });
+        if (res) {
+          syncDraftsFromPayload(res, false);
+          showToast(`Detected ${res.project.projectName} (${res.project.platformLabel})`, "success");
+        }
+        return true;
+      } catch (err) {
+        uiState.setup.blockerMessage = err instanceof Error ? err.message : String(err);
+        return false;
+      } finally {
+        uiState.setup.detecting = false;
+      }
+    });
   };
   document.getElementById("btn-scan-folder")?.addEventListener("click", () => scanFolder(uiState.setup.folderInput));
   document.querySelectorAll<HTMLElement>("[data-quick-folder]").forEach((btn) => {
     btn.addEventListener("click", () => scanFolder(btn.dataset.quickFolder || ""));
   });
 
-  document.getElementById("btn-scan-github")?.addEventListener("click", async () => {
+  document.getElementById("btn-scan-github")?.addEventListener("click", () => {
     const gh = uiState.setup.githubInput.trim();
     if (!gh) {
       uiState.setup.blockerMessage = "Paste a GitHub repository URL or owner/repo first.";
       render();
       return;
     }
-    uiState.setup.detecting = true;
-    uiState.setup.blockerMessage = "";
-    render();
-    try {
-      const res = await callServer("bs_detect_project", { githubUrl: gh });
-      if (res) {
-        syncDraftsFromPayload(res, false);
-        showToast(`Detected ${res.project.projectName} (${res.project.platformLabel})`, "success");
-      }
-    } catch (err) {
-      uiState.setup.blockerMessage = err instanceof Error ? err.message : String(err);
-    } finally {
-      uiState.setup.detecting = false;
+    return runGuardedAction("scan-github", async () => {
+      uiState.setup.detecting = true;
+      uiState.setup.blockerMessage = "";
       render();
-    }
+      try {
+        const res = await callServer("bs_detect_project", { githubUrl: gh });
+        if (res) {
+          syncDraftsFromPayload(res, false);
+          showToast(`Detected ${res.project.projectName} (${res.project.platformLabel})`, "success");
+        }
+        return true;
+      } catch (err) {
+        uiState.setup.blockerMessage = err instanceof Error ? err.message : String(err);
+        return false;
+      } finally {
+        uiState.setup.detecting = false;
+      }
+    });
   });
 
   document.querySelectorAll<HTMLElement>("[data-select-platform]").forEach((btn) => {
@@ -1145,22 +1377,32 @@ function bindEvents(): void {
 
   // Cross-tool Handoff CTA
   document.querySelectorAll<HTMLElement>("[data-handoff-next]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
+    btn.addEventListener("click", () => {
       const next = btn.dataset.handoffNext as TopScreen;
-      const p = uiState.payload!;
-      uiState.screen = next;
-      render();
-      const label = next === "optimizer" ? "2. Optimizer" : "3. Error Checker";
-      const scope =
-        next === "optimizer"
-          ? p.workflow.optimizerScope === "entire-app"
-            ? "Entire App"
-            : "Task-Related Area Only"
-          : p.workflow.errorCheckerScope === "entire-app"
-            ? "Entire App"
-            : "Feature / Changed Area Only";
-      const files = p.handoff.touchedFiles.length ? ` Touched files: ${p.handoff.touchedFiles.join(", ")}.` : "";
-      await sendThreadMessage(`Proceed to **${label}** on **${p.project.projectName}** (${p.project.platformLabel}) with scope: **${scope}**.${files}`);
+      const targetStartKey = next === "optimizer" ? "btn-opt-start-discovery" : "btn-ec-start-qa";
+      return runGuardedAction(
+        `handoff:${next}`,
+        async () => {
+          const p = uiState.payload!;
+          uiState.screen = next;
+          const label = next === "optimizer" ? "2. Optimizer" : "3. Error Checker";
+          const scope =
+            next === "optimizer"
+              ? p.workflow.optimizerScope === "entire-app"
+                ? "Entire App"
+                : "Task-Related Area Only"
+              : p.workflow.errorCheckerScope === "entire-app"
+                ? "Entire App"
+                : "Feature / Changed Area Only";
+          const files = p.handoff.touchedFiles.length ? ` Touched files: ${p.handoff.touchedFiles.join(", ")}.` : "";
+          const outcome = await sendThreadMessage(
+            `Proceed to **${label}** on **${p.project.projectName}** (${p.project.platformLabel}) with scope: **${scope}**.${files}`
+          );
+          if (outcome === "sent") showToast(`Sent handoff to ${label} ✓`, "success");
+          return outcome === "sent" || outcome === "deduped";
+        },
+        { cooldownMs: 15_000, alsoCooldownKeys: [targetStartKey], sendsPrompt: true }
+      );
     });
   });
 
@@ -1222,75 +1464,115 @@ function bindEvents(): void {
   });
   document.getElementById("fb-drawer-note-input")?.addEventListener("input", (e) => {
     uiState.fb.composerDraft = (e.target as HTMLInputElement).value;
+    if (uiState.fb.drawerReqId) clearActionCooldown(`fb-send-note:${uiState.fb.drawerReqId}`);
   });
-  document.getElementById("btn-fb-send-note")?.addEventListener("click", async (e) => {
+  document.getElementById("btn-fb-send-note")?.addEventListener("click", (e) => {
     const reqId = (e.currentTarget as HTMLElement).dataset.reqId || "";
     const note = uiState.fb.composerDraft.trim();
     if (!note) return;
-    try {
-      const res = await callServer("fb_add_note", {
-        contractId: uiState.payload?.featureBuilder?.activeContractId,
-        id: reqId,
-        note,
-        author: "user",
-      });
-      uiState.fb.composerDraft = "";
-      if (res) syncDraftsFromPayload(res, false);
-      render();
-      await sendThreadMessage(`[Feature Builder · ${reqId}] ${note}`);
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : String(err), "error");
-    }
+    return runGuardedAction(
+      `fb-send-note:${reqId}`,
+      async () => {
+        // Clear draft synchronously before awaiting so double-click can never duplicate the same note
+        uiState.fb.composerDraft = "";
+        try {
+          const res = await callServer("fb_add_note", {
+            contractId: uiState.payload?.featureBuilder?.activeContractId,
+            id: reqId,
+            note,
+            author: "user",
+          });
+          if (res) syncDraftsFromPayload(res, false);
+          const outcome = await sendThreadMessage(`[Feature Builder · ${reqId}] ${note}`);
+          if (outcome === "sent") showToast(`Sent note for ${reqId} to thread ✓`, "success");
+          return true;
+        } catch (err) {
+          uiState.fb.composerDraft = note;
+          showToast(err instanceof Error ? err.message : String(err), "error");
+          return false;
+        }
+      },
+      { cooldownMs: 5000, sendsPrompt: uiState.canMessage }
+    );
   });
-  document.getElementById("btn-fb-work-thread")?.addEventListener("click", async (e) => {
+  document.getElementById("btn-fb-work-thread")?.addEventListener("click", (e) => {
     const reqId = (e.currentTarget as HTMLElement).dataset.reqId || "";
-    await sendThreadMessage(`Please work on and live-verify Feature Builder requirement **${reqId}** next.`);
+    return runGuardedAction(
+      `fb-work-thread:${reqId}`,
+      async () => {
+        const outcome = await sendThreadMessage(`Please work on and live-verify Feature Builder requirement **${reqId}** next.`);
+        if (outcome === "sent") showToast(`Sent ${reqId} directive to thread ✓`, "success");
+        return outcome === "sent" || outcome === "deduped";
+      },
+      { cooldownMs: 15_000, sendsPrompt: true }
+    );
   });
   document.getElementById("fb-align-feedback")?.addEventListener("input", (e) => {
     uiState.fb.alignFeedbackDraft = (e.target as HTMLInputElement).value;
+    clearActionCooldown("fb-approve-align");
   });
-  document.getElementById("btn-fb-approve-align")?.addEventListener("click", async () => {
+  document.getElementById("btn-fb-approve-align")?.addEventListener("click", () => {
     const fb = uiState.fb.alignFeedbackDraft.trim() || "Approved alignment — proceed to implementation.";
-    try {
-      const res = await callServer("fb_set_alignment", {
-        contractId: uiState.payload?.featureBuilder?.activeContractId,
-        status: "approved",
-        userFeedback: fb,
-        actor: "user",
-      });
-      uiState.fb.alignFeedbackDraft = "";
-      if (res) syncDraftsFromPayload(res, false);
-      render();
-      await sendThreadMessage(`[Feature Builder · Alignment Gate G2 Approved] ${fb}`);
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : String(err), "error");
-    }
+    return runGuardedAction(
+      "fb-approve-align",
+      async () => {
+        uiState.fb.alignFeedbackDraft = "";
+        try {
+          const res = await callServer("fb_set_alignment", {
+            contractId: uiState.payload?.featureBuilder?.activeContractId,
+            status: "approved",
+            userFeedback: fb,
+            actor: "user",
+          });
+          if (res) syncDraftsFromPayload(res, false);
+          const outcome = await sendThreadMessage(`[Feature Builder · Alignment Gate G2 Approved] ${fb}`);
+          if (outcome === "sent") showToast("Approved Alignment Gate G2 & notified thread ✓", "success");
+          return true;
+        } catch (err) {
+          uiState.fb.alignFeedbackDraft = fb;
+          showToast(err instanceof Error ? err.message : String(err), "error");
+          return false;
+        }
+      },
+      { cooldownMs: 15_000, sendsPrompt: true }
+    );
   });
-  document.getElementById("btn-fb-start-thread")?.addEventListener("click", async () => {
-    const p = uiState.payload!;
-    uiState.busyButtonId = "btn-fb-start-thread";
-    render();
-    try {
-      const upd = await callServer("bs_update_progress", {
-        tool: "feature-builder",
-        kind: "launching",
-        title: `Starting 1. Feature Builder on ${p.project.projectName}…`,
-        step: "Sent Feature Builder start directive to your Antigravity thread…",
-        percent: 15,
-      }).catch(() => null);
-      if (upd) syncDraftsFromPayload(upd, false);
-      const sent = await sendThreadMessage(
-        `Start **1. Feature Builder** on **${p.project.projectName}** (${p.project.platformLabel}): capture Phase 1 baseline, register atomic requirements, and keep the Side Pane updated.`
-      );
-      if (sent) showToast("Sent Feature Builder prompt to Antigravity thread ✓", "success");
-    } finally {
-      uiState.busyButtonId = "";
-      render();
-    }
-  });
-  document.getElementById("btn-fb-audit-thread")?.addEventListener("click", async () => {
-    await sendThreadMessage("Run the Feature Builder 6-gate audit (`fb_evaluate_gate`) and confirm all requirements and regression checks pass.");
-  });
+  document.getElementById("btn-fb-start-thread")?.addEventListener("click", () =>
+    runGuardedAction(
+      "btn-fb-start-thread",
+      async () => {
+        const p = uiState.payload!;
+        const upd = await callServer("bs_update_progress", {
+          tool: "feature-builder",
+          kind: "launching",
+          title: `Starting 1. Feature Builder on ${p.project.projectName}…`,
+          step: "Sent Feature Builder start directive to your Antigravity thread…",
+          percent: 15,
+        }).catch(() => null);
+        if (upd) syncDraftsFromPayload(upd, false);
+        const outcome = await sendThreadMessage(
+          `Start **1. Feature Builder** on **${p.project.projectName}** (${p.project.platformLabel}): capture Phase 1 baseline, register atomic requirements, and keep the Side Pane updated.`,
+          "workflow-launch"
+        );
+        if (outcome === "sent") showToast("Sent Feature Builder prompt to Antigravity thread ✓", "success");
+        return outcome === "sent" || outcome === "deduped";
+      },
+      { cooldownMs: 15_000, sendsPrompt: true }
+    )
+  );
+  document.getElementById("btn-fb-audit-thread")?.addEventListener("click", () =>
+    runGuardedAction(
+      "fb-audit-thread",
+      async () => {
+        const outcome = await sendThreadMessage(
+          "Run the Feature Builder 6-gate audit (`fb_evaluate_gate`) and confirm all requirements and regression checks pass."
+        );
+        if (outcome === "sent") showToast("Sent 6-gate audit request to thread ✓", "success");
+        return outcome === "sent" || outcome === "deduped";
+      },
+      { cooldownMs: 15_000, sendsPrompt: true }
+    )
+  );
   document.getElementById("btn-fb-copy-md")?.addEventListener("click", async () => {
     try {
       await navigator.clipboard.writeText(uiState.payload?.featureBuilder?.markdown || "");
@@ -1321,7 +1603,7 @@ function bindEvents(): void {
   document.getElementById("modal-backdrop")?.addEventListener("click", (e) => {
     if (e.target === e.currentTarget) closeModal();
   });
-  document.getElementById("btn-submit-new-contract")?.addEventListener("click", async () => {
+  document.getElementById("btn-submit-new-contract")?.addEventListener("click", () => {
     const title = (document.getElementById("m-contract-title") as HTMLInputElement)?.value.trim();
     const target = (document.getElementById("m-contract-target") as HTMLInputElement)?.value.trim();
     if (!title || !target) {
@@ -1329,18 +1611,20 @@ function bindEvents(): void {
       render();
       return;
     }
-    try {
-      const res = await callServer("fb_init_contract", { title, target });
-      uiState.modal = null;
-      if (res) syncDraftsFromPayload(res, false);
-      showToast(`Created contract "${title}"`, "success");
-      render();
-    } catch (err) {
-      uiState.modalError = err instanceof Error ? err.message : String(err);
-      render();
-    }
+    return runGuardedAction("submit-new-contract", async () => {
+      try {
+        const res = await callServer("fb_init_contract", { title, target });
+        uiState.modal = null;
+        if (res) syncDraftsFromPayload(res, false);
+        showToast(`Created contract "${title}" ✓`, "success");
+        return true;
+      } catch (err) {
+        uiState.modalError = err instanceof Error ? err.message : String(err);
+        return false;
+      }
+    });
   });
-  document.getElementById("btn-submit-new-req")?.addEventListener("click", async () => {
+  document.getElementById("btn-submit-new-req")?.addEventListener("click", () => {
     const title = (document.getElementById("m-req-title") as HTMLInputElement)?.value.trim();
     const quote = (document.getElementById("m-req-quote") as HTMLTextAreaElement)?.value.trim();
     const criteria = (document.getElementById("m-req-criteria") as HTMLInputElement)?.value.trim();
@@ -1352,25 +1636,27 @@ function bindEvents(): void {
       render();
       return;
     }
-    try {
-      const res = await callServer("fb_add_requirement", {
-        contractId: uiState.payload?.featureBuilder?.activeContractId,
-        title: title || undefined,
-        quote,
-        criteria,
-        verify,
-        priority,
-        category,
-        actor: "user",
-      });
-      uiState.modal = null;
-      if (res) syncDraftsFromPayload(res, false);
-      showToast("Added requirement to Feature Builder.", "success");
-      render();
-    } catch (err) {
-      uiState.modalError = err instanceof Error ? err.message : String(err);
-      render();
-    }
+    return runGuardedAction("submit-new-req", async () => {
+      try {
+        const res = await callServer("fb_add_requirement", {
+          contractId: uiState.payload?.featureBuilder?.activeContractId,
+          title: title || undefined,
+          quote,
+          criteria,
+          verify,
+          priority,
+          category,
+          actor: "user",
+        });
+        uiState.modal = null;
+        if (res) syncDraftsFromPayload(res, false);
+        showToast("Added requirement to Feature Builder ✓", "success");
+        return true;
+      } catch (err) {
+        uiState.modalError = err instanceof Error ? err.message : String(err);
+        return false;
+      }
+    });
   });
 
   // ── OPTIMIZER EVENTS ──────────────────────────────────────────────────────
@@ -1380,29 +1666,30 @@ function bindEvents(): void {
       render();
     });
   });
-  document.getElementById("btn-opt-start-discovery")?.addEventListener("click", async () => {
-    const p = uiState.payload!;
-    const sc = p.workflow.optimizerScope === "entire-app" ? "Entire App" : "Task-Related Area Only";
-    uiState.busyButtonId = "btn-opt-start-discovery";
-    render();
-    try {
-      const upd = await callServer("bs_update_progress", {
-        tool: "optimizer",
-        kind: "discovering",
-        title: `Scanning ${p.project.projectName} for Optimizations…`,
-        step: `Sent Optimizer discovery directive (${sc}) to your Antigravity thread…`,
-        percent: 15,
-      }).catch(() => null);
-      if (upd) syncDraftsFromPayload(upd, false);
-      const sent = await sendThreadMessage(
-        `Start **2. Optimizer** Phase 00 read-only discovery on **${p.project.projectName}** (${p.project.platformLabel}) with scope: **${sc}**. Publish benchmarkable targets to Builder Suite.`
-      );
-      if (sent) showToast("Sent Optimizer discovery prompt to Antigravity thread ✓", "success");
-    } finally {
-      uiState.busyButtonId = "";
-      render();
-    }
-  });
+  document.getElementById("btn-opt-start-discovery")?.addEventListener("click", () =>
+    runGuardedAction(
+      "btn-opt-start-discovery",
+      async () => {
+        const p = uiState.payload!;
+        const sc = p.workflow.optimizerScope === "entire-app" ? "Entire App" : "Task-Related Area Only";
+        const upd = await callServer("bs_update_progress", {
+          tool: "optimizer",
+          kind: "discovering",
+          title: `Studying ${p.project.projectName} & Researching SOTA Optimizations…`,
+          step: `Sent Optimizer Phase 00A codebase study + Phase 00B deep research directive (${sc}) to your Antigravity thread…`,
+          percent: 15,
+        }).catch(() => null);
+        if (upd) syncDraftsFromPayload(upd, false);
+        const outcome = await sendThreadMessage(
+          `Start **2. Optimizer** on **${p.project.projectName}** (${p.project.platformLabel}) with scope: **${sc}**. Execute **Phase 00A** (exhaustive read-only codebase study across all lenses) followed by **Phase 00B** (mandatory very deep external research on SOTA lossless optimizations, platform docs, and benchmarks via \`dd_campaign.py record-research\`), then publish evidence-backed targets via \`record-discovery\` to Builder Suite.`,
+          "workflow-launch"
+        );
+        if (outcome === "sent") showToast("Sent Optimizer deep research & discovery prompt to Antigravity thread ✓", "success");
+        return outcome === "sent" || outcome === "deduped";
+      },
+      { cooldownMs: 15_000, sendsPrompt: true }
+    )
+  );
   document.getElementById("btn-opt-select-all")?.addEventListener("click", () => {
     const items: any[] = uiState.payload?.optimizer?.discovery?.items || [];
     uiState.opt.selectedTargetIds = new Set(items.map((i) => i.id));
@@ -1473,93 +1760,141 @@ function bindEvents(): void {
     uiState.opt.maxUltraPctCap = (e.target as HTMLInputElement).value;
   });
 
-  const runOptBaselines = async () => {
+  const runOptBaselines = () => {
     const items: any[] = uiState.payload?.optimizer?.discovery?.items || [];
     const selected = items.filter((i) => uiState.opt.selectedTargetIds.has(i.id));
     if (!selected.length) {
       showToast("Check at least one optimization target first.", "error");
       return;
     }
-    try {
-      const res = await callServer("opt_save_benchmark_scope", {
-        preset_id: "custom",
-        optimize_everything: selected.length === items.length,
-        selected_projects: selected.map((i) => ({
-          id: i.id,
-          title: i.title,
-          category: i.category,
-          benchmark_metric: i.benchmark_metric,
-        })),
-      });
-      if (res) syncDraftsFromPayload(res, false);
-      uiState.opt.view = "roi";
-      render();
-      await sendThreadMessage(
-        `[Optimizer Stage 1 Confirmed] Run untouched baseline benchmarks & ROI forecasts on: ${selected.map((s) => s.title || s.id).join(", ")}.`
-      );
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : String(err), "error");
-    }
+    return runGuardedAction(
+      "opt-run-baselines",
+      async () => {
+        try {
+          const res = await callServer("opt_save_benchmark_scope", {
+            preset_id: "custom",
+            optimize_everything: selected.length === items.length,
+            selected_projects: selected.map((i) => ({
+              id: i.id,
+              title: i.title,
+              category: i.category,
+              benchmark_metric: i.benchmark_metric,
+            })),
+          });
+          if (res) syncDraftsFromPayload(res, false);
+          uiState.opt.view = "roi";
+          const outcome = await sendThreadMessage(
+            `[Optimizer Stage 1 Confirmed] Run untouched baseline benchmarks & ROI forecasts on: ${selected.map((s) => s.title || s.id).join(", ")}.`
+          );
+          if (outcome === "sent") showToast("Sent untouched baseline benchmark request to thread ✓", "success");
+          return outcome === "sent" || outcome === "deduped";
+        } catch (err) {
+          showToast(err instanceof Error ? err.message : String(err), "error");
+          return false;
+        }
+      },
+      { cooldownMs: 15_000, sendsPrompt: true, setGlobalBusy: true }
+    );
   };
   document.getElementById("btn-opt-run-baselines")?.addEventListener("click", runOptBaselines);
   document.getElementById("dock-opt-baselines")?.addEventListener("click", runOptBaselines);
 
-  const launchOptimizer = async () => {
+  const launchOptimizer = () => {
     const items: any[] = uiState.payload?.optimizer?.discovery?.items || [];
     const selected = items.filter((i) => uiState.opt.selectedTargetIds.has(i.id));
     if (!selected.length) {
       showToast("Select at least one target before launching Optimizer.", "error");
       return;
     }
-    try {
-      const res = await callServer("opt_save_launch_plan", {
-        preset_id: "custom",
-        optimize_everything: selected.length === items.length,
-        selected_goal: uiState.opt.selectedGoal,
-        selected_projects: selected.map((i) => ({
-          id: i.id,
-          title: i.title,
-          category: i.category,
-          benchmark_metric: i.benchmark_metric,
-          hours: uiState.opt.targetHours[i.id] ?? i.estimated_hours ?? 1.25,
-          fleet_size: uiState.opt.targetFleet[i.id] ?? 3,
-          allow_quality_degradation: false,
-        })),
-        assembly_addon: { enabled: uiState.opt.assemblyEnabled },
-        caps: {
-          max_hours: uiState.opt.maxHoursCap ? Number(uiState.opt.maxHoursCap) : null,
-          max_ultra_pct: uiState.opt.maxUltraPctCap ? Number(uiState.opt.maxUltraPctCap) : null,
-        },
-      });
-      if (res) syncDraftsFromPayload(res, false);
-      uiState.opt.view = "benchmarks";
-      render();
-      const t = computeOptTotals(uiState.payload?.optimizer, uiState.opt);
-      await sendThreadMessage(
-        `[Optimizer Budget Confirmed] Launch Gemini 4 Neon lossless RL optimization (${selected.length} target(s) · ${t.hours}h · goal=${uiState.opt.selectedGoal} · assembly=${uiState.opt.assemblyEnabled ? "ON" : "OFF"}).`
-      );
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : String(err), "error");
-    }
+    return runGuardedAction(
+      "opt-launch",
+      async () => {
+        try {
+          const res = await callServer("opt_save_launch_plan", {
+            preset_id: "custom",
+            optimize_everything: selected.length === items.length,
+            selected_goal: uiState.opt.selectedGoal,
+            selected_projects: selected.map((i) => ({
+              id: i.id,
+              title: i.title,
+              category: i.category,
+              benchmark_metric: i.benchmark_metric,
+              hours: uiState.opt.targetHours[i.id] ?? i.estimated_hours ?? 1.25,
+              fleet_size: uiState.opt.targetFleet[i.id] ?? 3,
+              allow_quality_degradation: false,
+            })),
+            assembly_addon: { enabled: uiState.opt.assemblyEnabled },
+            caps: {
+              max_hours: uiState.opt.maxHoursCap ? Number(uiState.opt.maxHoursCap) : null,
+              max_ultra_pct: uiState.opt.maxUltraPctCap ? Number(uiState.opt.maxUltraPctCap) : null,
+            },
+          });
+          if (res) syncDraftsFromPayload(res, false);
+          uiState.opt.view = "benchmarks";
+          const t = computeOptTotals(uiState.payload?.optimizer, uiState.opt);
+          const outcome = await sendThreadMessage(
+            `[Optimizer Budget Confirmed] Launch Gemini 4 Neon lossless RL optimization (${selected.length} target(s) · ${t.hours}h · goal=${uiState.opt.selectedGoal} · assembly=${uiState.opt.assemblyEnabled ? "ON" : "OFF"}).`
+          );
+          if (outcome === "sent") showToast("Sent Optimizer launch confirmation to thread ✓", "success");
+          return outcome === "sent" || outcome === "deduped";
+        } catch (err) {
+          showToast(err instanceof Error ? err.message : String(err), "error");
+          return false;
+        }
+      },
+      { cooldownMs: 15_000, sendsPrompt: true, setGlobalBusy: true }
+    );
   };
   document.getElementById("btn-opt-launch")?.addEventListener("click", launchOptimizer);
   document.getElementById("dock-opt-launch")?.addEventListener("click", launchOptimizer);
 
   document.getElementById("opt-steering-input")?.addEventListener("input", (e) => {
     uiState.opt.steeringDraft = (e.target as HTMLInputElement).value;
+    clearActionCooldown("opt-send-steering");
   });
-  document.getElementById("btn-opt-send-steering")?.addEventListener("click", async () => {
+  document.getElementById("btn-opt-send-steering")?.addEventListener("click", () => {
     const note = uiState.opt.steeringDraft.trim();
     if (!note) return;
-    try {
-      const res = await callServer("opt_post_steering", { author: "user", note });
-      uiState.opt.steeringDraft = "";
-      if (res) syncDraftsFromPayload(res, false);
-      render();
-      await sendThreadMessage(`[Optimizer Steering] ${note}`);
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : String(err), "error");
-    }
+    return runGuardedAction(
+      "opt-send-steering",
+      async () => {
+        uiState.opt.steeringDraft = "";
+        try {
+          const res = await callServer("opt_post_steering", { author: "user", note });
+          if (res) syncDraftsFromPayload(res, false);
+          const outcome = await sendThreadMessage(`[Optimizer Steering] ${note}`);
+          if (outcome === "sent") showToast("Sent steering note to Optimizer & thread ✓", "success");
+          return true;
+        } catch (err) {
+          uiState.opt.steeringDraft = note;
+          showToast(err instanceof Error ? err.message : String(err), "error");
+          return false;
+        }
+      },
+      { cooldownMs: 5000, sendsPrompt: uiState.canMessage }
+    );
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-open-link]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const url = btn.dataset.openLink || "";
+      if (!url) return;
+      if (/^https?:\/\//i.test(url)) {
+        try {
+          await app.openLink({ url });
+          showToast("Opened research source in browser ✓", "success");
+          return;
+        } catch {
+          // fallback to clipboard
+        }
+      }
+      try {
+        await navigator.clipboard.writeText(url);
+        showToast("Copied research citation URL ✓", "success");
+      } catch {
+        showToast(url, "default");
+      }
+    });
   });
 
   // ── ERROR CHECKER EVENTS ──────────────────────────────────────────────────
@@ -1569,29 +1904,30 @@ function bindEvents(): void {
       render();
     });
   });
-  document.getElementById("btn-ec-start-qa")?.addEventListener("click", async () => {
-    const p = uiState.payload!;
-    const sc = p.workflow.errorCheckerScope === "entire-app" ? "Entire App" : "Feature / Changed Area Only";
-    uiState.busyButtonId = "btn-ec-start-qa";
-    render();
-    try {
-      const upd = await callServer("bs_update_progress", {
-        tool: "error-checker",
-        kind: "launching",
-        title: `Starting 3. Error Checker on ${p.project.projectName}…`,
-        step: `Sent ${p.project.platformLabel} Error Checker directive (${sc} · ${p.workflow.errorCheckerMode}) to your Antigravity thread…`,
-        percent: 15,
-      }).catch(() => null);
-      if (upd) syncDraftsFromPayload(upd, false);
-      const sent = await sendThreadMessage(
-        `Start **3. Error Checker** on **${p.project.projectName}** (${p.project.platformLabel}) — Scope: **${sc}**, Mode: **${p.workflow.errorCheckerMode}**. Stream live progress via \`bs_update_progress\` and update Builder Suite live.`
-      );
-      if (sent) showToast("Sent Error Checker prompt to Antigravity thread ✓", "success");
-    } finally {
-      uiState.busyButtonId = "";
-      render();
-    }
-  });
+  document.getElementById("btn-ec-start-qa")?.addEventListener("click", () =>
+    runGuardedAction(
+      "btn-ec-start-qa",
+      async () => {
+        const p = uiState.payload!;
+        const sc = p.workflow.errorCheckerScope === "entire-app" ? "Entire App" : "Feature / Changed Area Only";
+        const upd = await callServer("bs_update_progress", {
+          tool: "error-checker",
+          kind: "launching",
+          title: `Starting 3. Error Checker on ${p.project.projectName}…`,
+          step: `Sent ${p.project.platformLabel} Error Checker directive (${sc} · ${p.workflow.errorCheckerMode}) to your Antigravity thread…`,
+          percent: 15,
+        }).catch(() => null);
+        if (upd) syncDraftsFromPayload(upd, false);
+        const outcome = await sendThreadMessage(
+          `Start **3. Error Checker** on **${p.project.projectName}** (${p.project.platformLabel}) — Scope: **${sc}**, Mode: **${p.workflow.errorCheckerMode}**. Stream live progress via \`bs_update_progress\` and update Builder Suite live.`,
+          "workflow-launch"
+        );
+        if (outcome === "sent") showToast("Sent Error Checker prompt to Antigravity thread ✓", "success");
+        return outcome === "sent" || outcome === "deduped";
+      },
+      { cooldownMs: 15_000, sendsPrompt: true }
+    )
+  );
   document.getElementById("ec-search")?.addEventListener("input", (e) => {
     uiState.ec.search = (e.target as HTMLInputElement).value;
     render();
@@ -1637,20 +1973,28 @@ function bindEvents(): void {
     render();
   });
   document.querySelectorAll<HTMLElement>("[data-ec-decide-cmd]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
+    btn.addEventListener("click", () => {
       const cmd = btn.dataset.ecDecideCmd || "";
+      const key = btn.dataset.ecDecideKey || `ec-decide:${cmd}`;
       if (!cmd) return;
-      if (uiState.canMessage) {
-        await sendThreadMessage(`[Error Checker Owner Ruling] Please apply this ruling: \`${cmd}\``);
-        showToast("Sent ruling directly into conversation thread.", "success");
-      } else {
-        try {
-          await navigator.clipboard.writeText(cmd);
-          showToast("Copied Error Checker ruling command!", "success");
-        } catch {
-          showToast(cmd, "default");
-        }
-      }
+      return runGuardedAction(
+        key,
+        async () => {
+          if (uiState.canMessage) {
+            const outcome = await sendThreadMessage(`[Error Checker Owner Ruling] Please apply this ruling: \`${cmd}\``);
+            if (outcome === "sent") showToast("Sent ruling directly into conversation thread ✓", "success");
+            return outcome === "sent" || outcome === "deduped";
+          }
+          try {
+            await navigator.clipboard.writeText(cmd);
+            showToast("Copied Error Checker ruling command ✓", "success");
+          } catch {
+            showToast(cmd, "default");
+          }
+          return true;
+        },
+        { cooldownMs: uiState.canMessage ? 15_000 : 2500, sendsPrompt: uiState.canMessage }
+      );
     });
   });
 }

@@ -46,6 +46,7 @@ UI_HTML_PATH = SCRIPT_DIR / "pm_ui.html"
 
 def build_dashboard_state(campaign_dir: Path) -> Dict[str, Any]:
     paths = dd.campaign_paths(campaign_dir)
+    research_dossier = dd.load_json(paths["research_dossier"], default=None)
     discovery = dd.load_json(paths["discovery"], default={"items": [], "options": []})
     benchmark_scope = dd.load_json(paths["benchmark_scope"], default=None)
     baseline_progress = dd.load_json(paths["baseline_progress"], default=None)
@@ -307,6 +308,7 @@ def build_dashboard_state(campaign_dir: Path) -> Dict[str, Any]:
         "required_model": dd.REQUIRED_MODEL,
         "workflow_stage": workflow_stage,
         "has_baselines_and_roi": has_baselines_and_roi,
+        "research_dossier": research_dossier,
         "discovery": discovery,
         "benchmark_scope": benchmark_scope,
         "baseline_progress": baseline_progress,
@@ -561,6 +563,12 @@ def _seed_demo_campaign_inner(cdir: Path) -> None:
             "benchmark_unit": "fps",
             "direction": "maximize",
             "benchmark_summary": "Median FPS & 1% low frame pacing across canonical 4K/60 HDR ProRes & H.265 clips with bit-exact frame hash parity.",
+            "researched_mechanisms": [
+                "Pre-allocated Metal 3 MTLHeap ring-buffered texture pool",
+                "Zero-copy IOSurface CVMetalTextureCache pipeline",
+            ],
+            "research_refs": ["res_metal_ring_pool"],
+            "files_involved": ["src/decoder.swift"],
             "estimated_hours": 2.5,
             "cost_or_resource_driver": "CPU/GPU frame decode & upload loop",
             "may_affect_output_quality": True,
@@ -573,6 +581,12 @@ def _seed_demo_campaign_inner(cdir: Path) -> None:
             "benchmark_unit": "ms",
             "direction": "minimize",
             "benchmark_summary": "Elapsed ms from file-open trigger to first playable decoded frame on cold and warm cache.",
+            "researched_mechanisms": [
+                "Range-mapped moov atom prefetch + lazy sample-table indexing",
+                "Pre-warmed VideoToolbox VTDecompressionSession pool",
+            ],
+            "research_refs": ["res_demux_preroll"],
+            "files_involved": ["src/decoder.swift"],
             "estimated_hours": 1.5,
             "cost_or_resource_driver": "Demuxer scan & disk I/O + VRAM warmup",
             "may_affect_output_quality": False,
@@ -585,11 +599,115 @@ def _seed_demo_campaign_inner(cdir: Path) -> None:
             "benchmark_unit": "USD",
             "direction": "minimize",
             "benchmark_summary": "Total external API billable tokens/audio minutes across 100-clip suite with identical transcript WER parity.",
+            "researched_mechanisms": [
+                "Content-hash deduplication & VAD silence-trim pre-pass",
+                "Batch prompt-cached metadata extraction requests",
+            ],
+            "research_refs": ["res_api_dedup_cache"],
+            "files_involved": ["src/decoder.swift"],
             "estimated_hours": 1.5,
             "cost_or_resource_driver": "External paid API calls & uncached retries",
             "may_affect_output_quality": True,
         },
     ]
+    demo_survey = {
+        "files_scanned_count": 84,
+        "subsystems_mapped": [
+            {
+                "name": "Decode & Metal Render Loop",
+                "paths": ["src/decoder.swift"],
+                "stack": "Swift + Metal 3 + VideoToolbox",
+                "bottlenecks_found": ["Per-frame texture allocation", "Synchronous moov atom scan"],
+            },
+            {
+                "name": "External AI Transcription Client",
+                "paths": ["src/decoder.swift"],
+                "stack": "URLSession + Cloud Transcription API",
+                "bottlenecks_found": ["Uncached repeated clip uploads"],
+            },
+        ],
+        "dependencies_audited": ["Swift 6", "Metal 3", "VideoToolbox", "AVFoundation"],
+        "lenses_covered": ["codebase", "internal-resource", "external-provider"],
+        "survey_summary": "Complete 84-file read-only codebase audit covering decode, GPU upload, demuxer startup I/O, and external transcription API calls.",
+    }
+    demo_findings = [
+        {
+            "id": "res_metal_ring_pool",
+            "topic": "Zero-Copy Metal 3 MTLHeap Ring-Buffered Texture Pooling",
+            "category": "codebase",
+            "applies_to_items": ["video_fps"],
+            "queries_run": [
+                "Apple Metal 3 MTLHeap placement textures ring buffer zero copy",
+                "CVMetalTextureCache flush cadence 4K60 ProRes playback",
+            ],
+            "sources": [
+                {
+                    "title": "Apple Developer Documentation — MTLHeap & Resource Heaps",
+                    "url": "https://developer.apple.com/documentation/metal/mtlheap",
+                    "kind": "official-docs",
+                }
+            ],
+            "key_techniques": [
+                "Pre-allocate private MTLHeap ring buffer for in-flight frames",
+                "Bind IOSurface-backed CVPixelBuffer directly via CVMetalTextureCache",
+            ],
+            "expected_impact": "+35% to +60% sustained playback FPS headroom by eliminating per-frame GPU allocation stalls.",
+            "lossless_guarantees": "Exact pixel format preserved; bit-exact SHA-256 frame hashes verified.",
+            "pitfalls_and_tradeoffs": "Requires triple-buffered semaphore fencing to prevent GPU read hazards.",
+        },
+        {
+            "id": "res_demux_preroll",
+            "topic": "Lazy MP4/MOV Sample-Table Indexing & VideoToolbox Session Warmup",
+            "category": "internal-resource",
+            "applies_to_items": ["open_to_ready"],
+            "queries_run": [
+                "MP4 moov atom lazy stbl indexing first keyframe fast open",
+                "VTDecompressionSession reuse across clips macOS VideoToolbox",
+            ],
+            "sources": [
+                {
+                    "title": "Apple Developer Documentation — VideoToolbox VTDecompressionSession",
+                    "url": "https://developer.apple.com/documentation/videotoolbox/vtdecompressionsession",
+                    "kind": "official-docs",
+                }
+            ],
+            "key_techniques": [
+                "Parse only first GOP keyframe index before opening playback, streaming remaining stbl asynchronously",
+                "Reuse warmed VTDecompressionSession across same-codec clips",
+            ],
+            "expected_impact": "-40% to -60% cold file-open latency.",
+            "lossless_guarantees": "Identical decoded first frame and complete frame table once background parse finishes.",
+            "pitfalls_and_tradeoffs": "Must handle non-faststart moov atoms at EOF via tail range read.",
+        },
+        {
+            "id": "res_api_dedup_cache",
+            "topic": "Content-Hashed Audio Deduplication & Prompt-Cached Metadata Batching",
+            "category": "external-provider",
+            "applies_to_items": ["cloud_transcription_cost"],
+            "queries_run": [
+                "audio fingerprint deduplication prompt caching LLM metadata API cost reduction",
+            ],
+            "sources": [
+                {
+                    "title": "Google AI Gemini API — Context Caching & Batch Pricing",
+                    "url": "https://ai.google.dev/gemini-api/docs/caching",
+                    "kind": "official-docs",
+                }
+            ],
+            "key_techniques": [
+                "Content-hash local SQLite transcript cache keyed on normalized audio SHA-256",
+                "Batch metadata prompts with shared cached system instructions",
+            ],
+            "expected_impact": "-30% to -55% external API spend on repeated/incremental project imports.",
+            "lossless_guarantees": "Identical transcript WER and schema output for unique audio segments.",
+            "pitfalls_and_tradeoffs": "Cache invalidation must key on model version and prompt template hash.",
+        },
+    ]
+    dd.main([
+        "record-research", "--campaign-dir", str(cdir), "--platform", "macos", "--scope", "entire-app",
+        "--codebase-survey", json.dumps(demo_survey),
+        "--research-findings", json.dumps(demo_findings),
+    ])
     options = [
         {
             "id": "option_a",

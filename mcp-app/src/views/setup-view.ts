@@ -4,7 +4,7 @@ import type {
   ScopeChoice,
   SuitePayload,
 } from "../types";
-import { esc, getPlatformToolCopy, ICONS } from "../ui-helpers";
+import { type ActionGuardState, EMPTY_GUARD, esc, getPlatformToolCopy, guardedBtn, ICONS } from "../ui-helpers";
 
 export interface SetupDraft {
   sourceTab: "folder" | "github";
@@ -73,8 +73,16 @@ function renderOnboardingStepper(activeStep: 1 | 2, payload: SuitePayload): stri
 export function renderSetupProjectScreen(
   payload: SuitePayload,
   draft: SetupDraft,
-  canMessage: boolean
+  canMessage: boolean,
+  guard: ActionGuardState = EMPTY_GUARD
 ): string {
+  const confirmProjBtn = guardedBtn("confirm-project", guard, "Confirm Project &amp; Platform →", {
+    busyText: "Confirming…",
+    sentText: "Confirmed",
+  });
+  const demoBtn = guardedBtn("load-demo", guard, "Explore Full-Suite Demo", {
+    busyText: "Loading Demo…",
+  });
   const p = payload.project;
   const attachedCount = payload.attachedRoots.length;
   const hasThreadAttachment = attachedCount > 0 || Boolean(p.githubUrl);
@@ -269,11 +277,11 @@ export function renderSetupProjectScreen(
       </div>
 
       <div class="mf-card-footer">
-        <button type="button" class="mf-btn mf-btn-frosted" id="btn-load-suite-demo">
-          Explore Full-Suite Demo
+        <button type="button" class="mf-btn mf-btn-frosted ${demoBtn.extraCls}" id="btn-load-suite-demo" ${demoBtn.attrs}>
+          ${demoBtn.html}
         </button>
-        <button type="button" class="mf-btn mf-btn-primary" id="btn-confirm-project" ${draft.detecting ? "disabled" : ""}>
-          ${draft.detecting ? `<span class="mf-spinner"></span> Detecting…` : "Confirm Project &amp; Platform →"}
+        <button type="button" class="mf-btn mf-btn-primary ${confirmProjBtn.extraCls}" id="btn-confirm-project" ${draft.detecting ? "disabled" : confirmProjBtn.attrs}>
+          ${draft.detecting ? `<span class="mf-spinner"></span> Detecting…` : confirmProjBtn.html}
         </button>
       </div>
     </div>
@@ -283,11 +291,15 @@ export function renderSetupProjectScreen(
 export function renderSetupToolsScreen(
   payload: SuitePayload,
   draft: SetupDraft,
-  busyButtonId = ""
+  guard: ActionGuardState = EMPTY_GUARD
 ): string {
   const p = payload.project;
   const copy = getPlatformToolCopy(p.platform || draft.platform);
-  const isConfirming = busyButtonId === "btn-confirm-workflow" || busyButtonId === "dock-confirm-workflow";
+  const confirmWfBtn = guardedBtn("confirm-workflow", guard, "Confirm Tools &amp; Begin Workflow →", {
+    busyText: "Launching Workflow…",
+    sentText: "Workflow Sent",
+    sendsPrompt: true,
+  });
   const order: Array<{ num: number; id: "feature-builder" | "optimizer" | "error-checker"; label: string; scope?: string }> = [];
   if (draft.featureBuilder) {
     order.push({ num: 1, id: "feature-builder", label: "Feature Builder" });
@@ -558,8 +570,8 @@ export function renderSetupToolsScreen(
         <button type="button" class="mf-btn mf-btn-frosted" data-nav-screen="setup-project">
           ← Back to Project
         </button>
-        <button type="button" class="mf-btn mf-btn-primary" id="btn-confirm-workflow" ${isConfirming ? "disabled" : ""}>
-          ${isConfirming ? `<span class="mf-spinner"></span> Launching Workflow…` : "Confirm Tools &amp; Begin Workflow →"}
+        <button type="button" class="mf-btn mf-btn-primary ${confirmWfBtn.extraCls}" id="btn-confirm-workflow" ${confirmWfBtn.attrs}>
+          ${confirmWfBtn.html}
         </button>
       </div>
     </div>

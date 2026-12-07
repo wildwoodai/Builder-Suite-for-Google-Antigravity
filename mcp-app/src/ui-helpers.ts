@@ -77,7 +77,7 @@ export function getPlatformToolCopy(platform: string): PlatformToolCopy {
           "Captures pre-change browser screenshots, breaks every request into atomic requirements, confirms UI/scope alignment, builds the feature, and proves 100% completion live with Before/After diffs and zero UI drift.",
         optSetupBadge: "Gemini 4 Neon · Core Web Vitals & API",
         optSetupDesc:
-          "Benchmarks Core Web Vitals, bundle/render latency, backend queries, and external API spend untouched first, forecasts Modest vs. Ambitious ROI, and optimizes losslessly with zero UI regressions.",
+          "Studies your full scoped codebase, conducts mandatory deep external research on SOTA lossless techniques, benchmarks Core Web Vitals/bundle/queries/API spend untouched first, forecasts ROI, and optimizes with zero UI regressions.",
         ecSetupBadge: "Web QA · DOM Adherence & Fix Loop",
         ecSetupDesc:
           "Audits interactive user flows, Chrome/Playwright rendering & frame pacing, computed-DOM UI design adherence, and async/multi-tab state & PBT invariants — with blind independent verification and rollback-safe patches.",
@@ -98,7 +98,7 @@ export function getPlatformToolCopy(platform: string): PlatformToolCopy {
           "Captures pre-change Simulator baselines, breaks every request into atomic requirements, confirms UI/scope alignment, builds your feature, and proves completion live with Before/After visual diffs.",
         optSetupBadge: "Gemini 4 Neon · Lossless iOS RL",
         optSetupDesc:
-          "Benchmarks SwiftUI/UIKit frame pacing, launch latency, memory/battery, and API spend untouched first, forecasts Modest vs. Ambitious ROI, and optimizes losslessly with zero regressions.",
+          "Studies your full scoped codebase, runs mandatory deep external research on Apple/SwiftUI/Metal lossless techniques, benchmarks frame pacing/launch/memory/API spend untouched first, forecasts ROI, and optimizes with zero regressions.",
         ecSetupBadge: "iOS Simulator QA & Guarded Fix Loop",
         ecSetupDesc:
           "Audits SwiftUI/UIKit flows on Simulator, real-world touch & animation capture, Display-P3 & 44pt UI adherence, and multi-touch/lifecycle state invariants with blind verification and safe patches.",
@@ -119,7 +119,7 @@ export function getPlatformToolCopy(platform: string): PlatformToolCopy {
           "Captures pre-change Windows app baselines, tracks atomic requirements, confirms UI/scope alignment, builds your feature, and proves completion live with Before/After visual diffs.",
         optSetupBadge: "Gemini 4 Neon · Lossless RL",
         optSetupDesc:
-          "Benchmarks CPU/GPU speed, startup latency, RAM/energy, and optional formal assembly passes untouched first, forecasts ROI, and optimizes losslessly with zero regressions.",
+          "Studies your full scoped codebase, runs mandatory deep external research on DX12/.NET/WinUI/SIMD techniques, benchmarks speed/startup/RAM untouched first, forecasts ROI, and optimizes losslessly with zero regressions.",
         ecSetupBadge: "Windows QA & Guarded Fix Loop",
         ecSetupDesc:
           "Audits WinUI/WPF/Win32 features, DXGI real-world interaction capture, DPI-normalized UI adherence, and DispatcherQueue/file-lock state invariants with blind verification and rollback-safe patches.",
@@ -140,7 +140,7 @@ export function getPlatformToolCopy(platform: string): PlatformToolCopy {
           "Captures pre-change API/CLI baselines, tracks every requirement atomically, confirms contract alignment, implements changes, and verifies live behavior with zero regressions.",
         optSetupBadge: "Gemini 4 Neon · Throughput & Cost RL",
         optSetupDesc:
-          "Benchmarks throughput, p99 latency, memory/CPU, and external API spend untouched first, forecasts Modest vs. Ambitious ROI, and optimizes losslessly with zero contract regressions.",
+          "Studies your full scoped codebase, runs mandatory deep external research on SOTA algorithms & runtime flags, benchmarks throughput/p99/memory/API spend untouched first, forecasts ROI, and optimizes losslessly.",
         ecSetupBadge: "Contract QA · State/PBT & Fix Loop",
         ecSetupDesc:
           "Audits CLI/API contracts, end-to-end workloads, regression suites, and formal TLA+/PBT concurrency & security invariants with blind independent verification and rollback-safe patches.",
@@ -161,7 +161,7 @@ export function getPlatformToolCopy(platform: string): PlatformToolCopy {
           "Captures pre-change macOS window baselines, breaks every request into atomic requirements, confirms UI/scope alignment, builds your feature, and proves 100% completion live with Before/After diffs.",
         optSetupBadge: "Gemini 4 Neon · Lossless RL",
         optSetupDesc:
-          "Benchmarks frame rate, startup latency, RAM/energy, external API spend, and optional Lean 4 Arm64 assembly untouched first, forecasts ROI, and optimizes losslessly with zero regressions.",
+          "Studies your full scoped codebase, runs mandatory deep external research on Metal/VideoToolbox/runtime/SIMD techniques, benchmarks FPS/startup/RAM/API spend untouched first, forecasts ROI, and optimizes losslessly.",
         ecSetupBadge: "macOS 4-Pillar QA & Guarded Fix Loop",
         ecSetupDesc:
           "Audits AppKit/SwiftUI/Uno features, real-world interaction & playback capture, AX/Display-P3 UI adherence, and concurrency/state invariants — with blind independent verification and rollback-safe patches.",
@@ -178,6 +178,60 @@ export function getPlatformToolCopy(platform: string): PlatformToolCopy {
   }
 }
 
+export interface ActionGuardState {
+  busyKey: string;
+  cooldownSec: Record<string, number>;
+  threadSending: boolean;
+}
+
+export const EMPTY_GUARD: ActionGuardState = {
+  busyKey: "",
+  cooldownSec: {},
+  threadSending: false,
+};
+
+export function guardedBtn(
+  actionKey: string,
+  guard: ActionGuardState,
+  defaultHtml: string,
+  opts: {
+    busyText?: string;
+    sentText?: string;
+    sendsPrompt?: boolean;
+  } = {}
+): { attrs: string; html: string; extraCls: string } {
+  const isBusy = guard.busyKey === actionKey;
+  const cd = guard.cooldownSec[actionKey] || 0;
+  const sentText = opts.sentText || "Sent";
+  const blockedByThread = Boolean(opts.sendsPrompt && guard.threadSending && !isBusy);
+  if (isBusy) {
+    return {
+      attrs: `disabled data-guard-key="${esc(actionKey)}"`,
+      html: `<span class="mf-spinner"></span> ${esc(opts.busyText || "Sending…")}`,
+      extraCls: "",
+    };
+  }
+  if (cd > 0) {
+    return {
+      attrs: `disabled data-guard-key="${esc(actionKey)}" data-sent-label="${esc(sentText)}"`,
+      html: `✓ ${esc(sentText)} (${cd}s)`,
+      extraCls: "mf-btn-sent",
+    };
+  }
+  if (blockedByThread) {
+    return {
+      attrs: `disabled data-guard-key="${esc(actionKey)}"`,
+      html: defaultHtml,
+      extraCls: "",
+    };
+  }
+  return {
+    attrs: `data-guard-key="${esc(actionKey)}"`,
+    html: defaultHtml,
+    extraCls: "",
+  };
+}
+
 export function renderLaunchingCard(opts: {
   toolBadge: string;
   title: string;
@@ -189,11 +243,18 @@ export function renderLaunchingCard(opts: {
   canMessage: boolean;
   resendBtnId: string;
   copyBtnId: string;
-  busyButtonId: string;
+  guard: ActionGuardState;
   lastSentNote: string;
 }): string {
-  const isResending = opts.busyButtonId === opts.resendBtnId;
-  const isRefreshing = opts.busyButtonId === "btn-launch-refresh";
+  const refreshBtn = guardedBtn("refresh-launch", opts.guard, `${ICONS.refresh} Refresh Now`, {
+    busyText: "Refreshing…",
+    sentText: "Refreshed",
+  });
+  const resendBtn = guardedBtn(opts.resendBtnId, opts.guard, "Re-send Prompt to Thread", {
+    busyText: "Sending…",
+    sentText: "Sent to Thread",
+    sendsPrompt: true,
+  });
   return `
     <div class="mf-launch-card">
       <div class="mf-section-head">
@@ -203,8 +264,8 @@ export function renderLaunchingCard(opts: {
           <span class="mf-status-pill">${esc(opts.scopeLabel)}</span>
           <span class="mf-status-pill mf-pill-success">Running · ${esc(opts.elapsed)}</span>
         </div>
-        <button type="button" class="mf-btn mf-btn-frosted" id="btn-launch-refresh" ${isRefreshing ? "disabled" : ""}>
-          ${isRefreshing ? `<span class="mf-spinner"></span> Refreshing…` : `${ICONS.refresh} Refresh Now`}
+        <button type="button" class="mf-btn mf-btn-frosted ${refreshBtn.extraCls}" id="btn-launch-refresh" ${refreshBtn.attrs}>
+          ${refreshBtn.html}
         </button>
       </div>
 
@@ -239,8 +300,8 @@ export function renderLaunchingCard(opts: {
         <div class="mf-action-grid">
           ${
             opts.canMessage
-              ? `<button type="button" class="mf-btn mf-btn-frosted" id="${esc(opts.resendBtnId)}" ${isResending ? "disabled" : ""}>
-                  ${isResending ? `<span class="mf-spinner"></span> Re-sending…` : "Re-send Prompt to Thread"}
+              ? `<button type="button" class="mf-btn mf-btn-frosted ${resendBtn.extraCls}" id="${esc(opts.resendBtnId)}" ${resendBtn.attrs}>
+                  ${resendBtn.html}
                 </button>`
               : `<button type="button" class="mf-btn mf-btn-primary" id="${esc(opts.copyBtnId)}">
                   Copy Launch Prompt for Chat

@@ -76,6 +76,8 @@ class TestBudgetAndDiscovery(unittest.TestCase):
                 "benchmark_unit": "fps",
                 "direction": "maximize",
                 "benchmark_summary": "Median FPS & 1% low pacing across 4K/60 ProRes & H.265 test clips under lossless frame hash parity.",
+                "researched_mechanisms": ["Pre-allocated Metal 3 MTLHeap ring buffer"],
+                "research_refs": ["res_metal"],
                 "estimated_hours": 3.0,
                 "may_affect_output_quality": True,
             },
@@ -87,6 +89,8 @@ class TestBudgetAndDiscovery(unittest.TestCase):
                 "benchmark_unit": "ms",
                 "direction": "minimize",
                 "benchmark_summary": "Elapsed ms from file-open dispatch to first decoded playable frame on cold & warm cache.",
+                "researched_mechanisms": ["Lazy MP4 sample table index + warmed VT session"],
+                "research_refs": ["res_demux"],
                 "estimated_hours": 2.0,
                 "may_affect_output_quality": False,
             },
@@ -98,15 +102,98 @@ class TestBudgetAndDiscovery(unittest.TestCase):
                 "benchmark_unit": "USD",
                 "direction": "minimize",
                 "benchmark_summary": "Total external API billable tokens/requests on 100-clip replay with identical output quality.",
+                "researched_mechanisms": ["Content-hash dedup + context caching"],
+                "research_refs": ["res_api"],
                 "estimated_hours": 1.5,
                 "cost_or_resource_driver": "External paid API calls",
                 "may_affect_output_quality": True,
             },
         ]
-        ok2, errs2, norm = dd.validate_discovery_items(good_items)
+        ok2, errs2, norm = dd.validate_discovery_items(good_items, valid_research_ids=["res_metal", "res_demux", "res_api"])
         self.assertTrue(ok2, errs2)
         self.assertEqual(len(norm), 3)
         self.assertTrue(all(item["quality_policy"] == "LOSSLESS_REQUIRED_BY_DEFAULT" for item in norm))
+
+        # Unknown research_refs must be rejected
+        ok_bad_ref, errs_bad_ref, _ = dd.validate_discovery_items(good_items, valid_research_ids=["res_metal"])
+        self.assertFalse(ok_bad_ref)
+        self.assertTrue(any("unknown finding ID" in e for e in errs_bad_ref))
+
+    def test_research_dossier_validation_enforces_depth_and_three_lenses(self) -> None:
+        shallow_survey = {
+            "files_scanned_count": 5,
+            "subsystems_mapped": [{"name": "core", "paths": ["src/"], "stack": "Swift"}],
+            "dependencies_audited": ["Swift 6"],
+            "lenses_covered": ["codebase"],  # missing internal-resource and external-provider for entire-app!
+            "survey_summary": "Too short",
+        }
+        shallow_findings = [
+            {
+                "id": "only_one",
+                "topic": "Single finding",
+                "category": "codebase",
+                "applies_to_items": ["fps"],
+                "queries_run": ["one query"],
+                "sources": [{"title": "Doc", "url": "not-a-valid-url"}],
+                "key_techniques": ["t1"],
+                "expected_impact": "",
+                "lossless_guarantees": "",
+                "pitfalls_and_tradeoffs": "",
+            }
+        ]
+        ok_bad, errs_bad, _ = dd.validate_research_dossier("entire-app", shallow_survey, shallow_findings)
+        self.assertFalse(ok_bad)
+        joined = "\n".join(errs_bad)
+        self.assertIn("missing: ['external-provider', 'internal-resource']", joined)
+        self.assertIn("at least 2 deep research entries", joined)
+        self.assertIn("at least 3 distinct research queries", joined)
+
+        deep_survey = {
+            "files_scanned_count": 96,
+            "subsystems_mapped": [
+                {"name": "Render Engine", "paths": ["src/render.swift"], "stack": "Swift + Metal 3", "bottlenecks_found": ["texture allocs"]}
+            ],
+            "dependencies_audited": ["Swift 6.0", "Metal 3", "VideoToolbox"],
+            "lenses_covered": ["codebase", "internal-resource", "external-provider"],
+            "lens_notes": {"external-provider": "Offline app; zero external paid APIs."},
+            "survey_summary": "Audited all 96 repository files across render loop, GPU allocation, disk I/O, and external SDK dependencies.",
+        }
+        deep_findings = [
+            {
+                "id": "res_metal",
+                "topic": "Metal 3 MTLHeap Ring-Buffer Texture Reuse",
+                "category": "codebase",
+                "applies_to_items": ["fps"],
+                "queries_run": ["Metal 3 MTLHeap placement texture ring buffer", "Apple Silicon unified memory texture pooling"],
+                "sources": [{"title": "Apple MTLHeap Docs", "url": "https://developer.apple.com/documentation/metal/mtlheap", "kind": "official-docs"}],
+                "key_techniques": ["Pre-allocated private MTLHeap ring buffer"],
+                "expected_impact": "+35% to +65% sustained FPS headroom.",
+                "lossless_guarantees": "Identical pixel format & bit-exact frame hashes.",
+                "pitfalls_and_tradeoffs": "Requires semaphore fencing on in-flight GPU buffers.",
+            },
+            {
+                "id": "res_demux",
+                "topic": "Zero-Copy Demuxer Prefetch & Session Reuse",
+                "category": "internal-resource",
+                "applies_to_items": ["open_latency"],
+                "queries_run": ["VTDecompressionSession reuse macOS cold start latency"],
+                "sources": [{"title": "Apple VideoToolbox Docs", "url": "https://developer.apple.com/documentation/videotoolbox", "kind": "official-docs"}],
+                "key_techniques": ["Warm VTDecompressionSession pool"],
+                "expected_impact": "-40% cold open latency.",
+                "lossless_guarantees": "Identical decoded frame output.",
+                "pitfalls_and_tradeoffs": "Reset session cleanly on pixel-format transitions.",
+            },
+        ]
+        ok_good, errs_good, dossier = dd.validate_research_dossier(
+            "entire-app",
+            deep_survey,
+            deep_findings,
+            rejected_ideas=[{"idea": "Half-res proxy scrub", "reason_rejected": "Lossy visual degradation"}],
+        )
+        self.assertTrue(ok_good, errs_good)
+        self.assertEqual(dossier["stats"]["findings_count"], 2)
+        self.assertEqual(dossier["stats"]["distinct_queries_count"], 3)
+        self.assertEqual(dossier["stats"]["rejected_ideas_count"], 1)
 
 
 class TestNoiseAndFidelity(unittest.TestCase):
@@ -220,6 +307,49 @@ class TestEndToEndCLIAndRepairLoop(unittest.TestCase):
             capture_output=True, text=True, check=False,
         )
 
+    def _record_sample_research(self, cdir: Path, target_ids: list[str], platform: str = "core") -> None:
+        survey = {
+            "files_scanned_count": 42,
+            "subsystems_mapped": [
+                {"name": "Primary Engine", "paths": ["src/"], "stack": "Native/Python", "bottlenecks_found": ["hot loop allocs"]}
+            ],
+            "dependencies_audited": ["Python 3.12", "Native Runtime"],
+            "lenses_covered": ["codebase", "internal-resource", "external-provider"],
+            "lens_notes": {"external-provider": "No paid external providers found in repo."},
+            "survey_summary": "Full 42-file read-only survey of hot paths, memory allocations, I/O startup, and external dependencies.",
+        }
+        findings = [
+            {
+                "id": "res_primary",
+                "topic": "Lock-Free Buffer Reuse & Cache-Friendly Layout",
+                "category": "codebase",
+                "applies_to_items": target_ids,
+                "queries_run": ["lock free ring buffer frame pool zero allocation", "SoA cache line prefetch hot decode loop"],
+                "sources": [{"title": "Official Platform Perf Guide", "url": "https://developer.apple.com/documentation/metal", "kind": "official-docs"}],
+                "key_techniques": ["Ring-buffered buffer pool", "Cache-aligned stride layout"],
+                "expected_impact": "+30% to +70% throughput headroom.",
+                "lossless_guarantees": "Bit-exact frame hash & output parity.",
+                "pitfalls_and_tradeoffs": "Needs deterministic slot fencing.",
+            },
+            {
+                "id": "res_io",
+                "topic": "Lazy Header Parse & Pre-Warmed Pipeline",
+                "category": "internal-resource",
+                "applies_to_items": target_ids,
+                "queries_run": ["lazy container index prefetch cold open latency"],
+                "sources": [{"title": "Systems I/O Benchmark Paper", "url": "https://arxiv.org/abs/2610.17184", "kind": "paper"}],
+                "key_techniques": ["Deferred non-critical index load"],
+                "expected_impact": "-35% cold startup latency.",
+                "lossless_guarantees": "Identical decoded state.",
+                "pitfalls_and_tradeoffs": "Guard EOF tail reads cleanly.",
+            },
+        ]
+        rr = self._run_cli(
+            "record-research", "--campaign-dir", str(cdir), "--platform", platform, "--scope", "entire-app",
+            "--codebase-survey", json.dumps(survey), "--research-findings", json.dumps(findings),
+        )
+        self.assertEqual(rr.returncode, 0, rr.stderr)
+
     def test_full_campaign_discovery_lossless_quality_repair_caps_and_victory(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -228,11 +358,13 @@ class TestEndToEndCLIAndRepairLoop(unittest.TestCase):
             (repo / "src" / "player.py").write_text("def render(): return 'v0'\n", encoding="utf-8")
             cdir = root / ".duodiscover"
 
-            # 0. Phase 00 Discovery Catalog CLI (with tiered Option A vs Option B cost packages)
+            # 0a. Mandatory Deep Research Gate: record-discovery MUST block if research_dossier.json is missing!
             disc_items = json.dumps([{
                 "id": "fps", "category": "codebase", "title": "Video FPS",
                 "benchmark_metric": "fps", "benchmark_unit": "fps", "direction": "maximize",
                 "benchmark_summary": "Median FPS on 4K clip with bit-exact frame parity.",
+                "researched_mechanisms": ["Ring-buffered buffer pool", "Cache-aligned stride layout"],
+                "research_refs": ["res_primary"],
                 "estimated_hours": 2.0, "may_affect_output_quality": True,
             }])
             disc_opts = json.dumps([
@@ -247,6 +379,12 @@ class TestEndToEndCLIAndRepairLoop(unittest.TestCase):
                     "includes_items": ["fps"], "extends_option": "option_a", "estimated_hours": 4.8, "fleet_size": 4,
                 },
             ])
+            rd_blocked = self._run_cli("record-discovery", "--campaign-dir", str(cdir), "--items", disc_items, "--options", disc_opts)
+            self.assertEqual(rd_blocked.returncode, 2)
+            self.assertIn("MANDATORY_DEEP_RESEARCH_REQUIRED", rd_blocked.stderr)
+
+            # 0b. Complete Phase 00A/00B mandatory deep research, then record-discovery succeeds!
+            self._record_sample_research(cdir, ["fps"])
             rd = self._run_cli("record-discovery", "--campaign-dir", str(cdir), "--items", disc_items, "--options", disc_opts)
             self.assertEqual(rd.returncode, 0, rd.stderr)
             disc_out = json.loads(rd.stdout)
@@ -546,6 +684,7 @@ class TestEndToEndCLIAndRepairLoop(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             cdir = Path(tmp) / "campaign"
+            self._record_sample_research(cdir, ["open_latency"])
             items = json.dumps([
                 {
                     "id": "open_latency",
@@ -555,6 +694,8 @@ class TestEndToEndCLIAndRepairLoop(unittest.TestCase):
                     "benchmark_unit": "ms",
                     "direction": "minimize",
                     "benchmark_summary": "Elapsed ms to first frame.",
+                    "researched_mechanisms": ["Deferred non-critical index load"],
+                    "research_refs": ["res_io"],
                     "estimated_hours": 1.25,
                     "may_affect_output_quality": False,
                 },
@@ -568,10 +709,12 @@ class TestEndToEndCLIAndRepairLoop(unittest.TestCase):
             t.start()
             try:
                 base = f"http://127.0.0.1:{port}"
-                # Stage 1: before baselines/goals, workflow_stage must be select_scope
+                # Stage 1: before baselines/goals, workflow_stage must be select_scope & research_dossier exposed
                 st1 = json.loads(urllib.request.urlopen(base + "/api/state").read().decode("utf-8"))
                 self.assertEqual(st1["workflow_stage"], "select_scope")
                 self.assertFalse(st1["has_baselines_and_roi"])
+                self.assertIsNotNone(st1["research_dossier"])
+                self.assertEqual(st1["research_dossier"]["stats"]["findings_count"], 2)
 
                 # Empty POST /api/benchmark-scope returns 400 with actionable blocker_id
                 req_empty = urllib.request.Request(
@@ -654,7 +797,11 @@ class TestEndToEndCLIAndRepairLoop(unittest.TestCase):
                 srv.server_close()
 
     def test_schema_wait_for_selection_git_exclude_and_assembly_prereqs(self) -> None:
-        # 1. schema subcommand
+        # 1. schema subcommand (record-research + record-discovery)
+        sc_res = self._run_cli("schema", "record-research")
+        self.assertEqual(sc_res.returncode, 0, sc_res.stderr)
+        self.assertIn("--research-findings", json.loads(sc_res.stdout)["record-research"])
+
         sc = self._run_cli("schema", "record-discovery")
         self.assertEqual(sc.returncode, 0, sc.stderr)
         schema_data = json.loads(sc.stdout)
@@ -668,7 +815,8 @@ class TestEndToEndCLIAndRepairLoop(unittest.TestCase):
             subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
             cdir = repo / ".duodiscover"
 
-            # 2. record-discovery auto-excludes repo-local campaign dir in .git/info/exclude & preserves assembly prereqs
+            # 2. record-research + record-discovery auto-exclude repo-local campaign dir in .git/info/exclude & preserve assembly prereqs
+            self._record_sample_research(cdir, ["ffv1_decode"], platform="macos")
             items = json.dumps([{
                 "id": "ffv1_decode",
                 "category": "codebase",
@@ -677,6 +825,8 @@ class TestEndToEndCLIAndRepairLoop(unittest.TestCase):
                 "benchmark_unit": "ms/frame",
                 "direction": "minimize",
                 "benchmark_summary": "Median 4K30 decode latency.",
+                "researched_mechanisms": ["Cache-aligned stride layout"],
+                "research_refs": ["res_primary"],
                 "estimated_hours": 1.0,
             }])
             asm = json.dumps({

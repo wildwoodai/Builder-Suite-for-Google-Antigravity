@@ -14,9 +14,10 @@ Runs RL-grounded, evaluation-bottlenecked optimization (**DuoDiscover**, arXiv:2
 
 > **Absolute Guarantees:**
 > 1. **Gemini 4 Neon Exclusively (`Model: "inherit"`):** Never downgrade or switch models across workers, evaluators, or critics.
-> 2. **Zero Output-Quality Degradation (Lossless by Default):** Never degrade visual, audio, numerical, or eval quality without explicit user opt-in.
-> 3. **Zero Regressions:** Any candidate breaking unit tests, surrounding features ($I_{\text{func}}$), UI ($I_{\text{UI}}$), or quality ($I_{\text{qual}}$) is strictly disqualified.
-> 4. **Zero Autonomous `git commit`:** Use isolated worktrees + `dd_campaign.py snapshot` (SHA-256 + `.patch`).
+> 2. **Mandatory Deep Codebase Study + Very Deep External Research FIRST (Phase 00A → 00B):** Before telling the user *anything* that can be optimized, you MUST thoroughly study the entire scoped codebase (Phase 00A) and then run very deep external research (Phase 00B: `search_web`, official platform/framework/compiler docs, hardware/browser optimization guides, SOTA papers/benchmarks, release notes, and external provider caching/pricing docs) and persist the dossier via `dd_campaign.py record-research`. **`dd_campaign.py record-discovery` mechanically blocks until `research_dossier.json` is recorded and every candidate cites concrete researched mechanisms & sources!**
+> 3. **Zero Output-Quality Degradation (Lossless by Default):** Never degrade visual, audio, numerical, or eval quality without explicit user opt-in.
+> 4. **Zero Regressions:** Any candidate breaking unit tests, surrounding features ($I_{\text{func}}$), UI ($I_{\text{UI}}$), or quality ($I_{\text{qual}}$) is strictly disqualified.
+> 5. **Zero Autonomous `git commit`:** Use isolated worktrees + `dd_campaign.py snapshot` (SHA-256 + `.patch`).
 
 ---
 
@@ -47,12 +48,23 @@ OPT_CLI="$HOME/.gemini/config/plugins/builder-suite/engines/optimizer/dd_campaig
 python3 "$OPT_CLI" --help
 ```
 
-1. **Stage 1 (Phase 00) — Benchmarkable Discovery (NO Budget Committed Yet):**
-   - Read [references/discovery-and-budgeting.md](./references/discovery-and-budgeting.md).
-   - Stream live progress via `bs_update_progress({ tool: "optimizer", kind: "discovering", step: "...", percent: 30 })`.
-   - Record ONLY objectively benchmarkable targets via `python3 "$OPT_CLI" record-discovery --campaign-dir "$CAMPAIGN_DIR" --platform <plat> --items '<JSON>' --options '<JSON>'`.
+1. **Stage 1 (Phase 00A → 00B → 00C) — Full Codebase Study, Very Deep External Research & Evidence-Backed Discovery (NO Budget Committed Yet):**
+   - Read [references/discovery-and-budgeting.md](./references/discovery-and-budgeting.md) and run `python3 "$OPT_CLI" schema record-research` / `schema record-discovery`.
+   - **Phase 00A — Exhaustive Codebase & Architecture Survey:** Stream live progress via `bs_update_progress({ tool: "optimizer", kind: "discovering", title: "Phase 00A · Studying Full Codebase…", step: "Mapping subsystems, hot paths, dependencies, build flags, and external calls…", percent: 20 })`. Audit every subsystem, dependency version, runtime/GPU/memory usage, and paid external provider call across the confirmed scope (all 3 lenses: `codebase`, `internal-resource`, `external-provider` for `entire-app`; focused module + callers for `task-area`). Do NOT stop after glancing at a single file.
+   - **Phase 00B — Mandatory Very Deep External Optimization Research:** Stream live progress via `bs_update_progress({ tool: "optimizer", kind: "discovering", title: "Phase 00B · Running Deep Optimization Research…", step: "Researching SOTA lossless algorithms, platform/runtime APIs, compiler flags, papers, and provider caching docs…", percent: 55 })`. After studying the codebase, actively research the exact stack, dependencies, and bottlenecks found in Phase 00A using `search_web` (and, for multi-bottleneck or large codebases, parallel read-only `research` subagents with `Model: "inherit"`). Investigate:
+     1. Official platform, hardware, framework, runtime, and compiler optimization docs & latest release features.
+     2. Peer-reviewed papers, engineering deep dives, and empirical benchmarks for the exact algorithmic/memory/rendering/I/O bottlenecks.
+     3. Alternative zero-overhead or native/SIMD/GPU/WASM/DB-engine options & exact roofline ceilings.
+     4. Metered external provider optimization docs (prompt/context caching, batch APIs, deduplication, cheaper lossless tiers, egress reduction).
+     5. Known pitfalls, hardware/browser caveats, and lossy shortcuts to explicitly reject.
+   - **Persist Research Dossier (Machine Gate):** Save the full survey + deep research findings (≥ 2 substantive findings, ≥ 3 distinct research queries, ≥ 2 cited authoritative URLs, concrete lossless mechanisms, roofline expectations, lossless guarantees, pitfalls, and rejected ideas) via:
+     ```bash
+     python3 "$OPT_CLI" record-research --campaign-dir "$CAMPAIGN_DIR" --platform <plat> --scope <entire-app|task-area> \
+       --codebase-survey @survey.json --research-findings @findings.json --rejected-ideas @rejected.json
+     ```
+   - **Phase 00C — Evidence-Backed Benchmarkable Catalog:** Stream `bs_update_progress(..., step: "Publishing research-backed benchmarkable targets…", percent: 85)`. Record ONLY objectively benchmarkable targets — each linked via `research_refs` + `researched_mechanisms` to `research_dossier.json` — via `python3 "$OPT_CLI" record-discovery --campaign-dir "$CAMPAIGN_DIR" --platform <plat> --items @items.json --options @options.json` (`record-discovery` rejects any item missing research provenance!).
    - Open the Side Pane: `open_builder_suite({ screen: "optimizer", subview: "targets" })`.
-   - Wait for the user to check options and click **`Run Baselines & Forecast ROI →`** (which writes `benchmark_scope.json` and messages this thread directly!).
+   - Wait for the user to inspect the Research Dossier + Targets, check options, and click **`Run Baselines & Forecast ROI →`** (which writes `benchmark_scope.json` and messages this thread directly!).
 2. **Stage 2 (Phase 0 & 0.5) — Untouched Baselines & Honest ROI Table:**
    - Read [references/regression-parity-and-repair.md](./references/regression-parity-and-repair.md).
    - Stream live baseline progress via `dd_campaign.py baseline-progress` and `bs_update_progress`.

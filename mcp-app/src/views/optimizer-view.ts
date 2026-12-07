@@ -1,5 +1,5 @@
 import type { OptView, SuitePayload } from "../types";
-import { esc, fmtElapsed, fmtTime, renderLaunchingCard, renderLineChartSvg } from "../ui-helpers";
+import { type ActionGuardState, EMPTY_GUARD, esc, fmtElapsed, fmtTime, guardedBtn, renderLaunchingCard, renderLineChartSvg } from "../ui-helpers";
 
 export interface OptUiState {
   view: OptView;
@@ -58,7 +58,7 @@ export function renderOptimizerWorkspace(
   payload: SuitePayload,
   ui: OptUiState,
   canMessage: boolean,
-  busyButtonId = "",
+  guard: ActionGuardState = EMPTY_GUARD,
   lastSentNote = ""
 ): string {
   const opt = payload.optimizer;
@@ -77,32 +77,37 @@ export function renderOptimizerWorkspace(
     if (alreadyLaunched) {
       return renderLaunchingCard({
         toolBadge: "2. Optimizer",
-        title: `Scanning ${payload.project.projectName || "your project"} for Benchmarkable Wins…`,
+        title: `Studying Codebase & Researching Optimizations for ${payload.project.projectName || "your project"}…`,
         projectName: payload.project.projectName || "Project",
         platformLabel: payload.project.platformLabel || payload.project.platform,
         scopeLabel,
         detail:
-          "Running a read-only discovery scan (no files edited, no RL budget committed yet). Benchmarkable targets will appear here automatically.",
+          "Phase 00A: Auditing your full scoped codebase → Phase 00B: Mandatory deep external research on SOTA lossless optimizations (no files edited, no RL budget committed yet). Your Research Dossier & benchmarkable targets will appear here automatically.",
         elapsed: fmtElapsed(payload.activity?.startedAt || wf.confirmedAt),
         canMessage,
         resendBtnId: "btn-opt-start-discovery",
         copyBtnId: "btn-copy-launch-prompt",
-        busyButtonId,
+        guard,
         lastSentNote,
       });
     }
 
-    const isStarting = busyButtonId === "btn-opt-start-discovery";
+    const startBtn = guardedBtn("btn-opt-start-discovery", guard, "Study, Research &amp; Identify Optimizations →", {
+      busyText: "Sending…",
+      sentText: "Sent to Thread",
+      sendsPrompt: true,
+    });
+    const demoBtn = guardedBtn("load-demo", guard, "Load Kestrel Studio Demo", { busyText: "Loading Demo…" });
     return `
       <div class="mf-card" style="text-align:center;align-items:center;padding:36px 24px;">
         <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:center;">
           <span class="mf-status-pill mf-pill-royal">2. Optimizer</span>
           <span class="mf-status-pill">${esc(scopeLabel)}</span>
-          <span class="mf-status-pill">Gemini 4 Neon Only · Lossless</span>
+          <span class="mf-status-pill">Deep Research First · Gemini 4 Neon · Lossless</span>
         </div>
-        <h3 class="mf-section-title" style="font-size:18px;">Discover Benchmarkable Speed, Resource &amp; API Cost Wins</h3>
-        <p class="mf-section-sub" style="max-width:560px;">
-          Optimizer runs a read-only discovery scan on your confirmed scope, measures untouched baselines first (zero budget committed upfront), forecasts Modest vs. Ambitious ROI, and executes lossless zero-regression RL optimization.
+        <h3 class="mf-section-title" style="font-size:18px;">Study Codebase, Run Deep Research &amp; Discover Lossless Wins</h3>
+        <p class="mf-section-sub" style="max-width:580px;">
+          Optimizer first studies your entire confirmed scope across code, local resources, and external APIs, then runs mandatory deep external research on SOTA lossless techniques before proposing benchmarkable targets, measuring untouched baselines, and forecasting Modest vs. Ambitious ROI.
         </p>
         ${
           payload.handoff.touchedFiles.length > 0 && wf.optimizerScope === "task-area"
@@ -114,10 +119,10 @@ export function renderOptimizerWorkspace(
         <div class="mf-action-grid" style="margin-top:6px;">
           ${
             canMessage
-              ? `<button type="button" class="mf-btn mf-btn-primary" id="btn-opt-start-discovery" ${isStarting ? "disabled" : ""}>${isStarting ? `<span class="mf-spinner"></span> Scanning…` : "Scan &amp; Identify Optimizations in Thread →"}</button>`
+              ? `<button type="button" class="mf-btn mf-btn-primary ${startBtn.extraCls}" id="btn-opt-start-discovery" ${startBtn.attrs}>${startBtn.html}</button>`
               : ""
           }
-          <button type="button" class="mf-btn mf-btn-frosted" id="btn-load-suite-demo">Load Kestrel Studio Demo</button>
+          <button type="button" class="mf-btn mf-btn-frosted ${demoBtn.extraCls}" id="btn-load-suite-demo" ${demoBtn.attrs}>${demoBtn.html}</button>
         </div>
       </div>
     `;
@@ -132,8 +137,15 @@ export function renderOptimizerWorkspace(
   const totals = computeOptTotals(opt, ui);
   const nextToolId = wf.order[wf.order.indexOf("optimizer") + 1] || null;
 
+  const handoffBtn = nextToolId
+    ? guardedBtn(`handoff:${nextToolId}`, guard, "Proceed to 3. Error Checker →", {
+        busyText: "Handing off…",
+        sentText: "Sent to Thread",
+        sendsPrompt: true,
+      })
+    : null;
   const handoffBanner =
-    wins.length > 0 && nextToolId
+    wins.length > 0 && nextToolId && handoffBtn
       ? `
       <div class="mf-handoff-banner">
         <div>
@@ -142,8 +154,8 @@ export function renderOptimizerWorkspace(
             Ready to hand off to <strong>3. Error Checker (${wf.errorCheckerScope === "entire-app" ? "Entire App" : "Affected Area Only"})</strong> for full 4-pillar QA sign-off.
           </div>
         </div>
-        <button type="button" class="mf-btn mf-btn-success" data-handoff-next="${nextToolId}">
-          Proceed to 3. Error Checker →
+        <button type="button" class="mf-btn mf-btn-success ${handoffBtn.extraCls}" data-handoff-next="${nextToolId}" ${handoffBtn.attrs}>
+          ${handoffBtn.html}
         </button>
       </div>
     `
@@ -152,12 +164,135 @@ export function renderOptimizerWorkspace(
   let subHtml = "";
 
   if (ui.view === "targets") {
+    const dossier = opt.research_dossier || null;
+    const survey = dossier?.codebase_survey || null;
+    const findings: any[] = dossier?.research_findings || [];
+    const rejectedIdeas: any[] = dossier?.rejected_ideas || [];
+    const stats = dossier?.stats || {};
+
+    const dossierHtml = dossier
+      ? `
+      <div class="mf-card">
+        <div class="mf-section-head" style="flex-wrap:nowrap;align-items:flex-start;">
+          <div style="min-width:0;flex:1;">
+            <h3 class="mf-section-title">Phase 00A &amp; 00B · Codebase Survey &amp; Deep Research Dossier</h3>
+            <p class="mf-section-sub">${esc(survey?.survey_summary || "Completed full scoped codebase study and external SOTA optimization research before proposing targets.")}</p>
+          </div>
+          <span class="mf-status-pill mf-pill-success">Research Verified ✓</span>
+        </div>
+
+        <div class="mf-chip-list">
+          <span class="mf-status-pill mf-pill-royal">${esc(stats.files_scanned_count ?? survey?.files_scanned_count ?? 0)} files studied</span>
+          <span class="mf-status-pill">${esc(stats.subsystems_count ?? survey?.subsystems_mapped?.length ?? 0)} subsystems mapped</span>
+          <span class="mf-status-pill mf-pill-success">${esc(stats.findings_count ?? findings.length)} deep research findings</span>
+          <span class="mf-status-pill">${esc(stats.distinct_queries_count ?? 0)} queries · ${esc(stats.sources_count ?? 0)} cited sources</span>
+          ${
+            Array.isArray(survey?.dependencies_audited) && survey.dependencies_audited.length > 0
+              ? survey.dependencies_audited
+                  .slice(0, 5)
+                  .map((d: string) => `<span class="mf-chip">${esc(d)}</span>`)
+                  .join("")
+              : ""
+          }
+        </div>
+
+        <div style="display:flex;flex-direction:column;gap:8px;">
+          ${findings
+            .map(
+              (f: any, idx: number) => `
+              <details class="mf-research-accordion" ${idx === 0 ? "open" : ""}>
+                <summary class="mf-research-summary">
+                  <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0;">
+                    <span class="mf-status-pill mf-pill-royal">${esc(f.category || "codebase")}</span>
+                    <strong style="font-size:13px;color:var(--mf-ink-strong);">${esc(f.topic || f.id)}</strong>
+                  </div>
+                  <span style="font-size:11.5px;color:var(--mf-ink-muted);white-space:nowrap;">${(f.sources || []).length} source${(f.sources || []).length === 1 ? "" : "s"} · ${(f.key_techniques || []).length} technique${(f.key_techniques || []).length === 1 ? "" : "s"}</span>
+                </summary>
+                <div class="mf-research-body">
+                  ${
+                    Array.isArray(f.key_techniques) && f.key_techniques.length
+                      ? `
+                      <div>
+                        <div class="mf-research-label">Researched Lossless Techniques</div>
+                        <ul class="mf-research-list">
+                          ${f.key_techniques.map((t: string) => `<li>${esc(t)}</li>`).join("")}
+                        </ul>
+                      </div>
+                    `
+                      : ""
+                  }
+                  <div class="mf-card-grid-3">
+                    <div class="mf-card-subtle">
+                      <div class="mf-research-label">Expected Roofline / Impact</div>
+                      <div style="font-size:12px;color:var(--mf-ink-primary);line-height:1.45;">${esc(f.expected_impact || "—")}</div>
+                    </div>
+                    <div class="mf-card-subtle">
+                      <div class="mf-research-label">Lossless Guarantee</div>
+                      <div style="font-size:12px;color:var(--mf-ink-primary);line-height:1.45;">${esc(f.lossless_guarantees || "Bit-exact / lossless parity required.")}</div>
+                    </div>
+                    <div class="mf-card-subtle">
+                      <div class="mf-research-label">Pitfalls &amp; Tradeoffs</div>
+                      <div style="font-size:12px;color:var(--mf-ink-primary);line-height:1.45;">${esc(f.pitfalls_and_tradeoffs || "—")}</div>
+                    </div>
+                  </div>
+                  ${
+                    Array.isArray(f.sources) && f.sources.length
+                      ? `
+                      <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                        <span class="mf-research-label" style="margin:0;">Sources:</span>
+                        ${f.sources
+                          .map(
+                            (s: any) => `
+                            <button type="button" class="mf-source-link" data-open-link="${esc(s.url || "")}" title="${esc(s.url || "")}">
+                              ${esc(s.title || s.url)} ↗
+                            </button>
+                          `
+                          )
+                          .join("")}
+                      </div>
+                    `
+                      : ""
+                  }
+                </div>
+              </details>
+            `
+            )
+            .join("")}
+
+          ${
+            rejectedIdeas.length > 0
+              ? `
+              <details class="mf-research-accordion">
+                <summary class="mf-research-summary">
+                  <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                    <span class="mf-status-pill mf-pill-warning">Ruled Out (${rejectedIdeas.length})</span>
+                    <strong style="font-size:12.5px;color:var(--mf-ink-strong);">Researched Ideas Explicitly Rejected (Lossy or Low-ROI)</strong>
+                  </div>
+                  <span style="font-size:11.5px;color:var(--mf-ink-muted);">Inspect ▾</span>
+                </summary>
+                <div class="mf-research-body">
+                  <ul class="mf-research-list">
+                    ${rejectedIdeas
+                      .map((r: any) => `<li><strong>${esc(r.idea || "")}:</strong> ${esc(r.reason_rejected || "")}</li>`)
+                      .join("")}
+                  </ul>
+                </div>
+              </details>
+            `
+              : ""
+          }
+        </div>
+      </div>
+    `
+      : "";
+
     subHtml = `
+      ${dossierHtml}
       <div class="mf-card">
         <div class="mf-section-head">
           <div>
-            <h3 class="mf-section-title">Stage 1 · Select Benchmarkable Targets (No RL Budget Committed Yet)</h3>
-            <p class="mf-section-sub">Pick which opportunities to benchmark untouched first so we can compute honest ROI before you commit weekly quota.</p>
+            <h3 class="mf-section-title">Stage 1 · Select Research-Backed Benchmarkable Targets (No RL Budget Committed Yet)</h3>
+            <p class="mf-section-sub">Pick which researched opportunities to benchmark untouched first so we can compute honest ROI before you commit weekly quota.</p>
           </div>
           <div class="mf-action-grid">
             <button type="button" class="mf-btn mf-btn-frosted" id="btn-opt-select-all">Select All (${items.length})</button>
@@ -178,6 +313,8 @@ export function renderOptimizerWorkspace(
           ${items
             .map((it: any) => {
               const checked = ui.selectedTargetIds.has(it.id);
+              const mechs: string[] = Array.isArray(it.researched_mechanisms) ? it.researched_mechanisms : [];
+              const refs: string[] = Array.isArray(it.research_refs) ? it.research_refs : [];
               return `
                 <label class="mf-card ${checked ? "mf-card-selected" : ""}" style="cursor:pointer;">
                   <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:10px;">
@@ -188,6 +325,18 @@ export function renderOptimizerWorkspace(
                     <span class="mf-status-pill mf-pill-royal">${esc(it.category || "codebase")}</span>
                   </div>
                   <div style="font-size:12.5px;color:var(--mf-ink-secondary);line-height:1.45;">${esc(it.benchmark_summary || "")}</div>
+                  ${
+                    mechs.length > 0
+                      ? `
+                      <div class="mf-card-subtle" style="padding:8px 10px;">
+                        <div class="mf-research-label" style="margin-bottom:4px;">Researched Lossless Approach${refs.length ? ` (${refs.length} ref${refs.length === 1 ? "" : "s"})` : ""}</div>
+                        <ul class="mf-research-list">
+                          ${mechs.slice(0, 3).map((m: string) => `<li>${esc(m)}</li>`).join("")}
+                        </ul>
+                      </div>
+                    `
+                      : ""
+                  }
                   <div class="mf-card-footer">
                     <span class="mf-mono" style="color:var(--mf-ink-muted);">${esc(it.benchmark_metric || "")} (${esc(it.direction || "improve")})</span>
                     <span class="mf-status-pill">${it.may_affect_output_quality ? "Lossless Guarded" : "Pure Speed"}</span>
@@ -202,9 +351,14 @@ export function renderOptimizerWorkspace(
           <span style="font-size:12.5px;color:var(--mf-ink-secondary);">
             ${totals.count} of ${items.length} target(s) checked for untouched baseline benchmarking.
           </span>
-          <button type="button" class="mf-btn mf-btn-primary" id="btn-opt-run-baselines">
-            Run Baselines &amp; Forecast ROI →
-          </button>
+          ${(() => {
+            const b = guardedBtn("opt-run-baselines", guard, "Run Baselines &amp; Forecast ROI →", {
+              busyText: "Starting Baselines…",
+              sentText: "Baselines Sent",
+              sendsPrompt: true,
+            });
+            return `<button type="button" class="mf-btn mf-btn-primary ${b.extraCls}" id="btn-opt-run-baselines" ${b.attrs}>${b.html}</button>`;
+          })()}
         </div>
       </div>
     `;
@@ -345,7 +499,14 @@ export function renderOptimizerWorkspace(
 
       <div class="mf-card-footer" style="padding:0;border:none;">
         <button type="button" class="mf-btn mf-btn-frosted" data-opt-view="tuning">Fine-Tune Sliders (Optional)</button>
-        <button type="button" class="mf-btn mf-btn-primary" id="btn-opt-launch">Confirm Budget &amp; Launch Optimizer →</button>
+        ${(() => {
+          const b = guardedBtn("opt-launch", guard, "Confirm Budget &amp; Launch Optimizer →", {
+            busyText: "Launching…",
+            sentText: "Launch Sent",
+            sendsPrompt: true,
+          });
+          return `<button type="button" class="mf-btn mf-btn-primary ${b.extraCls}" id="btn-opt-launch" ${b.attrs}>${b.html}</button>`;
+        })()}
       </div>
     `;
   } else if (ui.view === "tuning") {
@@ -403,7 +564,14 @@ export function renderOptimizerWorkspace(
 
         <div class="mf-card-footer">
           <button type="button" class="mf-btn mf-btn-frosted" data-opt-view="roi">← Back to ROI &amp; Goals</button>
-          <button type="button" class="mf-btn mf-btn-primary" id="btn-opt-launch">Confirm Budget &amp; Launch Optimizer →</button>
+          ${(() => {
+            const b = guardedBtn("opt-launch", guard, "Confirm Budget &amp; Launch Optimizer →", {
+              busyText: "Launching…",
+              sentText: "Launch Sent",
+              sendsPrompt: true,
+            });
+            return `<button type="button" class="mf-btn mf-btn-primary ${b.extraCls}" id="btn-opt-launch" ${b.attrs}>${b.html}</button>`;
+          })()}
         </div>
       </div>
     `;
@@ -522,9 +690,14 @@ export function renderOptimizerWorkspace(
         </div>
         <div class="mf-input-row">
           <input type="text" class="mf-input mf-input-compact" id="opt-steering-input" placeholder="Steer Optimizer (e.g., focus on cold startup latency next)…" value="${esc(ui.steeringDraft)}" />
-          <button type="button" class="mf-btn mf-btn-primary" id="btn-opt-send-steering">
-            ${canMessage ? "Steer in Thread →" : "Log to MEMORY.md"}
-          </button>
+          ${(() => {
+            const b = guardedBtn("opt-send-steering", guard, canMessage ? "Steer in Thread →" : "Log to MEMORY.md", {
+              busyText: "Sending…",
+              sentText: "Sent",
+              sendsPrompt: canMessage,
+            });
+            return `<button type="button" class="mf-btn mf-btn-primary ${b.extraCls}" id="btn-opt-send-steering" ${b.attrs}>${b.html}</button>`;
+          })()}
         </div>
       </div>
     `;

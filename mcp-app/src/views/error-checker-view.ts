@@ -1,5 +1,5 @@
 import type { EcView, SuitePayload } from "../types";
-import { esc, fmtElapsed, getPlatformToolCopy, renderLaunchingCard, safeHex } from "../ui-helpers";
+import { type ActionGuardState, EMPTY_GUARD, esc, fmtElapsed, getPlatformToolCopy, guardedBtn, renderLaunchingCard, safeHex } from "../ui-helpers";
 
 export interface EcUiState {
   view: EcView;
@@ -32,7 +32,7 @@ export function renderErrorCheckerWorkspace(
   payload: SuitePayload,
   ui: EcUiState,
   canMessage: boolean,
-  busyButtonId = "",
+  guard: ActionGuardState = EMPTY_GUARD,
   lastSentNote = ""
 ): string {
   const ec = payload.errorChecker;
@@ -66,12 +66,17 @@ export function renderErrorCheckerWorkspace(
         canMessage,
         resendBtnId: "btn-ec-start-qa",
         copyBtnId: "btn-copy-launch-prompt",
-        busyButtonId,
+        guard,
         lastSentNote,
       });
     }
 
-    const isStarting = busyButtonId === "btn-ec-start-qa";
+    const startBtn = guardedBtn("btn-ec-start-qa", guard, "Start Error Checker in Thread →", {
+      busyText: "Sending to Thread…",
+      sentText: "Sent to Thread",
+      sendsPrompt: true,
+    });
+    const demoBtn = guardedBtn("load-demo", guard, "Load Kestrel Studio Demo", { busyText: "Loading Demo…" });
     return `
       <div class="mf-card" style="text-align:center;align-items:center;padding:36px 24px;">
         <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:center;">
@@ -93,10 +98,10 @@ export function renderErrorCheckerWorkspace(
         <div class="mf-action-grid" style="margin-top:6px;">
           ${
             canMessage
-              ? `<button type="button" class="mf-btn mf-btn-primary" id="btn-ec-start-qa" ${isStarting ? "disabled" : ""}>${isStarting ? `<span class="mf-spinner"></span> Sending to Thread…` : "Start Error Checker in Thread →"}</button>`
+              ? `<button type="button" class="mf-btn mf-btn-primary ${startBtn.extraCls}" id="btn-ec-start-qa" ${startBtn.attrs}>${startBtn.html}</button>`
               : ""
           }
-          <button type="button" class="mf-btn mf-btn-frosted" id="btn-load-suite-demo">Load Kestrel Studio Demo</button>
+          <button type="button" class="mf-btn mf-btn-frosted ${demoBtn.extraCls}" id="btn-load-suite-demo" ${demoBtn.attrs}>${demoBtn.html}</button>
         </div>
       </div>
     `;
@@ -353,17 +358,41 @@ export function renderErrorCheckerWorkspace(
                       <div class="mf-action-grid">
                         ${
                           item.copy_confirm
-                            ? `<button type="button" class="mf-btn mf-btn-primary" data-ec-decide-cmd="${esc(item.copy_confirm)}" data-ec-decide-idx="${idx}">Confirm Rule / Row →</button>`
+                            ? (() => {
+                                const k = `ec-decide:${idx}:confirm`;
+                                const b = guardedBtn(k, guard, "Confirm Rule / Row →", {
+                                  busyText: "Sending…",
+                                  sentText: "Ruling Sent",
+                                  sendsPrompt: canMessage,
+                                });
+                                return `<button type="button" class="mf-btn mf-btn-primary ${b.extraCls}" data-ec-decide-cmd="${esc(item.copy_confirm)}" data-ec-decide-key="${esc(k)}" ${b.attrs}>${b.html}</button>`;
+                              })()
                             : ""
                         }
                         ${
                           item.copy_spot
-                            ? `<button type="button" class="mf-btn mf-btn-frosted" data-ec-decide-cmd="${esc(item.copy_spot)}">Spot-Check Only</button>`
+                            ? (() => {
+                                const k = `ec-decide:${idx}:spot`;
+                                const b = guardedBtn(k, guard, "Spot-Check Only", {
+                                  busyText: "Sending…",
+                                  sentText: "Ruling Sent",
+                                  sendsPrompt: canMessage,
+                                });
+                                return `<button type="button" class="mf-btn mf-btn-frosted ${b.extraCls}" data-ec-decide-cmd="${esc(item.copy_spot)}" data-ec-decide-key="${esc(k)}" ${b.attrs}>${b.html}</button>`;
+                              })()
                             : ""
                         }
                         ${
                           item.copy_waive
-                            ? `<button type="button" class="mf-btn mf-btn-frosted" data-ec-decide-cmd="${esc(item.copy_waive)}">Approve Waiver</button>`
+                            ? (() => {
+                                const k = `ec-decide:${idx}:waive`;
+                                const b = guardedBtn(k, guard, "Approve Waiver", {
+                                  busyText: "Sending…",
+                                  sentText: "Waiver Sent",
+                                  sendsPrompt: canMessage,
+                                });
+                                return `<button type="button" class="mf-btn mf-btn-frosted ${b.extraCls}" data-ec-decide-cmd="${esc(item.copy_waive)}" data-ec-decide-key="${esc(k)}" ${b.attrs}>${b.html}</button>`;
+                              })()
                             : ""
                         }
                       </div>

@@ -2024,6 +2024,105 @@ html, body {
 }
 
 /* ============================================================================
+   9.5. OPTIMIZER DEEP RESEARCH DOSSIER ACCORDIONS
+   ============================================================================ */
+.mf-research-accordion {
+  border: 1px solid var(--mf-border-hairline);
+  border-radius: var(--mf-r-control);
+  background: var(--mf-alabaster-50);
+  overflow: hidden;
+  transition: border-color 140ms ease;
+}
+
+.mf-research-accordion[open] {
+  border-color: var(--mf-border-active);
+  background: var(--mf-solid-white);
+}
+
+.mf-research-summary {
+  list-style: none;
+  cursor: pointer;
+  padding: 11px 14px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  user-select: none;
+}
+
+.mf-research-summary::-webkit-details-marker {
+  display: none;
+}
+
+.mf-research-summary:hover {
+  background: var(--mf-accent-soft);
+}
+
+.mf-research-body {
+  padding: 0 14px 14px 14px;
+  border-top: 1px solid var(--mf-border-hairline);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-top: 12px;
+}
+
+.mf-research-label {
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--mf-ink-muted);
+  margin-bottom: 4px;
+}
+
+.mf-research-list {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12.5px;
+  color: var(--mf-ink-primary);
+  line-height: 1.45;
+}
+
+.mf-source-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 26px;
+  padding: 0 10px;
+  border-radius: var(--mf-r-pill);
+  border: 1px solid var(--mf-border-hairline);
+  background: var(--mf-alabaster-50);
+  color: var(--mf-royal-600);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 140ms ease, border-color 140ms ease, transform 90ms ease;
+}
+
+.mf-source-link:hover {
+  background: var(--mf-accent-soft);
+  border-color: var(--mf-border-active);
+}
+
+.mf-source-link:active {
+  transform: scale(0.975);
+}
+
+.mf-btn.mf-btn-sent,
+.mf-btn.mf-btn-sent:disabled {
+  background: var(--mf-success-soft);
+  color: var(--mf-success);
+  border-color: var(--mf-success);
+  opacity: 0.92;
+  cursor: default;
+  box-shadow: none;
+}
+
+/* ============================================================================
    10. MANDATORY ACCESSIBILITY FALLBACKS
    ============================================================================ */
 @media (prefers-reduced-transparency: reduce) {

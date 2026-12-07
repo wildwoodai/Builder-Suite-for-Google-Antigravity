@@ -1,5 +1,5 @@
 import type { FbView, SuitePayload } from "../types";
-import { esc, fmtElapsed, fmtTime, renderLaunchingCard, renderLineChartSvg, shortFile } from "../ui-helpers";
+import { type ActionGuardState, EMPTY_GUARD, esc, fmtElapsed, fmtTime, guardedBtn, renderLaunchingCard, renderLineChartSvg, shortFile } from "../ui-helpers";
 
 export interface FbUiState {
   view: FbView;
@@ -49,7 +49,7 @@ export function renderFeatureBuilderWorkspace(
   payload: SuitePayload,
   ui: FbUiState,
   canMessage: boolean,
-  busyButtonId = "",
+  guard: ActionGuardState = EMPTY_GUARD,
   lastSentNote = ""
 ): string {
   const fb = payload.featureBuilder;
@@ -72,12 +72,17 @@ export function renderFeatureBuilderWorkspace(
         canMessage,
         resendBtnId: "btn-fb-start-thread",
         copyBtnId: "btn-copy-launch-prompt",
-        busyButtonId,
+        guard,
         lastSentNote,
       });
     }
 
-    const isStarting = busyButtonId === "btn-fb-start-thread";
+    const startBtn = guardedBtn("btn-fb-start-thread", guard, "Start Feature Builder in Thread →", {
+      busyText: "Starting…",
+      sentText: "Sent to Thread",
+      sendsPrompt: true,
+    });
+    const demoBtn = guardedBtn("load-demo", guard, "Load Kestrel Studio Demo", { busyText: "Loading Demo…" });
     return `
       <div class="mf-card" style="text-align:center;align-items:center;padding:36px 24px;">
         <span class="mf-status-pill mf-pill-royal">1. Feature Builder</span>
@@ -88,11 +93,11 @@ export function renderFeatureBuilderWorkspace(
         <div class="mf-action-grid" style="margin-top:6px;">
           ${
             canMessage
-              ? `<button type="button" class="mf-btn mf-btn-primary" id="btn-fb-start-thread" ${isStarting ? "disabled" : ""}>${isStarting ? `<span class="mf-spinner"></span> Starting…` : "Start Feature Builder in Thread →"}</button>`
+              ? `<button type="button" class="mf-btn mf-btn-primary ${startBtn.extraCls}" id="btn-fb-start-thread" ${startBtn.attrs}>${startBtn.html}</button>`
               : ""
           }
           <button type="button" class="mf-btn mf-btn-frosted" id="btn-fb-new-contract">+ Create Contract</button>
-          <button type="button" class="mf-btn mf-btn-frosted" id="btn-load-suite-demo">Load Kestrel Studio Demo</button>
+          <button type="button" class="mf-btn mf-btn-frosted ${demoBtn.extraCls}" id="btn-load-suite-demo" ${demoBtn.attrs}>${demoBtn.html}</button>
         </div>
       </div>
     `;
@@ -114,8 +119,15 @@ export function renderFeatureBuilderWorkspace(
 
   // Next-tool handoff banner when Feature Builder reaches 6/6 gates PASS
   const nextToolId = wf.order[wf.order.indexOf("feature-builder") + 1] || null;
+  const handoffBtn = nextToolId
+    ? guardedBtn(`handoff:${nextToolId}`, guard, `Proceed to ${nextToolId === "optimizer" ? "2. Optimizer" : "3. Error Checker"} →`, {
+        busyText: "Handing off…",
+        sentText: "Sent to Thread",
+        sendsPrompt: true,
+      })
+    : null;
   const handoffBanner =
-    ev.passed && nextToolId
+    ev.passed && nextToolId && handoffBtn
       ? `
       <div class="mf-handoff-banner">
         <div>
@@ -124,14 +136,19 @@ export function renderFeatureBuilderWorkspace(
             ${fb.touchedFiles?.length ? `${fb.touchedFiles.length} touched file(s) ready for scoped handoff.` : "Ready to continue to the next stage in your pipeline."}
           </div>
         </div>
-        <button type="button" class="mf-btn mf-btn-success" data-handoff-next="${nextToolId}">
-          Proceed to ${nextToolId === "optimizer" ? "2. Optimizer" : "3. Error Checker"} →
+        <button type="button" class="mf-btn mf-btn-success ${handoffBtn.extraCls}" data-handoff-next="${nextToolId}" ${handoffBtn.attrs}>
+          ${handoffBtn.html}
         </button>
       </div>
     `
       : "";
 
   // Alignment Gate G2 Banner
+  const alignBtn = guardedBtn("fb-approve-align", guard, "Approve &amp; Continue Thread →", {
+    busyText: "Approving…",
+    sentText: "Approved & Sent",
+    sendsPrompt: true,
+  });
   const alignBanner =
     ledger.alignment?.status === "pending-user"
       ? `
@@ -145,8 +162,8 @@ export function renderFeatureBuilderWorkspace(
         ${ledger.alignment.featureImpacts ? `<div style="font-size:12.5px;"><strong>Feature Impact:</strong> ${esc(ledger.alignment.featureImpacts)}</div>` : ""}
         <div class="mf-input-row">
           <input type="text" class="mf-input mf-input-compact" id="fb-align-feedback" placeholder="Choose an option or add approval notes…" value="${esc(ui.alignFeedbackDraft)}" />
-          <button type="button" class="mf-btn mf-btn-primary" id="btn-fb-approve-align">
-            Approve &amp; Continue Thread →
+          <button type="button" class="mf-btn mf-btn-primary ${alignBtn.extraCls}" id="btn-fb-approve-align" ${alignBtn.attrs}>
+            ${alignBtn.html}
           </button>
         </div>
       </div>
@@ -334,6 +351,11 @@ export function renderFeatureBuilderWorkspace(
     `;
   } else {
     // Verified Sign-Off markdown report
+    const auditBtn = guardedBtn("fb-audit-thread", guard, "Run 6-Gate Audit in Thread →", {
+      busyText: "Sending…",
+      sentText: "Sent to Thread",
+      sendsPrompt: true,
+    });
     bodyHtml = `
       <div class="mf-card">
         <div class="mf-section-head">
@@ -345,7 +367,7 @@ export function renderFeatureBuilderWorkspace(
             <button type="button" class="mf-btn mf-btn-frosted" id="btn-fb-copy-md">Copy Markdown</button>
             ${
               canMessage
-                ? `<button type="button" class="mf-btn mf-btn-primary" id="btn-fb-audit-thread">Run 6-Gate Audit in Thread →</button>`
+                ? `<button type="button" class="mf-btn mf-btn-primary ${auditBtn.extraCls}" id="btn-fb-audit-thread" ${auditBtn.attrs}>${auditBtn.html}</button>`
                 : ""
             }
           </div>
@@ -413,7 +435,8 @@ export function renderFbRequirementDrawer(
   payload: SuitePayload,
   ui: FbUiState,
   screenshotCache: Map<string, string>,
-  canMessage: boolean
+  canMessage: boolean,
+  guard: ActionGuardState = EMPTY_GUARD
 ): string {
   if (!ui.drawerReqId || !payload.featureBuilder?.ledger) return "";
   const req = (payload.featureBuilder.ledger.requirements || []).find((r: any) => r.id === ui.drawerReqId);
@@ -462,9 +485,14 @@ export function renderFbRequirementDrawer(
         </div>
         <div class="mf-input-row">
           <input type="text" class="mf-input mf-input-compact" id="fb-drawer-note-input" placeholder="Send note or change request for ${esc(req.id)}…" value="${esc(ui.composerDraft)}" />
-          <button type="button" class="mf-btn mf-btn-primary" id="btn-fb-send-note" data-req-id="${esc(req.id)}">
-            ${canMessage ? "Send to Thread →" : "Save Note"}
-          </button>
+          ${(() => {
+            const noteBtn = guardedBtn(`fb-send-note:${req.id}`, guard, canMessage ? "Send to Thread →" : "Save Note", {
+              busyText: "Sending…",
+              sentText: "Sent",
+              sendsPrompt: canMessage,
+            });
+            return `<button type="button" class="mf-btn mf-btn-primary ${noteBtn.extraCls}" id="btn-fb-send-note" data-req-id="${esc(req.id)}" ${noteBtn.attrs}>${noteBtn.html}</button>`;
+          })()}
         </div>
       </div>
     `;
@@ -547,13 +575,20 @@ export function renderFbRequirementDrawer(
 
           ${
             canMessage
-              ? `
+              ? (() => {
+                  const workBtn = guardedBtn(`fb-work-thread:${req.id}`, guard, `Work on ${esc(req.id)} in Thread →`, {
+                    busyText: "Sending…",
+                    sentText: "Sent to Thread",
+                    sendsPrompt: true,
+                  });
+                  return `
               <div class="mf-card-footer" style="margin-top:auto;">
-                <button type="button" class="mf-btn mf-btn-frosted" id="btn-fb-work-thread" data-req-id="${esc(req.id)}">
-                  Work on ${esc(req.id)} in Thread →
+                <button type="button" class="mf-btn mf-btn-frosted ${workBtn.extraCls}" id="btn-fb-work-thread" data-req-id="${esc(req.id)}" ${workBtn.attrs}>
+                  ${workBtn.html}
                 </button>
               </div>
-            `
+            `;
+                })()
               : ""
           }
         </div>

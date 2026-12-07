@@ -62,9 +62,11 @@ Once the user confirms their tool selection, execute ONLY the enabled stages in 
 
 ### Stage 2 · Optimizer *(if enabled)*
 - Load the [`optimizer`](../optimizer/SKILL.md) skill and the matching platform playbook (`platform-macos.md`, `platform-windows.md`, `platform-ios.md`, `platform-web.md`).
-- **Apply Confirmed Scope:**
-  - If `optimizerScope === "task-area"`: pass Feature Builder's `touchedFiles` / affected component area (or `customFocusArea`) as the Phase 00 discovery focus and `--allowlist` scope. Still verify surrounding features ($I_{\text{func}}$), UI ($I_{\text{UI}}$), and lossless quality ($I_{\text{qual}}$) across the app so nothing outside the task regresses.
-  - If `optimizerScope === "entire-app"`: scan the full application across `codebase`, `internal-resource`, and `external-provider`.
+- **Mandatory Phase 00A → Phase 00B Research Gate (BEFORE proposing targets):**
+  - **Phase 00A (Full Scoped Codebase Study):**
+    - If `optimizerScope === "task-area"`: thoroughly map Feature Builder's `touchedFiles` / affected component area (or `customFocusArea`) plus direct callers as the discovery focus and `--allowlist` scope. Still verify surrounding features ($I_{\text{func}}$), UI ($I_{\text{UI}}$), and lossless quality ($I_{\text{qual}}$) across the app so nothing outside the task regresses.
+    - If `optimizerScope === "entire-app"`: exhaustively audit the full codebase, runtime/build configs, dependencies, and SDK/API clients across all 3 lenses (`codebase`, `internal-resource`, `external-provider`).
+  - **Phase 00B (Mandatory Very Deep External Research):** After finishing the codebase study, run multi-source external research (`search_web` + parallel read-only `research` subagents with `Model: "inherit"`) on SOTA lossless optimizations, official platform/runtime/compiler docs, papers, and external provider caching/cost docs tailored to the exact bottlenecks found — and persist `research_dossier.json` via `dd_campaign.py record-research` BEFORE calling `record-discovery` (machine-enforced).
 - Keep the Side Pane updated via `bs_update_progress(tool="optimizer", ...)` and `open_builder_suite(screen="optimizer", subview=...)`.
 
 ### Stage 3 · Error Checker *(if enabled)*

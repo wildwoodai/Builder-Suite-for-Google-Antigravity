@@ -30072,12 +30072,13 @@ var BuilderSuiteManager = class {
     const firstTool = order[0];
     const firstLabel = firstTool === "feature-builder" ? "1. Feature Builder" : firstTool === "optimizer" ? "2. Optimizer" : "3. Error Checker";
     const proj = this.readProjectState();
+    const firstStepDetail = firstTool === "optimizer" ? `Platform: ${proj.platformLabel}. Starting Phase 00A full codebase survey \u2192 Phase 00B mandatory deep external research before proposing targets.` : `Platform: ${proj.platformLabel}. Live status, checks, and evidence will stream into this pane automatically once the agent begins.`;
     this.writeActivity({
       tool: firstTool,
       kind: "launching",
       title: `Starting ${firstLabel} on ${proj.projectName || "your project"}\u2026`,
-      step: `Workflow confirmed \u2014 sending start plan to your Antigravity thread\u2026`,
-      detail: `Platform: ${proj.platformLabel}. Live status, checks, and evidence will stream into this pane automatically once the agent begins.`,
+      step: firstTool === "optimizer" ? `Workflow confirmed \u2014 starting Phase 00A codebase study & Phase 00B deep research\u2026` : `Workflow confirmed \u2014 sending start plan to your Antigravity thread\u2026`,
+      detail: firstStepDetail,
       etaText: "Starting now",
       percent: 12,
       startedAt: utcNow(),
@@ -30785,6 +30786,122 @@ var BuilderSuiteManager = class {
       encoding: "utf8",
       env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1" }
     });
+    const optSurvey = {
+      files_scanned_count: 94,
+      subsystems_mapped: [
+        {
+          name: "Timeline Metal Composite & Seek Pipeline",
+          paths: ["Sources/Engine/RenderLoop.swift", "Sources/Engine/SeekCache.swift"],
+          stack: "Swift 6.0 + Metal 3 + VideoToolbox",
+          bottlenecks_found: ["Per-frame MTLTexture allocation during rapid scrub seeks"]
+        },
+        {
+          name: "Lossless ProRes Export Pipeline",
+          paths: ["Sources/Engine/ExportSession.swift", "Sources/Engine/ColorConvert.c"],
+          stack: "AVFoundation + VideoToolbox + C/NEON",
+          bottlenecks_found: ["Synchronous pixel-buffer color conversion blocking main render queue"]
+        },
+        {
+          name: "Background Audio Waveform Indexer",
+          paths: ["Sources/Engine/Waveform.c", "Sources/Engine/ImportQueue.swift"],
+          stack: "Accelerate/vDSP + DispatchQueue",
+          bottlenecks_found: ["Transient PCM buffer allocations during multi-clip batch import"]
+        }
+      ],
+      dependencies_audited: ["Swift 6.0", "Metal 3", "VideoToolbox", "AVFoundation", "Accelerate/vDSP"],
+      lenses_covered: ["codebase", "internal-resource", "external-provider"],
+      lens_notes: {
+        "external-provider": "Audited all Swift packages and network code; Kestrel Studio is fully local with zero metered external APIs."
+      },
+      survey_summary: "Complete 94-file architectural audit across timeline compositing, hardware video export, background audio indexing, and dependency manifests to identify lossless optimization ceilings."
+    };
+    const optFindings = [
+      {
+        id: "res_metal_heap_ring",
+        topic: "Zero-Copy Metal 3 MTLHeap Ring-Buffered Texture Pooling on Apple Silicon",
+        category: "codebase",
+        applies_to_items: ["timeline_scrub_fps"],
+        queries_run: [
+          "Apple Metal 3 MTLHeap placement texture ring buffer avoid makeTexture stall",
+          "WWDC Metal unified memory CVMetalTextureCache scrub seek optimization"
+        ],
+        sources: [
+          {
+            title: "Apple Developer Docs \u2014 Metal Resource Heaps (MTLHeap)",
+            url: "https://developer.apple.com/documentation/metal/mtlheap",
+            kind: "official-docs"
+          },
+          {
+            title: "Apple Developer Docs \u2014 CVMetalTextureCache Zero-Copy Buffers",
+            url: "https://developer.apple.com/documentation/corevideo/cvmetaltexturecache",
+            kind: "official-docs"
+          }
+        ],
+        key_techniques: [
+          "Pre-allocate a private MTLHeap ring buffer sized to max in-flight scrub frames",
+          "Lock-free seek-frame cache reusing IOSurface-backed CVMetalTexture handles"
+        ],
+        expected_impact: "+40% to +90% sustained 4K scrub FPS by removing per-frame texture allocation stalls.",
+        lossless_guarantees: "Identical pixel format and bit-exact SHA-256 rendered frame parity.",
+        pitfalls_and_tradeoffs: "Requires triple-buffered MTLSharedEvent fencing so in-flight GPU reads are never overwritten."
+      },
+      {
+        id: "res_vt_double_buffer",
+        topic: "Double-Buffered CVPixelBufferPool & Async VideoToolbox Export Pipelining",
+        category: "codebase",
+        applies_to_items: ["export_encode_latency"],
+        queries_run: [
+          "VideoToolbox VTCompressionSession async double buffered CVPixelBufferPool macOS",
+          "Apple AVAssetWriterInputPixelBufferAdaptor zero copy color conversion"
+        ],
+        sources: [
+          {
+            title: "Apple Developer Docs \u2014 VideoToolbox VTCompressionSession",
+            url: "https://developer.apple.com/documentation/videotoolbox/vtcompressionsession",
+            kind: "official-docs"
+          }
+        ],
+        key_techniques: [
+          "Overlap GPU composite of frame N+1 with VideoToolbox encode of frame N via CVPixelBufferPool",
+          "Move color-space conversion off the main render queue onto dedicated hardware blit pass"
+        ],
+        expected_impact: "-35% to -55% total 60s reference export latency.",
+        lossless_guarantees: "Bit-exact frame checksums and unchanged color/HDR metadata tags.",
+        pitfalls_and_tradeoffs: "Pool exhaustion if encoder backpressure is not bounded by a counting semaphore."
+      },
+      {
+        id: "res_vdsp_waveform",
+        topic: "Accelerate vDSP Peak-RMS Reduction & Scratch Buffer Reuse",
+        category: "internal-resource",
+        applies_to_items: ["waveform_ram_energy"],
+        queries_run: [
+          "Apple Accelerate vDSP_maxmgv vDSP_rmsqv audio waveform memory reuse"
+        ],
+        sources: [
+          {
+            title: "Apple Developer Docs \u2014 Accelerate vDSP Vector Operations",
+            url: "https://developer.apple.com/documentation/accelerate/vdsp",
+            kind: "official-docs"
+          }
+        ],
+        key_techniques: [
+          "Reuse per-worker aligned PCM scratch slabs with vDSP vectorized peak/RMS reduction"
+        ],
+        expected_impact: "Modest (-4% to -8% energy) because batch import is already near NVMe sequential read ceiling.",
+        lossless_guarantees: "Exact PCM min/max/RMS values matching baseline reference.",
+        pitfalls_and_tradeoffs: "Low ROI relative to timeline & export; verify with untouched baseline before spending quota."
+      }
+    ];
+    const optRejected = [
+      {
+        idea: "Half-resolution proxy preview during timeline scrub",
+        reason_rejected: "Violates mandatory zero-output-quality-degradation policy (reduces visual sharpness during scrubbing)."
+      },
+      {
+        idea: "Skip HDR transfer-function metadata on intermediate export pass",
+        reason_rejected: "Breaks Display-P3 / EDR color accuracy parity checks."
+      }
+    ];
     const optItems = [
       {
         id: "timeline_scrub_fps",
@@ -30794,6 +30911,12 @@ var BuilderSuiteManager = class {
         benchmark_unit: "fps",
         direction: "maximize",
         benchmark_summary: "Sustained Metal composite fps across 4K multi-track scrubbing with bit-exact frame hashes.",
+        researched_mechanisms: [
+          "Pre-allocated Metal 3 MTLHeap ring-buffered texture pool",
+          "Lock-free seek cache reusing IOSurface CVMetalTexture handles"
+        ],
+        research_refs: ["res_metal_heap_ring"],
+        files_involved: ["Sources/Engine/RenderLoop.swift", "Sources/Engine/SeekCache.swift"],
         estimated_hours: 1.5,
         cost_or_resource_driver: "Per-frame texture reallocation during scrub seeks",
         may_affect_output_quality: false
@@ -30806,6 +30929,12 @@ var BuilderSuiteManager = class {
         benchmark_unit: "ms",
         direction: "minimize",
         benchmark_summary: "Total wall-clock ms to export 60s reference timeline with identical SHA-256 frames.",
+        researched_mechanisms: [
+          "Double-buffered CVPixelBufferPool overlapping GPU composite + VideoToolbox encode",
+          "Async hardware color-space blit off main render queue"
+        ],
+        research_refs: ["res_vt_double_buffer"],
+        files_involved: ["Sources/Engine/ExportSession.swift", "Sources/Engine/ColorConvert.c"],
         estimated_hours: 1.25,
         cost_or_resource_driver: "Synchronous color-space copy on main render queue",
         may_affect_output_quality: false
@@ -30818,6 +30947,11 @@ var BuilderSuiteManager = class {
         benchmark_unit: "mJ/clip",
         direction: "minimize",
         benchmark_summary: "Peak unified memory (MB) and CPU energy (mJ) per imported clip with exact PCM samples.",
+        researched_mechanisms: [
+          "Aligned reusable PCM scratch slabs + Accelerate vDSP vectorized peak/RMS reduction"
+        ],
+        research_refs: ["res_vdsp_waveform"],
+        files_involved: ["Sources/Engine/Waveform.c"],
         estimated_hours: 1.25,
         cost_or_resource_driver: "Transient audio buffer allocations during batch import",
         may_affect_output_quality: true
@@ -30896,6 +31030,21 @@ var BuilderSuiteManager = class {
       fleet_size: 2
     };
     try {
+      runDd([
+        "record-research",
+        "--campaign-dir",
+        optDemoDir,
+        "--platform",
+        "macos",
+        "--scope",
+        "entire-app",
+        "--codebase-survey",
+        JSON.stringify(optSurvey),
+        "--research-findings",
+        JSON.stringify(optFindings),
+        "--rejected-ideas",
+        JSON.stringify(optRejected)
+      ]);
       runDd([
         "record-discovery",
         "--campaign-dir",

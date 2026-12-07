@@ -18,7 +18,7 @@ When launching via `/teamwork`, first complete Stage 1–3 (scope selection → 
 
 ## 1. Optimization Contract (FROZEN — Specify What, Not How)
 - **Project / Repo**: `<REPO_ROOT>`
-- **Campaign State Dir**: `<CAMPAIGN_DIR>` (managed via `python3 ~/.gemini/config/plugins/teamwork-rl-optimize/skills/teamwork-rl-optimize/scripts/dd_campaign.py`)
+- **Campaign State Dir**: `<CAMPAIGN_DIR>` (managed via `python3 "$HOME/.gemini/config/plugins/builder-suite/engines/optimizer/dd_campaign.py"`)
 - **Primary Quantitative Objective**: `<METRIC_NAME>` (`<maximize|minimize>`, scale mode `<ratio|additive>`)
   - Multi-objective components (if applicable): `<JSON_OR_NONE>` (aggregated via geometric mean)
 - **Canonical True Evaluation Command**: `<TRUE_EVAL_CMD>` (approx. runtime `<C_F>`)

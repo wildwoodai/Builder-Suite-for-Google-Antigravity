@@ -5,10 +5,15 @@ with Discovery Audit, Lossless Output-Quality Parity, Surrounding-Functionality
 & UI Parity, Ultra 5x/20x Quota Caps, and Autoresearch Strategy Escalation.
 
 Zero-dependency Python 3 CLI providing the quantitative infrastructure behind
-`teamwork-rl-optimize` (Gemini 4 Neon exclusively):
-  - Phase 00 Application Discovery Catalog (`record-discovery`): catalogs only
-    objectively benchmarkable optimizations across codebase, internal compute
-    resources, and external paid providers, with brief benchmark explanations
+Builder Suite `2. Optimizer` (Gemini 4 Neon exclusively):
+  - Phase 00A/00B Mandatory Deep Codebase Survey & External Research Dossier
+    (`record-research`): validates exhaustive codebase/scope mapping across all
+    3 lenses plus multi-source external optimization research before any target
+    can be proposed to the user
+  - Phase 00C Application Discovery Catalog (`record-discovery`): machine-gated
+    on `research_dossier.json`; catalogs only objectively benchmarkable
+    optimizations backed by researched lossless mechanisms & citations across
+    codebase, internal compute resources, and external paid providers
   - Wall-Clock Hours & Gemini Ultra 5x / 20x Quota Estimator (`estimate-budget`)
     calibrated for Gemini 4 Neon + enforceable user caps
   - Campaign initialization & frozen optimization contract + cold-startable
@@ -334,6 +339,7 @@ def campaign_paths(campaign_dir: Path) -> Dict[str, Path]:
     return {
         "root": campaign_dir,
         "contract": campaign_dir / "contract.json",
+        "research_dossier": campaign_dir / "research_dossier.json",
         "discovery": campaign_dir / "discovery_catalog.json",
         "baseline_manifest": campaign_dir / "baseline_manifest.json",
         "baseline_artifacts": campaign_dir / "baseline_artifacts",
@@ -536,23 +542,271 @@ def _entry_is_fully_valid(
 
 
 # ---------------------------------------------------------------------------
-# Phase 00 Discovery Catalog Validation (Benchmarkable-Only Filter)
+# Phase 00A/00B Mandatory Deep Codebase Survey & External Research Validation
+# + Phase 00C Discovery Catalog Validation (Benchmarkable-Only Filter)
 # ---------------------------------------------------------------------------
 
 VALID_DISCOVERY_CATEGORIES = {"codebase", "internal-resource", "external-provider"}
+VALID_RESEARCH_SCOPES = {"entire-app", "task-area"}
+VALID_RESEARCH_SOURCE_KINDS = {
+    "official-docs",
+    "paper",
+    "engineering-blog",
+    "benchmark",
+    "release-notes",
+    "hardware-guide",
+    "spec",
+    "repo-source",
+}
+MIN_RESEARCH_FINDINGS = 2
+MIN_TOTAL_RESEARCH_QUERIES = 3
+MIN_TOTAL_RESEARCH_SOURCES = 2
 
 
-def validate_discovery_items(items: Sequence[Dict[str, Any]]) -> Tuple[bool, List[str], List[Dict[str, Any]]]:
+def _load_json_arg(raw: str) -> Any:
+    """Parse inline JSON or read JSON from @/path/to/file.json."""
+    text = raw.strip()
+    if text.startswith("@") and len(text) > 1:
+        fpath = Path(text[1:]).expanduser()
+        return json.loads(fpath.read_text(encoding="utf-8"))
+    return json.loads(text)
+
+
+def validate_research_dossier(
+    scope: str,
+    survey: Dict[str, Any],
+    findings: Sequence[Dict[str, Any]],
+    rejected_ideas: Optional[Sequence[Dict[str, Any]]] = None,
+) -> Tuple[bool, List[str], Dict[str, Any]]:
+    """
+    Machine-enforce Mandatory Phase 00A (Full Codebase/Scope Survey) and
+    Phase 00B (Very Deep External Optimization Research) BEFORE the agent may
+    present any candidate optimizations to the user.
+    """
+    errors: List[str] = []
+    scope_clean = str(scope or "entire-app").strip()
+    if scope_clean not in VALID_RESEARCH_SCOPES:
+        errors.append(f"Invalid scope '{scope_clean}' (must be one of {sorted(VALID_RESEARCH_SCOPES)})")
+
+    if not isinstance(survey, dict):
+        return False, ["codebase_survey must be a JSON object."], {}
+
+    files_scanned = int(survey.get("files_scanned_count", 0) or 0)
+    if files_scanned < 1:
+        errors.append("codebase_survey.files_scanned_count must be >= 1.")
+
+    raw_subsystems = survey.get("subsystems_mapped") or []
+    norm_subsystems: List[Dict[str, Any]] = []
+    if not isinstance(raw_subsystems, list) or len(raw_subsystems) < 1:
+        errors.append("codebase_survey.subsystems_mapped must list at least 1 mapped subsystem/module.")
+    else:
+        for idx, sub in enumerate(raw_subsystems):
+            if not isinstance(sub, dict):
+                errors.append(f"subsystems_mapped[{idx}] must be an object.")
+                continue
+            sname = str(sub.get("name", "")).strip()
+            spaths = [str(p).strip() for p in (sub.get("paths") or []) if str(p).strip()]
+            sstack = str(sub.get("stack", "")).strip()
+            sbottlenecks = [str(b).strip() for b in (sub.get("bottlenecks_found") or []) if str(b).strip()]
+            if not sname or not spaths:
+                errors.append(f"subsystems_mapped[{idx}]: requires non-empty 'name' and 'paths'.")
+                continue
+            norm_subsystems.append({
+                "name": sname,
+                "paths": spaths,
+                "stack": sstack,
+                "bottlenecks_found": sbottlenecks,
+            })
+
+    deps_audited = [str(d).strip() for d in (survey.get("dependencies_audited") or []) if str(d).strip()]
+    if len(deps_audited) < 1:
+        errors.append("codebase_survey.dependencies_audited must list at least 1 audited runtime/framework/SDK dependency.")
+
+    lenses_covered = [str(c).strip() for c in (survey.get("lenses_covered") or []) if str(c).strip()]
+    invalid_lenses = [c for c in lenses_covered if c not in VALID_DISCOVERY_CATEGORIES]
+    if invalid_lenses:
+        errors.append(f"codebase_survey.lenses_covered contains invalid entries: {invalid_lenses}")
+    if scope_clean == "entire-app":
+        missing_lenses = sorted(VALID_DISCOVERY_CATEGORIES - set(lenses_covered))
+        if missing_lenses:
+            errors.append(
+                f"Entire-app survey MUST explicitly inspect all 3 lenses; missing: {missing_lenses}. "
+                "Include all 3 in lenses_covered and explain any empty lens in lens_notes."
+            )
+    elif len(lenses_covered) < 1:
+        errors.append("codebase_survey.lenses_covered must include at least 1 lens.")
+
+    survey_summary = str(survey.get("survey_summary", "")).strip()
+    if len(survey_summary) < 40:
+        errors.append("codebase_survey.survey_summary must be a substantive architectural summary (>= 40 characters).")
+
+    raw_lens_notes = survey.get("lens_notes") or {}
+    lens_notes = {
+        str(k).strip(): str(v).strip()
+        for k, v in (raw_lens_notes.items() if isinstance(raw_lens_notes, dict) else [])
+        if str(k).strip() and str(v).strip()
+    }
+
+    if not isinstance(findings, list) or len(findings) < MIN_RESEARCH_FINDINGS:
+        errors.append(
+            f"research_findings must contain at least {MIN_RESEARCH_FINDINGS} deep research entries "
+            "(covering algorithmic/architectural SOTA, platform/runtime/compiler capabilities, and/or provider patterns)."
+        )
+
+    norm_findings: List[Dict[str, Any]] = []
+    seen_fids: set[str] = set()
+    all_queries: set[str] = set()
+    total_sources = 0
+
+    for idx, rf in enumerate(findings if isinstance(findings, list) else []):
+        if not isinstance(rf, dict):
+            errors.append(f"research_findings[{idx}] must be an object.")
+            continue
+        fid = str(rf.get("id", "")).strip()
+        if not fid:
+            errors.append(f"research_findings[{idx}]: missing 'id'")
+            continue
+        if fid in seen_fids:
+            errors.append(f"research_findings[{idx}]: duplicate finding id '{fid}'")
+            continue
+        seen_fids.add(fid)
+
+        topic = str(rf.get("topic", "")).strip()
+        cat = str(rf.get("category", "codebase")).strip()
+        applies_to = [str(a).strip() for a in (rf.get("applies_to_items") or []) if str(a).strip()]
+        queries = [str(q).strip() for q in (rf.get("queries_run") or []) if str(q).strip()]
+        techniques = [str(t).strip() for t in (rf.get("key_techniques") or []) if str(t).strip()]
+        expected_impact = str(rf.get("expected_impact", "")).strip()
+        lossless_guarantees = str(rf.get("lossless_guarantees", "")).strip()
+        pitfalls = str(rf.get("pitfalls_and_tradeoffs", "")).strip()
+
+        if not topic:
+            errors.append(f"Finding '{fid}': missing 'topic'")
+        if cat not in VALID_DISCOVERY_CATEGORIES:
+            errors.append(f"Finding '{fid}': invalid category '{cat}'")
+        if not applies_to:
+            errors.append(f"Finding '{fid}': requires non-empty 'applies_to_items' linking to target/subsystem IDs.")
+        if not queries:
+            errors.append(f"Finding '{fid}': requires non-empty 'queries_run' documenting searches/doc lookups performed.")
+        if not techniques:
+            errors.append(f"Finding '{fid}': requires non-empty 'key_techniques' listing concrete lossless techniques.")
+        if not expected_impact:
+            errors.append(f"Finding '{fid}': requires non-empty 'expected_impact' (roofline/headroom/empirical expectation).")
+        if not lossless_guarantees:
+            errors.append(f"Finding '{fid}': requires non-empty 'lossless_guarantees' explaining how output parity is preserved.")
+        if not pitfalls:
+            errors.append(f"Finding '{fid}': requires non-empty 'pitfalls_and_tradeoffs'.")
+
+        for q in queries:
+            all_queries.add(q.lower())
+
+        raw_sources = rf.get("sources") or []
+        norm_sources: List[Dict[str, str]] = []
+        if not isinstance(raw_sources, list) or len(raw_sources) < 1:
+            errors.append(f"Finding '{fid}': requires at least 1 cited source in 'sources' with 'title' and 'url'.")
+        else:
+            for sidx, src in enumerate(raw_sources):
+                if not isinstance(src, dict):
+                    errors.append(f"Finding '{fid}' source[{sidx}] must be an object.")
+                    continue
+                stitle = str(src.get("title", "")).strip()
+                surl = str(src.get("url", "")).strip()
+                skind = str(src.get("kind", "official-docs")).strip()
+                if skind not in VALID_RESEARCH_SOURCE_KINDS:
+                    skind = "official-docs"
+                if not stitle or not surl:
+                    errors.append(f"Finding '{fid}' source[{sidx}]: requires non-empty 'title' and 'url'.")
+                    continue
+                if not (
+                    surl.startswith("https://")
+                    or surl.startswith("http://")
+                    or surl.startswith("arxiv:")
+                    or surl.startswith("doc:")
+                ):
+                    errors.append(
+                        f"Finding '{fid}' source[{sidx}]: 'url' must start with https://, http://, arxiv:, or doc: (got '{surl}')."
+                    )
+                    continue
+                norm_sources.append({"title": stitle, "url": surl, "kind": skind})
+                total_sources += 1
+
+        norm_findings.append({
+            "id": fid,
+            "topic": topic,
+            "category": cat,
+            "applies_to_items": applies_to,
+            "queries_run": queries,
+            "sources": norm_sources,
+            "key_techniques": techniques,
+            "expected_impact": expected_impact,
+            "lossless_guarantees": lossless_guarantees,
+            "pitfalls_and_tradeoffs": pitfalls,
+        })
+
+    if len(all_queries) < MIN_TOTAL_RESEARCH_QUERIES:
+        errors.append(
+            f"Deep research requires at least {MIN_TOTAL_RESEARCH_QUERIES} distinct research queries across findings "
+            f"(found {len(all_queries)})."
+        )
+    if total_sources < MIN_TOTAL_RESEARCH_SOURCES:
+        errors.append(
+            f"Deep research requires at least {MIN_TOTAL_RESEARCH_SOURCES} cited authoritative sources across findings "
+            f"(found {total_sources})."
+        )
+
+    norm_rejected: List[Dict[str, str]] = []
+    if rejected_ideas:
+        for idx, rej in enumerate(rejected_ideas):
+            if not isinstance(rej, dict):
+                errors.append(f"rejected_ideas[{idx}] must be an object.")
+                continue
+            idea = str(rej.get("idea", "")).strip()
+            reason = str(rej.get("reason_rejected", "")).strip()
+            if idea and reason:
+                norm_rejected.append({"idea": idea, "reason_rejected": reason})
+
+    dossier = {
+        "captured_at": utc_now(),
+        "scope": scope_clean,
+        "codebase_survey": {
+            "files_scanned_count": files_scanned,
+            "subsystems_mapped": norm_subsystems,
+            "dependencies_audited": deps_audited,
+            "lenses_covered": lenses_covered,
+            "lens_notes": lens_notes,
+            "survey_summary": survey_summary,
+        },
+        "research_findings": norm_findings,
+        "rejected_ideas": norm_rejected,
+        "stats": {
+            "files_scanned_count": files_scanned,
+            "subsystems_count": len(norm_subsystems),
+            "dependencies_count": len(deps_audited),
+            "findings_count": len(norm_findings),
+            "distinct_queries_count": len(all_queries),
+            "sources_count": total_sources,
+            "rejected_ideas_count": len(norm_rejected),
+        },
+    }
+    return (len(errors) == 0), errors, dossier
+
+
+def validate_discovery_items(
+    items: Sequence[Dict[str, Any]],
+    valid_research_ids: Optional[Sequence[str]] = None,
+) -> Tuple[bool, List[str], List[Dict[str, Any]]]:
     """
     Enforce that every optimization opportunity shown to the user is:
       1. Categorized as codebase, internal-resource, or external-provider
       2. Objectively benchmarkable (has benchmark_metric, benchmark_unit, benchmark_summary)
-      3. Explicitly tagged with output-quality risk (may_affect_output_quality)
+      3. Backed by Phase 00B deep external research (researched_mechanisms + research_refs)
+      4. Explicitly tagged with output-quality risk (may_affect_output_quality)
          and defaults to LOSSLESS_REQUIRED (never degrades quality without explicit opt-in)
     """
     errors: List[str] = []
     normalized: List[Dict[str, Any]] = []
     seen_ids: set[str] = set()
+    valid_rids = set(valid_research_ids) if valid_research_ids is not None else None
 
     if not items:
         return False, ["Discovery catalog must contain at least one benchmarkable optimization item."], []
@@ -590,8 +844,31 @@ def validate_discovery_items(items: Sequence[Dict[str, Any]]) -> Tuple[bool, Lis
         if direction not in ("maximize", "minimize"):
             errors.append(f"Item '{item_id}': direction must be 'maximize' or 'minimize'")
 
+        researched_mechanisms = [
+            str(m).strip() for m in (raw.get("researched_mechanisms") or []) if str(m).strip()
+        ]
+        research_refs = [
+            str(r).strip() for r in (raw.get("research_refs") or []) if str(r).strip()
+        ]
+        if not researched_mechanisms:
+            errors.append(
+                f"Item '{item_id}': missing 'researched_mechanisms' (must list >= 1 concrete lossless "
+                "optimization technique discovered during Phase 00B deep research)."
+            )
+        if not research_refs:
+            errors.append(
+                f"Item '{item_id}': missing 'research_refs' (must reference >= 1 finding ID from record-research)."
+            )
+        elif valid_rids is not None:
+            unknown_refs = [r for r in research_refs if r not in valid_rids]
+            if unknown_refs:
+                errors.append(
+                    f"Item '{item_id}': research_refs cites unknown finding ID(s) not in research_dossier.json: {unknown_refs}"
+                )
+
         est_hours = float(raw.get("estimated_hours", 2.0))
         may_affect_quality = bool(raw.get("may_affect_output_quality", False))
+        files_involved = [str(f).strip() for f in (raw.get("files_involved") or []) if str(f).strip()]
         normalized.append({
             "id": item_id,
             "category": cat,
@@ -600,6 +877,9 @@ def validate_discovery_items(items: Sequence[Dict[str, Any]]) -> Tuple[bool, Lis
             "benchmark_unit": unit,
             "direction": direction,
             "benchmark_summary": summary,
+            "researched_mechanisms": researched_mechanisms,
+            "research_refs": research_refs,
+            "files_involved": files_involved,
             "estimated_hours": round(est_hours, 2),
             "cost_or_resource_driver": str(raw.get("cost_or_resource_driver", "")).strip(),
             "may_affect_output_quality": may_affect_quality,
@@ -1984,14 +2264,82 @@ def _scaffold_living_memory(paths: Dict[str, Path], contract: Dict[str, Any]) ->
 # CLI subcommands
 # ---------------------------------------------------------------------------
 
+def cmd_record_research(args: argparse.Namespace) -> int:
+    cdir = Path(args.campaign_dir).resolve()
+    paths = campaign_paths(cdir)
+    paths["root"].mkdir(parents=True, exist_ok=True)
+    ensure_git_info_exclude(cdir)
+
+    raw_survey = _load_json_arg(args.codebase_survey)
+    raw_findings = _load_json_arg(args.research_findings)
+    raw_rejected = _load_json_arg(args.rejected_ideas) if args.rejected_ideas else []
+
+    ok, errors, dossier = validate_research_dossier(
+        scope=args.scope,
+        survey=raw_survey,
+        findings=raw_findings,
+        rejected_ideas=raw_rejected,
+    )
+    if not ok:
+        print(json.dumps({"valid": False, "errors": errors}, indent=2), file=sys.stderr)
+        return 2
+
+    dossier["platform"] = args.platform
+    dossier["notes"] = args.notes or ""
+    save_json(paths["research_dossier"], dossier)
+    print(json.dumps(dossier, indent=2))
+    return 0
+
+
 def cmd_record_discovery(args: argparse.Namespace) -> int:
     cdir = Path(args.campaign_dir).resolve()
     paths = campaign_paths(cdir)
     paths["root"].mkdir(parents=True, exist_ok=True)
     ensure_git_info_exclude(cdir)
 
-    raw_items = json.loads(args.items)
-    ok, errors, normalized = validate_discovery_items(raw_items)
+    # Hard Machine Gate: Mandatory Phase 00A/00B deep codebase survey + external research MUST precede discovery!
+    dossier = load_json(paths["research_dossier"], default=None)
+    if not dossier or not isinstance(dossier, dict):
+        print(
+            json.dumps(
+                {
+                    "valid": False,
+                    "gate": "MANDATORY_DEEP_RESEARCH_REQUIRED",
+                    "errors": [
+                        "BLOCKED: Mandatory Phase 00A/00B deep codebase survey & external research dossier "
+                        "(research_dossier.json) is missing. Study the codebase and run deep external research "
+                        "first, then persist it via 'dd_campaign.py record-research' BEFORE calling 'record-discovery'."
+                    ],
+                },
+                indent=2,
+            ),
+            file=sys.stderr,
+        )
+        return 2
+
+    ok_res, res_errors, _ = validate_research_dossier(
+        scope=dossier.get("scope", "entire-app"),
+        survey=dossier.get("codebase_survey", {}),
+        findings=dossier.get("research_findings", []),
+        rejected_ideas=dossier.get("rejected_ideas", []),
+    )
+    if not ok_res:
+        print(
+            json.dumps(
+                {
+                    "valid": False,
+                    "gate": "MANDATORY_DEEP_RESEARCH_INVALID",
+                    "errors": [f"Existing research_dossier.json failed validation: {e}" for e in res_errors],
+                },
+                indent=2,
+            ),
+            file=sys.stderr,
+        )
+        return 2
+
+    valid_research_ids = [f["id"] for f in dossier.get("research_findings", []) if f.get("id")]
+    raw_items = _load_json_arg(args.items)
+    ok, errors, normalized = validate_discovery_items(raw_items, valid_research_ids=valid_research_ids)
     if not ok:
         print(json.dumps({"valid": False, "errors": errors}, indent=2), file=sys.stderr)
         return 2
@@ -2010,7 +2358,7 @@ def cmd_record_discovery(args: argparse.Namespace) -> int:
     # Validate & enrich tiered optimization packages (Option A / Option B / Option C...)
     enriched_options: List[Dict[str, Any]] = []
     if args.options:
-        raw_options = json.loads(args.options)
+        raw_options = _load_json_arg(args.options)
         opt_errors: List[str] = []
         for idx, opt in enumerate(raw_options):
             oid = str(opt.get("id", "")).strip()
@@ -2047,7 +2395,7 @@ def cmd_record_discovery(args: argparse.Namespace) -> int:
 
     assembly_addon_out: Optional[Dict[str, Any]] = None
     if args.assembly_addon:
-        raw_asm = json.loads(args.assembly_addon)
+        raw_asm = _load_json_arg(args.assembly_addon)
         asm_hours = float(raw_asm.get("extra_hours", 2.5))
         asm_fleet = int(raw_asm.get("fleet_size", 2))
         asm_est = estimate_neon_budget(asm_hours, fleet_size=asm_fleet, cache_hit_rate=args.cache_hit_rate)
@@ -2080,6 +2428,11 @@ def cmd_record_discovery(args: argparse.Namespace) -> int:
         "platform": args.platform,
         "required_model": REQUIRED_MODEL,
         "fleet_size": fleet_size,
+        "research_provenance": {
+            "captured_at": dossier.get("captured_at"),
+            "scope": dossier.get("scope", "entire-app"),
+            **(dossier.get("stats") or {}),
+        },
         "items": enriched,
         "options": enriched_options,
         "assembly_addon": assembly_addon_out,
@@ -2847,18 +3200,44 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub = p.add_subparsers(dest="command", required=True)
 
-    # record-discovery (Phase 00 application optimization catalog + tiered cost options)
-    sp = sub.add_parser("record-discovery", help="Validate & save Phase 00 benchmarkable optimization menu + tiered Option A/B/C Ultra 5x/20x cost estimates")
+    # record-research (MANDATORY Phase 00A full codebase survey + Phase 00B deep external research)
+    sp = sub.add_parser(
+        "record-research",
+        help="Validate & save mandatory Phase 00A codebase survey + Phase 00B deep external optimization research dossier (REQUIRED before record-discovery)",
+    )
+    sp.add_argument("--campaign-dir", required=True)
+    sp.add_argument("--platform", choices=["core", "macos", "windows", "ios", "web"], default="core")
+    sp.add_argument("--scope", choices=["entire-app", "task-area"], default="entire-app")
+    sp.add_argument(
+        "--codebase-survey",
+        required=True,
+        help='JSON object (or @path/to/file.json) describing Phase 00A full codebase/scope survey: files_scanned_count, subsystems_mapped, dependencies_audited, lenses_covered, survey_summary, optional lens_notes.',
+    )
+    sp.add_argument(
+        "--research-findings",
+        required=True,
+        help='JSON array (or @path/to/file.json) of >= 2 deep external research findings with id, topic, category, applies_to_items, queries_run, sources [{title,url,kind}], key_techniques, expected_impact, lossless_guarantees, pitfalls_and_tradeoffs.',
+    )
+    sp.add_argument(
+        "--rejected-ideas",
+        default="",
+        help='Optional JSON array (or @path/to/file.json) of researched ideas intentionally excluded: [{"idea","reason_rejected"}]',
+    )
+    sp.add_argument("--notes", default="")
+    sp.set_defaults(func=cmd_record_research)
+
+    # record-discovery (Phase 00C application optimization catalog + tiered cost options — gated on record-research)
+    sp = sub.add_parser("record-discovery", help="Validate & save Phase 00C benchmarkable optimization menu (machine-gated on record-research) + tiered Option A/B/C Ultra 5x/20x cost estimates")
     sp.add_argument("--campaign-dir", required=True)
     sp.add_argument("--platform", choices=["core", "macos", "windows", "ios", "web"], default="core")
     sp.add_argument(
         "--items",
         required=True,
         help=(
-            'JSON array of benchmarkable optimization opportunities. Required keys per item: '
+            'JSON array (or @file.json) of benchmarkable optimization opportunities. Required keys per item: '
             'id, category (codebase|internal-resource|external-provider), title, benchmark_metric, '
-            'benchmark_unit, benchmark_summary, estimated_hours. Optional: direction (maximize|minimize), '
-            'may_affect_output_quality (bool), notes.'
+            'benchmark_unit, benchmark_summary, researched_mechanisms, research_refs, estimated_hours. '
+            'Optional: direction (maximize|minimize), may_affect_output_quality (bool), files_involved, notes.'
         ),
     )
     sp.add_argument("--options", default="", help='Optional JSON array of tiered scope/cost options: [{"id","label","scope_summary","includes_items","extends_option","estimated_hours","fleet_size"}]')
@@ -3117,7 +3496,7 @@ def build_parser() -> argparse.ArgumentParser:
         "target",
         nargs="?",
         default="all",
-        choices=["all", "record-discovery", "set-goals", "record-baseline", "document-win"],
+        choices=["all", "record-research", "record-discovery", "set-goals", "record-baseline", "document-win"],
         help="Subcommand whose JSON flag schemas to print (default: all)",
     )
     sp.set_defaults(func=cmd_schema)
@@ -3138,6 +3517,57 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 CLI_JSON_SCHEMAS: Dict[str, Any] = {
+    "record-research": {
+        "--codebase-survey": {
+            "files_scanned_count": 142,
+            "subsystems_mapped": [
+                {
+                    "name": "Video Decode & Composite Pipeline",
+                    "paths": ["Sources/Engine/RenderLoop.swift", "Sources/Engine/DecodeQueue.swift"],
+                    "stack": "Swift 6 + Metal 3 + VideoToolbox",
+                    "bottlenecks_found": ["Per-frame MTLTexture allocation during scrub seeks"],
+                }
+            ],
+            "dependencies_audited": ["Swift 6.0", "Metal 3", "VideoToolbox", "Accelerate/vDSP"],
+            "lenses_covered": ["codebase", "internal-resource", "external-provider"],
+            "lens_notes": {
+                "external-provider": "Audited all network/SDK imports; zero metered external APIs in this offline app."
+            },
+            "survey_summary": "Full-repository audit across 142 files mapping rendering, decode, export, audio waveform, and local storage subsystems.",
+        },
+        "--research-findings": [
+            {
+                "id": "res_metal_heap_pool",
+                "topic": "Zero-Copy Metal 3 MTLHeap Ring-Buffered Texture Pooling on Apple Silicon",
+                "category": "codebase",
+                "applies_to_items": ["timeline_scrub_fps"],
+                "queries_run": [
+                    "Apple Metal 3 MTLHeap texture pooling zero copy CVMetalTextureCache Apple Silicon",
+                    "WWDC Metal best practices avoid per-frame makeTexture stall unified memory",
+                ],
+                "sources": [
+                    {
+                        "title": "Apple Developer Docs — Resource Heaps & Placement Textures (Metal)",
+                        "url": "https://developer.apple.com/documentation/metal/mtlheap",
+                        "kind": "official-docs",
+                    }
+                ],
+                "key_techniques": [
+                    "Pre-allocate private MTLHeap texture ring buffer sized to max in-flight frames",
+                    "Reuse CVMetalTextureCache flush cadence instead of per-frame allocation",
+                ],
+                "expected_impact": "Eliminates ~2.5-4.5 ms/frame allocation stalls (+35% to +85% sustained scrub FPS headroom).",
+                "lossless_guarantees": "Identical pixel format (BGRA8Unorm/RGBA16Float) and bit-exact SHA-256 frame output.",
+                "pitfalls_and_tradeoffs": "Must fence ring slots with MTLSharedEvent / semaphore so in-flight GPU reads are never overwritten.",
+            }
+        ],
+        "--rejected-ideas": [
+            {
+                "idea": "Half-resolution proxy preview during timeline scrub",
+                "reason_rejected": "Degrades visual fidelity (violates mandatory lossless-by-default guarantee).",
+            }
+        ],
+    },
     "record-discovery": {
         "--items": [
             {
@@ -3148,6 +3578,9 @@ CLI_JSON_SCHEMAS: Dict[str, Any] = {
                 "benchmark_unit": "ms/frame | fps | ms | MB | USD/1k",
                 "direction": "minimize | maximize",
                 "benchmark_summary": "Brief concrete explanation of workload & what is measured",
+                "researched_mechanisms": ["Concrete lossless technique from Phase 00B research"],
+                "research_refs": ["res_metal_heap_pool"],
+                "files_involved": ["src/hot_path.cpp"],
                 "estimated_hours": 1.25,
                 "cost_or_resource_driver": "Why this matters (optional)",
                 "may_affect_output_quality": False,
