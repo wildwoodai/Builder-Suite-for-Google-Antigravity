@@ -37,7 +37,7 @@ function parseDest(argv) {
 function copyTree(src, dst) {
   fs.mkdirSync(dst, { recursive: true });
   for (const ent of fs.readdirSync(src, { withFileTypes: true })) {
-    if (SKIP_NAMES.has(ent.name)) continue;
+    if (SKIP_NAMES.has(ent.name) || ent.name.endsWith(".olean")) continue;
     const from = path.join(src, ent.name);
     const to = path.join(dst, ent.name);
     if (ent.isDirectory()) {

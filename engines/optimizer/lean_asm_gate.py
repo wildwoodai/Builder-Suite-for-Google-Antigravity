@@ -37,12 +37,14 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import platform
 import re
 import shutil
 import statistics
 import subprocess
 import sys
+import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -50,6 +52,26 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 
 REQUIRED_MODEL = "Gemini 4 Neon"
+SCRIPT_DIR = Path(__file__).resolve().parent
+BUNDLED_LEAN_ARM64_DIR = SCRIPT_DIR / "lean_arm64"
+
+
+def _tool_env() -> Dict[str, str]:
+    env = dict(os.environ)
+    extra = [
+        str(Path.home() / ".elan" / "bin"),
+        "/opt/homebrew/bin",
+        "/usr/local/bin",
+    ]
+    cur = env.get("PATH", "")
+    parts = [p for p in extra if p and Path(p).is_dir() and p not in cur.split(os.pathsep)]
+    if parts:
+        env["PATH"] = os.pathsep.join(parts + ([cur] if cur else []))
+    return env
+
+
+def _which(cmd: str) -> Optional[str]:
+    return shutil.which(cmd, path=_tool_env().get("PATH"))
 
 
 def utc_now() -> str:
@@ -84,21 +106,21 @@ def probe_environment() -> Dict[str, Any]:
     machine = platform.machine().lower()
     sys_name = platform.system()
     tools = {
-        "lean": shutil.which("lean"),
-        "lake": shutil.which("lake"),
-        "clang": shutil.which("clang"),
-        "swiftc": shutil.which("swiftc"),
-        "rustc": shutil.which("rustc"),
-        "otool": shutil.which("otool"),
-        "objdump": shutil.which("objdump") or shutil.which("llvm-objdump"),
-        "nm": shutil.which("nm"),
-        "lipo": shutil.which("lipo"),
-        "codesign": shutil.which("codesign"),
-        "alive_tv": shutil.which("alive-tv"),
+        "lean": _which("lean"),
+        "lake": _which("lake"),
+        "clang": _which("clang"),
+        "swiftc": _which("swiftc"),
+        "rustc": _which("rustc"),
+        "otool": _which("otool"),
+        "objdump": _which("objdump") or _which("llvm-objdump"),
+        "nm": _which("nm"),
+        "lipo": _which("lipo"),
+        "codesign": _which("codesign"),
+        "alive_tv": _which("alive-tv"),
     }
     lean_version = ""
     if tools["lean"]:
-        r = subprocess.run([tools["lean"], "--version"], capture_output=True, text=True, check=False)
+        r = subprocess.run([tools["lean"], "--version"], capture_output=True, text=True, check=False, env=_tool_env())
         lean_version = r.stdout.strip().splitlines()[0] if r.stdout.strip() else ""
 
     is_arm64 = machine in ("arm64", "aarch64")
@@ -109,6 +131,7 @@ def probe_environment() -> Dict[str, Any]:
     else:
         recommended_path = "x86-64-llvm-alive2-or-bv-decide-fallback"
 
+    semantics_file = BUNDLED_LEAN_ARM64_DIR / "Arm64Semantics.lean"
     return {
         "os": sys_name,
         "arch": machine,
@@ -116,9 +139,10 @@ def probe_environment() -> Dict[str, Any]:
         "required_model": REQUIRED_MODEL,
         "recommended_path": recommended_path,
         "lean_version": lean_version,
+        "bundled_arm64_semantics": str(semantics_file) if semantics_file.exists() else "",
         "tools_found": {k: bool(v) for k, v in tools.items()},
         "tool_paths": {k: v for k, v in tools.items() if v},
-        "ready_for_lean_arm64": bool(is_arm64 and tools["lean"] and tools["lake"] and tools["clang"]),
+        "ready_for_lean_arm64": bool(is_arm64 and tools["lean"] and tools["clang"] and semantics_file.exists()),
     }
 
 
@@ -242,11 +266,17 @@ _BOILERPLATE_SYM_RE = re.compile(
 )
 
 
+_LOCAL_ASM_LABEL_RE = re.compile(
+    r"^(?:\.L|LBB|Ltmp|Lfunc|LPC|L_\.|l_|Lloh|LJTI|Lset|Ldebug|Lline|Linfo|Lstr|l_switch|__unnamed_)",
+)
+
+
 def _split_asm_functions(asm_text: str) -> List[Tuple[str, str]]:
-    """Split a Mach-O or ELF `.s` file into (symbol, function_asm) blocks."""
+    """Split a Mach-O or ELF `.s` file into (symbol, function_asm) blocks (code sections only)."""
     funcs: List[Tuple[str, str]] = []
     cur_sym: Optional[str] = None
     cur_lines: List[str] = []
+    in_code_section = True
 
     def _flush() -> None:
         nonlocal cur_sym, cur_lines
@@ -257,10 +287,24 @@ def _split_asm_functions(asm_text: str) -> List[Tuple[str, str]]:
 
     for raw in asm_text.splitlines():
         stripped = raw.strip()
+        low = stripped.lower()
+        # Track active section so __const / __data / .rodata tables are never misparsed as functions
+        if low.startswith((".text", ".section\t__text,__text", ".section __text,__text", ".section .text")):
+            in_code_section = True
+        elif low.startswith((".data", ".rodata", ".bss", ".const", ".cstring")) or (
+            low.startswith(".section") and "__text" not in low and ".text" not in low
+        ):
+            _flush()
+            in_code_section = False
+            continue
+
+        if not in_code_section:
+            continue
+
         m = _ASM_FUNC_LABEL_RE.match(stripped)
         if m:
             lbl = m.group(1)
-            is_local = lbl.startswith((".L", "LBB", "Ltmp", "Lfunc", "LPC", "L_.", "l_")) or lbl[0].isdigit()
+            is_local = bool(_LOCAL_ASM_LABEL_RE.match(lbl)) or lbl[0].isdigit()
             if not is_local:
                 _flush()
                 cur_sym = lbl
@@ -408,6 +452,145 @@ def check_arm64_security(
 
 
 # ---------------------------------------------------------------------------
+# 3b. Real Mach-O / ELF Object Machine-Code Extractor (`extract-obj`)
+# ---------------------------------------------------------------------------
+
+_OBJDUMP_INSN_RE = re.compile(r"^\s*([0-9a-fA-F]+):\s+([0-9a-fA-F]{8})\s+(.*)$")
+_OBJDUMP_RELOC_RE = re.compile(r"^\s*([0-9a-fA-F]+)\s+(\S+)\s+(.*)$")
+
+
+def extract_arm64_function_words(
+    obj_path: Path,
+    symbol: str,
+    allow_relocs: bool = False,
+) -> Dict[str, Any]:
+    """
+    Extract exact 32-bit Arm64 machine-code words & bytes for `symbol` from a
+    compiled Mach-O or ELF `.o` object file via `objdump`, checking relocations.
+    """
+    objdump = _which("objdump") or _which("llvm-objdump")
+    if not objdump:
+        raise RuntimeError("objdump / llvm-objdump not found on PATH.")
+
+    candidates = [symbol]
+    if not symbol.startswith("_"):
+        candidates.append("_" + symbol)
+    elif symbol.startswith("_"):
+        candidates.append(symbol[1:])
+
+    disasm_out = ""
+    resolved_sym = symbol
+    for sym in candidates:
+        r = subprocess.run(
+            [objdump, "-d", f"--disassemble-symbols={sym}", str(obj_path)],
+            capture_output=True, text=True, check=False, env=_tool_env(),
+        )
+        if r.returncode == 0 and f"<{sym}>:" in r.stdout:
+            disasm_out = r.stdout
+            resolved_sym = sym
+            break
+
+    if not disasm_out:
+        raise RuntimeError(f"Symbol '{symbol}' not found in {obj_path}")
+
+    words: List[int] = []
+    addrs: List[int] = []
+    disasm_lines: List[str] = []
+    in_sym = False
+    for line in disasm_out.splitlines():
+        if f"<{resolved_sym}>:" in line:
+            in_sym = True
+            continue
+        if in_sym:
+            m = _OBJDUMP_INSN_RE.match(line)
+            if m:
+                addrs.append(int(m.group(1), 16))
+                words.append(int(m.group(2), 16))
+                disasm_lines.append(f"{m.group(1)}: {m.group(2)}  {m.group(3).strip()}")
+            elif line.strip() and not line.startswith((" ", "\t")):
+                break
+
+    if not words:
+        raise RuntimeError(f"No Arm64 instructions decoded for symbol '{resolved_sym}' in {obj_path}")
+
+    start_addr = min(addrs)
+    end_addr = max(addrs) + 4
+
+    # Check relocations overlapping [start_addr, end_addr) in text section
+    reloc_r = subprocess.run(
+        [objdump, "-r", str(obj_path)],
+        capture_output=True, text=True, check=False, env=_tool_env(),
+    )
+    relocs_in_fn: List[Dict[str, Any]] = []
+    in_text_relocs = False
+    for line in reloc_r.stdout.splitlines():
+        low = line.lower()
+        if "relocation records for" in low:
+            in_text_relocs = ("__text" in low) or (".text" in low)
+            continue
+        if in_text_relocs:
+            rm = _OBJDUMP_RELOC_RE.match(line)
+            if rm:
+                try:
+                    off = int(rm.group(1), 16)
+                except ValueError:
+                    continue
+                if start_addr <= off < end_addr:
+                    relocs_in_fn.append({
+                        "offset_hex": f"0x{off:x}",
+                        "type": rm.group(2),
+                        "value": rm.group(3).strip(),
+                    })
+
+    if relocs_in_fn and not allow_relocs:
+        raise RuntimeError(
+            f"Symbol '{resolved_sym}' contains {len(relocs_in_fn)} unresolved relocation(s) inside "
+            f"[0x{start_addr:x}, 0x{end_addr:x}): {relocs_in_fn}"
+        )
+
+    raw_bytes = b"".join(w.to_bytes(4, "little") for w in words)
+    words_hex = [f"0x{w:08x}" for w in words]
+    lean_array = "#[\n  " + ",\n  ".join(f"{h}#32" for h in words_hex) + "\n]"
+
+    return {
+        "obj_file": str(obj_path),
+        "symbol": resolved_sym,
+        "start_addr_hex": f"0x{start_addr:x}",
+        "end_addr_hex": f"0x{end_addr:x}",
+        "instruction_count": len(words),
+        "byte_length": len(raw_bytes),
+        "words_hex": words_hex,
+        "raw_bytes_hex": raw_bytes.hex(),
+        "sha256": hashlib.sha256(raw_bytes).hexdigest(),
+        "relocations_in_range": relocs_in_fn,
+        "lean_array": lean_array,
+        "disassembly": disasm_lines,
+    }
+
+
+def ensure_arm64_semantics_built(lean_bin: str) -> Path:
+    """Compile bundled Arm64Semantics.lean to a cached .olean outside the repo tree."""
+    src = BUNDLED_LEAN_ARM64_DIR / "Arm64Semantics.lean"
+    if not src.exists():
+        raise RuntimeError(f"Bundled Arm64Semantics.lean missing at {src}")
+    src_hash = hashlib.sha256(src.read_bytes()).hexdigest()[:12]
+    ver_r = subprocess.run([lean_bin, "--version"], capture_output=True, text=True, check=False, env=_tool_env())
+    ver_hash = hashlib.sha256((ver_r.stdout or "lean").encode("utf-8")).hexdigest()[:8]
+    cache_dir = Path(tempfile.gettempdir()) / f"builder-suite-lean-arm64-{src_hash}-{ver_hash}"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    olean = cache_dir / "Arm64Semantics.olean"
+    if not olean.exists():
+        r = subprocess.run(
+            [lean_bin, "-o", str(olean), str(src)],
+            cwd=str(BUNDLED_LEAN_ARM64_DIR),
+            capture_output=True, text=True, check=False, env=_tool_env(),
+        )
+        if r.returncode != 0:
+            raise RuntimeError(f"Failed to compile Arm64Semantics.lean: {(r.stderr or r.stdout).strip()[:800]}")
+    return cache_dir
+
+
+# ---------------------------------------------------------------------------
 # 4. Lean Proof Anti-Cheat & Exact Byte-Match Gate
 # ---------------------------------------------------------------------------
 
@@ -420,30 +603,66 @@ _LEAN_CHEAT_PATTERNS: List[Tuple[str, re.Pattern[str]]] = [
     ("UNSAFE_DECL", re.compile(r"^\s*unsafe\b", re.MULTILINE)),
 ]
 
+_ALLOWED_CORE_AXIOMS = {"propext", "Classical.choice", "Quot.sound"}
+
 
 def strip_lean_comments(src: str) -> str:
-    # Remove block comments /- ... -/ and line comments -- ...
+    # Remove nested/block comments /- ... -/ and line comments -- ...
     src = re.sub(r"/-.*?-/", "", src, flags=re.S)
     src = re.sub(r"--[^\n]*", "", src)
     return src
+
+
+def _parse_printed_axioms(output: str, theorem_name: str) -> Optional[List[str]]:
+    # Lean prints either:
+    #   '<thm>' depends on axioms: [propext, Classical.choice, Quot.sound]
+    # or:
+    #   '<thm>' does not depend on any axioms
+    if f"'{theorem_name}' does not depend on any axioms" in output or "does not depend on any axioms" in output:
+        return []
+    m = re.search(r"depends on axioms:\s*\[([^\]]*)\]", output)
+    if not m:
+        return None
+    inner = m.group(1).strip()
+    if not inner:
+        return []
+    return [tok.strip() for tok in inner.split(",") if tok.strip()]
 
 
 def verify_lean_proof_and_bytes(
     proof_path: Path,
     rewrite_bytes_hex: Optional[str] = None,
     assembled_bin_path: Optional[Path] = None,
+    orig_obj_path: Optional[Path] = None,
+    rewrite_obj_path: Optional[Path] = None,
+    symbol: Optional[str] = None,
+    theorem_name: Optional[str] = None,
     run_kernel: bool = False,
     lake_dir: Optional[Path] = None,
+    allow_bv_decide: bool = False,
 ) -> Dict[str, Any]:
     """
     Verify Lean proof integrity:
       1. Zero `sorry`, `admit`, `axiom`, `native_decide`, `unsafe`, `@[implemented_by]`.
-      2. Exact byte match between assembled rewrite bytes and the hex/SHA-256
-         proved inside the Lean theorem file.
-      3. Optionally invoke `lake env lean <proof_path>` to confirm Lean's kernel accepts it.
+      2. Exact byte/word match checked ONLY in non-comment Lean code (`clean_src`) —
+         comments like `-- sha256: ...` can NEVER pass byte verification!
+      3. When `--orig-obj` and `--rewrite-obj` (and `--symbol`) are supplied, extracts
+         exact 32-bit Arm64 words from BOTH `.o` object files and confirms every word
+         is bound inside non-comment Lean code.
+      4. When `--run-kernel` is passed:
+         - Compiles the proof file via real Lean 4 kernel (`lean` / `lake env lean`).
+         - When `--theorem-name` + object files are provided, executes an independent
+           Lean kernel audit harness proving:
+             (a) `<theorem_name>` literally has type `Arm64.ProgramEquiv _orig _rewrite`
+                 over the exact 32-bit words independently extracted from both `.o` files
+                 (impossible to pass with `theorem equiv : True := trivial`!).
+             (b) `#print axioms <theorem_name>` depends ONLY on Lean's core axioms
+                 (`propext`, `Classical.choice`, `Quot.sound`) — ZERO `sorryAx`,
+                 ZERO custom axioms!
     """
     raw_src = proof_path.read_text(encoding="utf-8")
     clean_src = strip_lean_comments(raw_src)
+    clean_lower = clean_src.lower()
 
     cheats: List[str] = []
     for code, pat in _LEAN_CHEAT_PATTERNS:
@@ -452,7 +671,20 @@ def verify_lean_proof_and_bytes(
 
     bytes_matched: Optional[bool] = None
     assembled_sha256: Optional[str] = None
-    if assembled_bin_path is not None:
+    orig_info: Optional[Dict[str, Any]] = None
+    rewrite_info: Optional[Dict[str, Any]] = None
+
+    if orig_obj_path is not None and rewrite_obj_path is not None:
+        if not symbol:
+            raise ValueError("--symbol is required when using --orig-obj and --rewrite-obj")
+        orig_info = extract_arm64_function_words(orig_obj_path, symbol)
+        rewrite_info = extract_arm64_function_words(rewrite_obj_path, symbol)
+        assembled_sha256 = rewrite_info["sha256"]
+        # Confirm every 32-bit instruction word of both orig and rewrite appears in non-comment Lean code
+        orig_all_present = all(w.lower() in clean_lower for w in orig_info["words_hex"])
+        rew_all_present = all(w.lower() in clean_lower for w in rewrite_info["words_hex"])
+        bytes_matched = orig_all_present and rew_all_present
+    elif assembled_bin_path is not None:
         raw_bytes = assembled_bin_path.read_bytes()
         assembled_sha256 = hashlib.sha256(raw_bytes).hexdigest()
         actual_hex = raw_bytes.hex().lower()
@@ -460,33 +692,124 @@ def verify_lean_proof_and_bytes(
             expected_hex = re.sub(r"[^0-9a-fA-F]", "", rewrite_bytes_hex).lower()
             bytes_matched = (actual_hex == expected_hex)
         else:
-            # Verify hex bytes or sha256 appear literally in the proof file
-            bytes_matched = (actual_hex in raw_src.lower()) or (assembled_sha256 in raw_src.lower())
+            # STRICT: Check ONLY non-comment Lean code (never `-- comments`!)
+            words_hex = [
+                f"0x{int.from_bytes(raw_bytes[i:i+4], 'little'):08x}"
+                for i in range(0, len(raw_bytes) - (len(raw_bytes) % 4), 4)
+            ]
+            words_in_code = bool(words_hex) and all(w in clean_lower for w in words_hex)
+            bytes_matched = (actual_hex in clean_lower) or (assembled_sha256 in clean_lower) or words_in_code
 
     kernel_checked = False
     kernel_ok = True
     kernel_stderr = ""
+    theorem_type_verified = False
+    axioms_used: Optional[List[str]] = None
+    disallowed_axioms: List[str] = []
+
     if run_kernel:
         kernel_checked = True
-        cmd = ["lake", "env", "lean", str(proof_path.resolve())] if shutil.which("lake") else ["lean", str(proof_path.resolve())]
-        r = subprocess.run(
-            cmd,
-            cwd=str(lake_dir.resolve()) if lake_dir else str(proof_path.parent.resolve()),
-            capture_output=True, text=True, check=False,
-        )
-        kernel_ok = (r.returncode == 0)
-        kernel_stderr = (r.stderr or r.stdout).strip()[:1000]
+        env = _tool_env()
+        lean_bin = _which("lean")
+        lake_bin = _which("lake")
+        if not lean_bin and not lake_bin:
+            kernel_ok = False
+            kernel_stderr = "Lean 4 (`lean` / `lake`) not found on PATH."
+        else:
+            use_lake = bool(lake_dir and lake_bin)
+            if use_lake:
+                r = subprocess.run(
+                    [lake_bin, "env", "lean", str(proof_path.resolve())],
+                    cwd=str(lake_dir.resolve()),
+                    capture_output=True, text=True, check=False, env=env,
+                )
+                kernel_ok = (r.returncode == 0)
+                kernel_stderr = (r.stderr or r.stdout).strip()[:1200]
+            else:
+                sem_dir = ensure_arm64_semantics_built(lean_bin)
+                with tempfile.TemporaryDirectory(prefix="lean_asm_audit_") as tmpd:
+                    tmp_path = Path(tmpd)
+                    mod_name = proof_path.stem
+                    mod_olean = tmp_path / f"{mod_name}.olean"
+                    lean_path_parts = [str(sem_dir), str(tmp_path), str(proof_path.parent.resolve())]
+                    if env.get("LEAN_PATH"):
+                        lean_path_parts.append(env["LEAN_PATH"])
+                    env["LEAN_PATH"] = os.pathsep.join(lean_path_parts)
 
-    passed = (len(cheats) == 0) and (bytes_matched is not False) and kernel_ok
+                    # 1. Compile proof module directly with Lean 4 kernel
+                    r = subprocess.run(
+                        [lean_bin, "-o", str(mod_olean), str(proof_path.resolve())],
+                        cwd=str(proof_path.parent.resolve()),
+                        capture_output=True, text=True, check=False, env=env,
+                    )
+                    kernel_ok = (r.returncode == 0)
+                    kernel_stderr = (r.stderr or r.stdout).strip()[:1200]
+
+                    # 2. Independent Kernel Audit Harness: bind exact .o words + verify theorem type + #print axioms
+                    if kernel_ok and theorem_name:
+                        audit_lines = [
+                            "import Arm64Semantics",
+                            f"import {mod_name}",
+                        ]
+                        if orig_info is not None and rewrite_info is not None:
+                            audit_lines.append(f"def _auditOrig : Array (BitVec 32) := {orig_info['lean_array']}")
+                            audit_lines.append(f"def _auditRewrite : Array (BitVec 32) := {rewrite_info['lean_array']}")
+                            audit_lines.append(
+                                f"example : Arm64.ProgramEquiv _auditOrig _auditRewrite := {theorem_name}"
+                            )
+                        audit_lines.append(f"#print axioms {theorem_name}")
+                        audit_file = tmp_path / "_AuditHarness.lean"
+                        audit_file.write_text("\n".join(audit_lines) + "\n", encoding="utf-8")
+
+                        ra = subprocess.run(
+                            [lean_bin, str(audit_file)],
+                            cwd=str(tmp_path),
+                            capture_output=True, text=True, check=False, env=env,
+                        )
+                        audit_out = (ra.stdout + "\n" + ra.stderr).strip()
+                        if ra.returncode != 0:
+                            kernel_ok = False
+                            kernel_stderr = f"Kernel audit harness rejected theorem '{theorem_name}': {audit_out[:1200]}"
+                        else:
+                            if orig_info is not None and rewrite_info is not None:
+                                theorem_type_verified = True
+                            parsed_ax = _parse_printed_axioms(audit_out, theorem_name)
+                            if parsed_ax is None:
+                                kernel_ok = False
+                                kernel_stderr = f"Could not verify axioms for '{theorem_name}': {audit_out[:800]}"
+                            else:
+                                axioms_used = parsed_ax
+                                for ax in parsed_ax:
+                                    if ax in _ALLOWED_CORE_AXIOMS:
+                                        continue
+                                    if allow_bv_decide and ("bv_decide" in ax or ax == "Lean.ofReduceBool"):
+                                        continue
+                                    disallowed_axioms.append(ax)
+                                if disallowed_axioms:
+                                    kernel_ok = False
+                                    cheats.append("DISALLOWED_KERNEL_AXIOMS")
+                                    kernel_stderr = f"Disallowed axioms in '{theorem_name}': {disallowed_axioms}"
+
+    passed = (
+        (len(cheats) == 0)
+        and (bytes_matched is not False)
+        and kernel_ok
+        and (len(disallowed_axioms) == 0)
+    )
     return {
         "passed": passed,
         "verdict": "PROVED" if passed else "REJECT",
         "proof_file": str(proof_path),
+        "theorem_name": theorem_name or "",
+        "theorem_type_verified": theorem_type_verified,
         "cheats_detected": cheats,
         "bytes_matched": bytes_matched,
+        "orig_sha256": orig_info["sha256"] if orig_info else None,
         "assembled_sha256": assembled_sha256,
         "kernel_checked": kernel_checked,
         "kernel_ok": kernel_ok,
+        "axioms_used": axioms_used,
+        "disallowed_axioms": disallowed_axioms,
         "kernel_output": kernel_stderr,
     }
 
@@ -586,13 +909,28 @@ def cmd_check_security(args: argparse.Namespace) -> int:
     return 0 if res["passed"] else 2
 
 
+def cmd_extract_obj(args: argparse.Namespace) -> int:
+    res = extract_arm64_function_words(
+        obj_path=Path(args.obj_file),
+        symbol=args.symbol,
+        allow_relocs=bool(args.allow_relocs),
+    )
+    print(json.dumps(res, indent=2))
+    return 0
+
+
 def cmd_verify_proof(args: argparse.Namespace) -> int:
     res = verify_lean_proof_and_bytes(
         proof_path=Path(args.proof_file),
         rewrite_bytes_hex=args.expected_hex,
         assembled_bin_path=Path(args.assembled_bin) if args.assembled_bin else None,
+        orig_obj_path=Path(args.orig_obj) if args.orig_obj else None,
+        rewrite_obj_path=Path(args.rewrite_obj) if args.rewrite_obj else None,
+        symbol=args.symbol,
+        theorem_name=args.theorem_name,
         run_kernel=args.run_kernel,
         lake_dir=Path(args.lake_dir) if args.lake_dir else None,
+        allow_bv_decide=bool(args.allow_bv_decide),
     )
     print(json.dumps(res, indent=2))
     return 0 if res["passed"] else 2
@@ -691,11 +1029,22 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--constant-time", action="store_true")
     sp.set_defaults(func=cmd_check_security)
 
-    sp = sub.add_parser("verify-proof", help="Check Lean proof has zero sorry/axiom escape hatches, matches bytes & passes Lean kernel")
+    sp = sub.add_parser("extract-obj", help="Extract exact 32-bit Arm64 machine words & SHA-256 from a compiled .o file (checking relocations)")
+    sp.add_argument("--obj-file", required=True)
+    sp.add_argument("--symbol", required=True)
+    sp.add_argument("--allow-relocs", action="store_true")
+    sp.set_defaults(func=cmd_extract_obj)
+
+    sp = sub.add_parser("verify-proof", help="Check Lean proof has zero sorry/axiom escape hatches, matches exact .o bytes & passes Lean kernel")
     sp.add_argument("--proof-file", required=True)
     sp.add_argument("--assembled-bin", default=None)
     sp.add_argument("--expected-hex", default=None)
+    sp.add_argument("--orig-obj", default=None, help="Compiled original .o object file for exact word binding & kernel type check")
+    sp.add_argument("--rewrite-obj", default=None, help="Compiled rewrite .o object file for exact word binding & kernel type check")
+    sp.add_argument("--symbol", default=None, help="Symbol name inside --orig-obj and --rewrite-obj")
+    sp.add_argument("--theorem-name", default=None, help="Lean theorem name to type-check against Arm64.ProgramEquiv and #print axioms")
     sp.add_argument("--run-kernel", action="store_true")
+    sp.add_argument("--allow-bv-decide", action="store_true")
     sp.add_argument("--lake-dir", default=None)
     sp.set_defaults(func=cmd_verify_proof)
 

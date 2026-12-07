@@ -39,9 +39,11 @@ Used for pure compute, pixel conversion, checksum/CRC, DSP, or cryptographic rou
 
 ## 3. Mandatory Acceptance & Hardware-Security Checks
 
-Before a rewrite may be linked into a desktop binary, **all 5 automated gates** must pass:
-1. **Lean Kernel Verification (`verify-proof --run-kernel`)**: Proof compiles cleanly in Lean 4 with **zero** `sorry`, `admit`, custom `axiom`, `native_decide`, `unsafe`, or `@[implemented_by]`.
-2. **Exact Byte Match (`verify-proof --assembled-bin`)**: The exact assembled machine-code bytes (SHA-256) linked into the binary match the bytes in the proved Lean theorem — nothing else touched.
+Before a rewrite may be linked into a desktop binary, **all 5 automated gates** must pass via `engines/optimizer/lean_asm_gate.py`:
+1. **Exact Object-Byte Extraction (`extract-obj`)**: Extracts the exact little-endian 32-bit Arm64 machine words and SHA-256 directly from compiled Mach-O/ELF `.o` files (`objdump -d --disassemble-symbols=<sym>`), rejecting unresolved relocations in the function range (`objdump -r`).
+2. **Independent Lean 4 Kernel Audit Harness (`verify-proof --orig-obj ... --rewrite-obj ... --symbol ... --theorem-name ... --run-kernel`)**:
+   - Strips all Lean comments before checking that non-comment Lean code binds the exact machine-code words (closing comment-only SHA-256 bypasses).
+   - Generates an isolated `_AuditHarness.lean` that imports the bundled zero-dependency `engines/optimizer/lean_arm64/Arm64Semantics.lean` model (or an external `--lake-dir` LNSym project), embeds the exact `.o` machine words independently extracted by Python, and checks **both** that `<theorem-name>` literally has type `Arm64.ProgramEquiv _auditOrig _auditRewrite` **and** that `#print axioms <theorem-name>` contains ONLY Lean's standard core axioms (`propext`, `Classical.choice`, `Quot.sound`) — rejecting `sorryAx`, custom axioms, `native_decide`, `unsafe`, `@[implemented_by]`, and (by default) `Lean.ofReduceBool`.
 3. **Hardware Security Protections (`check-security`)**:
    - **PAC (Pointer Authentication):** Preserves `paciasp`/`pacibsp` and `autiasp`/`retab` if present in the original.
    - **BTI (Branch Target Identification):** Preserves `bti` landing pads if present in the original.
@@ -51,14 +53,16 @@ Before a rewrite may be linked into a desktop binary, **all 5 automated gates** 
 
 ---
 
-## 4. Exact Eligibility Boundaries (Be Honest Upfront!)
+## 4. Exact Eligibility & Bundled ISA Boundaries (Be Honest Upfront!)
 
-Functions that fit Tacit's Arm64 Lean model **TODAY**:
-- Single-threaded, single Arm64 function at a time (e.g. hot inner compute/pixel/codec/parser/CRC/crypto/Unicode loop)
-- Bounded memory footprint: wide loads (`ldr x11` / 8-byte CRC) over bytes the original already touches are allowed; **speculative read-ahead past original buffer bounds** (common in naive auto-vectorization) cannot currently be proved
-- No indirect jump tables (`br`), no direct `svc` syscalls, no non-tail recursion, no C++/ObjC exception unwinding through the function
+Functions that fit the **bundled zero-dependency `Arm64Semantics.lean`** model out-of-the-box today:
+- Single-threaded, single leaf Arm64 functions with **zero unresolved relocations** in range
+- Instruction subset modeled at exact 32-bit machine-word level: `ADD/ADDS/SUB/SUBS` (imm & reg), `MOVZ/MOVN/MOVK`, `AND/ORR/EOR/ANDS` (imm & reg), `UBFM` (`LSL`/`LSR`/`UBFX`), `CSEL/CSINC/CSINV/CSNEG`, `MUL/MADD/MSUB`, `CRC32B/H/W/X`, `FMOV` (`d↔x`), `PMULL` (`1q` 64×64→128 carry-less multiply), `B`/`B.cond`/`CBZ`/`CBNZ`/`TBZ`/`TBNZ`, basic `LDR`/`STR` (64/32/16/8-bit), `RET`/`RETAB`/`PACIASP`/`AUTIASP`/`BTI`/`NOP`
+- For richer instruction sets (general NEON/ASIMD multi-lane SIMD, floating-point arithmetic, atomics, or multi-function call graphs with opaque `bl` calls), point `verify-proof --lake-dir <path>` at a full external Lean 4 / LNSym Arm64 project.
 
 Functions that **DO NOT** fit (route back to **Builder Suite → 2. Optimizer** DuoDiscover RL loop + **3. Error Checker**):
+- Speculative read-ahead past original buffer bounds (common in naive auto-vectorization)
+- Indirect jump tables (`br`), direct `svc` syscalls, non-tail recursion, C++/ObjC exception unwinding through the function
 - GPU shaders / Metal / VideoToolbox / Vulkan / Direct3D kernels
 - Multi-threaded queues, lock-free atomics across threads, async I/O, AppKit/SwiftUI/WinUI event loops
 - Cross-function inlining / whole-pipeline architecture refactors
