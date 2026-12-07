@@ -9,6 +9,7 @@ export type PlatformId = "macos" | "web" | "ios" | "windows" | "backend";
 export type ScopeChoice = "task-area" | "entire-app";
 export type ErrorCheckerMode = "loop" | "check" | "baseline";
 export type BranchStrategy = "new" | "current" | "existing";
+export type OrchestrationMode = "swarm-teamwork" | "swarm" | "teamwork" | "single";
 export type ChromeMode = "frost" | "navy";
 export type RefractMode = "low" | "off";
 
@@ -73,6 +74,7 @@ export interface WorkflowState {
   branchStrategy?: BranchStrategy;
   targetBranch?: string;
   currentBranch?: string;
+  orchestrationMode?: OrchestrationMode;
   activeStage: "feature-builder" | "optimizer" | "error-checker";
   stageStatus: Record<string, string>;
   updatedAt?: string | null;

@@ -435,6 +435,7 @@ async function main() {
         customFocusArea: z.string().optional(),
         branchStrategy: z.enum(["new", "current", "existing"]).optional(),
         targetBranch: z.string().optional(),
+        orchestrationMode: z.enum(["swarm-teamwork", "swarm", "teamwork", "single"]).optional(),
         projectPath: z.string().optional(),
       },
       _meta: { ui: { visibility: ["model", "app"] } },

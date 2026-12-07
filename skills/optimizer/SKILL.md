@@ -19,6 +19,9 @@ Runs RL-grounded, evaluation-bottlenecked optimization (**DuoDiscover**, arXiv:2
 > 3. **Zero Output-Quality Degradation (Lossless by Default):** Never degrade visual, audio, numerical, or eval quality without explicit user opt-in.
 > 4. **Zero Regressions:** Any candidate breaking unit tests, surrounding features ($I_{\text{func}}$), UI ($I_{\text{UI}}$), or quality ($I_{\text{qual}}$) is strictly disqualified.
 > 5. **Zero Autonomous `git commit`:** Use isolated worktrees + `dd_campaign.py snapshot` (SHA-256 + `.patch`).
+> 6. **Default Multi-Agent Execution (`/swarm` + `/teamwork`):** Unless `workflow.orchestrationMode === "single"`, **explicitly invoke native `/swarm` (`swarm` tool, omitting `model`) AND `/teamwork` (`invoke_subagent(TypeName="teamwork", Model="inherit", Prompt="[skip-interview] ...")`) by default**:
+>    - **Phase 00A/00B (Codebase Study + Deep Research) & Stage 1 (Untouched Baselines):** Spawn a native `/swarm` (`swarm(action="title", ...)` + parallel read-only lens auditors/researchers/benchmarkers via `swarm(action="add", ..., workspace="inherit")` with `model` omitted) so all 3 lenses (`codebase`, `internal-resource`, `external-provider`) and external SOTA research finish in parallel while the coordinator streams `bs_update_progress`.
+>    - **Stage 3–4 (Autonomous DuoDiscover RL Optimization & Victory Audit):** Once the user confirms budget/goal on Stage 2, dispatch the full DuoDiscover campaign brief (`[skip-interview]` + frozen contract + campaign dir + confirmed Git branch) via `invoke_subagent(TypeName="teamwork", Model="inherit")` by default (when `orchestrationMode` is `swarm-teamwork` or `teamwork`), or run directly as a native `/swarm` worker fleet (`workspace: "share"` per target + isolated Clean-Room Evaluator) when `orchestrationMode === "swarm"` or if `teamwork` is unavailable.
 
 ---
 

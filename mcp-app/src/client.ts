@@ -13,6 +13,7 @@ import type {
   EcView,
   FbView,
   OptView,
+  OrchestrationMode,
   PlatformId,
   RefractMode,
   SuitePayload,
@@ -243,6 +244,7 @@ const uiState = {
     newBranchName: "",
     existingBranch: "",
     branchTouched: false,
+    orchestrationMode: "swarm-teamwork",
     taskBrief: "",
     customFocusArea: "",
     blockerMessage: "",
@@ -357,6 +359,7 @@ function syncDraftsFromPayload(payload: SuitePayload, forceScreen = false, pinPr
     uiState.setup.errorCheckerMode = wf.errorCheckerMode;
     uiState.setup.taskBrief = wf.taskBrief || "";
     uiState.setup.customFocusArea = wf.customFocusArea || "";
+    uiState.setup.orchestrationMode = wf.orchestrationMode || "swarm-teamwork";
     if (wf.confirmed && wf.branchStrategy) {
       uiState.setup.branchStrategy = wf.branchStrategy;
       if (wf.branchStrategy === "new" && wf.targetBranch) uiState.setup.newBranchName = wf.targetBranch;
@@ -1380,6 +1383,7 @@ async function handleConfirmWorkflow(): Promise<void> {
           customFocusArea: uiState.setup.customFocusArea.trim(),
           branchStrategy: resolvedBranchStrategy,
           targetBranch: resolvedTargetBranch,
+          orchestrationMode: uiState.setup.orchestrationMode,
         });
         if (res) syncDraftsFromPayload(res, true, true);
 
@@ -1405,11 +1409,22 @@ async function handleConfirmWorkflow(): Promise<void> {
               ? `- Git Branch: Switch to existing branch \`${wf.targetBranch || resolvedTargetBranch}\` before editing any files (protect any uncommitted changes first).`
               : `- Git Branch: Stay on current branch \`${wf.currentBranch || currentBranch}\` (do not switch branches).`;
 
+        const orchMode = wf.orchestrationMode || uiState.setup.orchestrationMode || "swarm-teamwork";
+        const orchDirective =
+          orchMode === "single"
+            ? "- Multi-Agent Execution: **Single Agent** (run sequentially in this thread without spawning `/swarm` or `/teamwork`)."
+            : orchMode === "swarm"
+              ? "- Multi-Agent Execution: **/swarm Only** — explicitly use Antigravity's native `swarm` tool (`swarm(action=\"title\")` + `swarm(action=\"add\")` with `model` omitted and `workspace=\"share\"` for disjoint authors / `inherit` for verifiers)."
+              : orchMode === "teamwork"
+                ? "- Multi-Agent Execution: **/teamwork Only** — delegate execution via `invoke_subagent(TypeName=\"teamwork\", Model=\"inherit\", Prompt=\"[skip-interview] ...\")` (falling back to native `swarm` if unavailable)."
+                : "- Multi-Agent Execution: **/swarm + /teamwork (Default)** — explicitly use Antigravity's native `swarm` tool (parallel shared-board workers, `model` omitted) for live discovery/building/blind QA AND `invoke_subagent(TypeName=\"teamwork\", Model=\"inherit\", Prompt=\"[skip-interview] ...\")` for heavy autonomous campaigns (e.g. Optimizer Stage 3–4 RL loop & complex multi-module builds), keeping zero file collisions and zero autonomous `git commit`.";
+
         const msg = [
           `Confirmed Builder Suite workflow for **${p.projectName}** (${p.platformLabel}):`,
           p.localPath ? `- Local Folder: \`${p.localPath}\`` : null,
           p.githubUrl ? `- GitHub Repo: ${p.githubUrl}` : null,
           branchDirective,
+          orchDirective,
           `- Enabled Pipeline:\n- ${stepsText}`,
           wf.taskBrief ? `- Task Brief: ${wf.taskBrief}` : null,
           wf.customFocusArea ? `- Focus Area: ${wf.customFocusArea}` : null,
@@ -1891,6 +1906,28 @@ function bindEvents(): void {
     }
   });
 
+  document.querySelectorAll<HTMLElement>("[data-orch-mode]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const mode = btn.dataset.orchMode as OrchestrationMode;
+      uiState.setup.orchestrationMode = mode;
+      const modeLabel =
+        mode === "swarm-teamwork"
+          ? "/swarm + /teamwork (Default)"
+          : mode === "swarm"
+            ? "/swarm Only"
+            : mode === "teamwork"
+              ? "/teamwork Only"
+              : "Single Agent";
+      setFeedbackBanner(
+        "success",
+        "Execution Engine Updated ✓",
+        `Multi-agent execution set to ${modeLabel}`,
+        "Pipeline preview updated below. Click 'Confirm Tools & Begin Workflow →' when ready."
+      );
+      render();
+    });
+  });
+
   document.getElementById("bs-task-brief")?.addEventListener("input", (e) => {
     uiState.setup.taskBrief = (e.target as HTMLTextAreaElement).value;
   });
@@ -2114,8 +2151,17 @@ function bindEvents(): void {
           percent: 15,
         }).catch(() => null);
         if (upd) syncDraftsFromPayload(upd, false);
+        const orchMode = p.workflow.orchestrationMode || uiState.setup.orchestrationMode || "swarm-teamwork";
+        const orchSuffix =
+          orchMode === "single"
+            ? ""
+            : orchMode === "swarm"
+              ? " Use native `/swarm` (`swarm` tool, `model` omitted) by default."
+              : orchMode === "teamwork"
+                ? " Delegate via `/teamwork` (`invoke_subagent(TypeName=\"teamwork\", Model=\"inherit\", Prompt=\"[skip-interview] ...\")`)."
+                : " Use native `/swarm` (`swarm` tool, `model` omitted) + `/teamwork` (`[skip-interview]`, `Model=\"inherit\"`) by default.";
         const outcome = await sendThreadMessage(
-          `Start **1. Feature Builder** on **${p.project.projectName}** (${p.project.platformLabel}): capture Phase 1 baseline, register atomic requirements, and keep the Side Pane updated.`,
+          `Start **1. Feature Builder** on **${p.project.projectName}** (${p.project.platformLabel}): capture Phase 1 baseline, register atomic requirements, and keep the Side Pane updated.${orchSuffix}`,
           "workflow-launch"
         );
         if (outcome === "sent") {
@@ -2262,8 +2308,15 @@ function bindEvents(): void {
           percent: 15,
         }).catch(() => null);
         if (upd) syncDraftsFromPayload(upd, false);
+        const orchMode = p.workflow.orchestrationMode || uiState.setup.orchestrationMode || "swarm-teamwork";
+        const orchSuffix =
+          orchMode === "single"
+            ? ""
+            : orchMode === "teamwork"
+              ? " Use `/teamwork` (`invoke_subagent(TypeName=\"teamwork\", Model=\"inherit\", Prompt=\"[skip-interview] ...\")`) by default."
+              : " Run Phase 00A/00B across parallel native `/swarm` workers (`swarm` tool, `model` omitted) by default.";
         const outcome = await sendThreadMessage(
-          `Start **2. Optimizer** on **${p.project.projectName}** (${p.project.platformLabel}) with scope: **${sc}**. Execute **Phase 00A** (exhaustive read-only codebase study across all lenses) followed by **Phase 00B** (mandatory very deep external research on SOTA lossless optimizations, platform docs, and benchmarks via \`dd_campaign.py record-research\`), then publish evidence-backed targets via \`record-discovery\` to Builder Suite.`,
+          `Start **2. Optimizer** on **${p.project.projectName}** (${p.project.platformLabel}) with scope: **${sc}**. Execute **Phase 00A** (exhaustive read-only codebase study across all lenses) followed by **Phase 00B** (mandatory very deep external research on SOTA lossless optimizations, platform docs, and benchmarks via \`dd_campaign.py record-research\`), then publish evidence-backed targets via \`record-discovery\` to Builder Suite.${orchSuffix}`,
           "workflow-launch"
         );
         if (outcome === "sent") {
@@ -2475,8 +2528,15 @@ function bindEvents(): void {
           if (res) syncDraftsFromPayload(res, false);
           uiState.opt.view = "benchmarks";
           const t = computeOptTotals(uiState.payload?.optimizer, uiState.opt);
+          const orchMode = uiState.payload?.workflow?.orchestrationMode || uiState.setup.orchestrationMode || "swarm-teamwork";
+          const orchLaunchNote =
+            orchMode === "single"
+              ? " Execute sequentially in this thread (Single Agent mode)."
+              : orchMode === "swarm"
+                ? " Execute via Antigravity's native `/swarm` (`swarm` tool with `workspace=\"share\"` per target and `model` omitted, zero autonomous `git commit`)."
+                : " Dispatch the full DuoDiscover autonomous optimization campaign via `/teamwork` (`invoke_subagent(TypeName=\"teamwork\", Model=\"inherit\", Prompt=\"[skip-interview] ...\")`, falling back to native `/swarm` if unavailable; zero autonomous `git commit`).";
           const outcome = await sendThreadMessage(
-            `[Optimizer Budget Confirmed] Launch Gemini 4 Neon lossless RL optimization (${selected.length} target(s) · ${t.hours}h · goal=${uiState.opt.selectedGoal} · assembly=${uiState.opt.assemblyEnabled ? "ON" : "OFF"}).`
+            `[Optimizer Budget Confirmed] Launch Gemini 4 Neon lossless RL optimization (${selected.length} target(s) · ${t.hours}h · goal=${uiState.opt.selectedGoal} · assembly=${uiState.opt.assemblyEnabled ? "ON" : "OFF"}).${orchLaunchNote}`
           );
           if (outcome === "sent") {
             setFeedbackBanner(
@@ -2578,8 +2638,15 @@ function bindEvents(): void {
           percent: 15,
         }).catch(() => null);
         if (upd) syncDraftsFromPayload(upd, false);
+        const orchMode = p.workflow.orchestrationMode || uiState.setup.orchestrationMode || "swarm-teamwork";
+        const orchSuffix =
+          orchMode === "single"
+            ? ""
+            : orchMode === "teamwork"
+              ? " Use `/teamwork` (`invoke_subagent(TypeName=\"teamwork\", Model=\"inherit\", Prompt=\"[skip-interview] ...\")`) while keeping blind verifiers isolated."
+              : " Orchestrate via native `/swarm` (`swarm` tool, `model` omitted, `#fixes` vs `#verify` blind-verifier isolation) by default.";
         const outcome = await sendThreadMessage(
-          `Start **3. Error Checker** on **${p.project.projectName}** (${p.project.platformLabel}) — Scope: **${sc}**, Mode: **${p.workflow.errorCheckerMode}**. Stream live progress via \`bs_update_progress\` and update Builder Suite live.`,
+          `Start **3. Error Checker** on **${p.project.projectName}** (${p.project.platformLabel}) — Scope: **${sc}**, Mode: **${p.workflow.errorCheckerMode}**. Stream live progress via \`bs_update_progress\` and update Builder Suite live.${orchSuffix}`,
           "workflow-launch"
         );
         if (outcome === "sent") {

@@ -38902,6 +38902,7 @@ var BuilderSuiteManager = class {
       branchStrategy: ["new", "current", "existing"].includes(raw?.branchStrategy) ? raw.branchStrategy : "new",
       targetBranch: String(raw?.targetBranch || ""),
       currentBranch: String(raw?.currentBranch || ""),
+      orchestrationMode: ["swarm-teamwork", "swarm", "teamwork", "single"].includes(raw?.orchestrationMode) ? raw.orchestrationMode : "swarm-teamwork",
       activeStage: raw?.activeStage || order[0] || "feature-builder",
       stageStatus: raw?.stageStatus || {
         "feature-builder": "idle",
@@ -38938,6 +38939,9 @@ var BuilderSuiteManager = class {
       branchStrategy: ["new", "current", "existing"].includes(next.branchStrategy || prev.branchStrategy) ? next.branchStrategy || prev.branchStrategy : "new",
       targetBranch: next.targetBranch !== void 0 ? String(next.targetBranch || "").trim() : prev.targetBranch || "",
       currentBranch: next.currentBranch !== void 0 ? String(next.currentBranch || "").trim() : prev.currentBranch || "",
+      orchestrationMode: ["swarm-teamwork", "swarm", "teamwork", "single"].includes(
+        next.orchestrationMode || prev.orchestrationMode
+      ) ? next.orchestrationMode || prev.orchestrationMode : "swarm-teamwork",
       updatedAt: utcNow()
     };
     const scopedFile = this._workflowFileForScope(projectScope);
@@ -38958,6 +38962,7 @@ var BuilderSuiteManager = class {
     customFocusArea,
     branchStrategy,
     targetBranch,
+    orchestrationMode,
     projectPath
   }) {
     const tools = {
@@ -38981,6 +38986,7 @@ var BuilderSuiteManager = class {
     const readOnlyOnly = !tools.featureBuilder && !tools.optimizer && tools.errorChecker && (errorCheckerMode || "loop") === "check";
     const resolvedBranchStrategy = ["new", "current", "existing"].includes(branchStrategy) ? branchStrategy : readOnlyOnly ? "current" : "new";
     const cleanTargetBranch = resolvedBranchStrategy === "current" ? currentBranch : String(targetBranch || "").trim() || (resolvedBranchStrategy === "new" ? "builder-suite/work" : currentBranch);
+    const resolvedOrchestrationMode = ["swarm-teamwork", "swarm", "teamwork", "single"].includes(orchestrationMode) ? orchestrationMode : "swarm-teamwork";
     const saved = this.saveWorkflowState(
       {
         confirmed: true,
@@ -38995,6 +39001,7 @@ var BuilderSuiteManager = class {
         branchStrategy: resolvedBranchStrategy,
         targetBranch: cleanTargetBranch,
         currentBranch,
+        orchestrationMode: resolvedOrchestrationMode,
         activeStage: order[0],
         stageStatus: {
           "feature-builder": tools.featureBuilder ? "active" : "disabled",
@@ -41217,6 +41224,7 @@ var BuilderSuiteManager = class {
       customFocusArea: "Sources/UI/TimelineToolbarView.swift, Sources/UI/ExportSheetView.swift",
       branchStrategy: "new",
       targetBranch: "builder-suite/timeline-polish",
+      orchestrationMode: "swarm-teamwork",
       projectPath: ecDemo.root
     });
     this.clearActivity(ecDemo.root);
@@ -41631,6 +41639,7 @@ async function main() {
         customFocusArea: external_exports.string().optional(),
         branchStrategy: external_exports.enum(["new", "current", "existing"]).optional(),
         targetBranch: external_exports.string().optional(),
+        orchestrationMode: external_exports.enum(["swarm-teamwork", "swarm", "teamwork", "single"]).optional(),
         projectPath: external_exports.string().optional()
       },
       _meta: { ui: { visibility: ["model", "app"] } }

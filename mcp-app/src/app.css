@@ -2704,10 +2704,16 @@ button, input, select, textarea {
   padding: 14px 18px;
 }
 
-/* Screen 2 Git Branch Selector */
+/* Screen 2 Git Branch & Multi-Agent Execution Selectors */
 .mf-branch-grid {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.mf-orch-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 10px;
 }
 
@@ -2823,6 +2829,7 @@ button, input, select, textarea {
   .mf-hero-metrics,
   .mf-bug-split-grid,
   .mf-branch-grid,
+  .mf-orch-grid,
   .mf-goal-stat-strip {
     grid-template-columns: 1fr;
   }

@@ -1,6 +1,7 @@
 import type {
   BranchStrategy,
   ErrorCheckerMode,
+  OrchestrationMode,
   PlatformId,
   ScopeChoice,
   SuitePayload,
@@ -25,6 +26,7 @@ export interface SetupDraft {
   newBranchName: string;
   existingBranch: string;
   branchTouched: boolean;
+  orchestrationMode: OrchestrationMode;
   taskBrief: string;
   customFocusArea: string;
   blockerMessage: string;
@@ -764,6 +766,75 @@ export function renderSetupToolsScreen(
 
     ${gitBranchCard}
 
+    <!-- Multi-Agent Execution Engine (Swarm + Teamwork Default) -->
+    <div class="mf-card" id="card-orchestration-mode">
+      <div class="mf-section-head">
+        <div>
+          <h3 class="mf-section-title">Multi-Agent Execution</h3>
+          <p class="mf-section-sub">
+            Builder Suite uses Antigravity's native <strong>/swarm</strong> and <strong>/teamwork</strong> by default (all workers inherit your exact selected model).
+          </p>
+        </div>
+        <span class="mf-status-pill mf-pill-success">
+          ${
+            draft.orchestrationMode === "swarm-teamwork"
+              ? "Swarm + Teamwork (Default)"
+              : draft.orchestrationMode === "swarm"
+                ? "/swarm Only"
+                : draft.orchestrationMode === "teamwork"
+                  ? "/teamwork Only"
+                  : "Single Agent"
+          }
+        </span>
+      </div>
+
+      <div class="mf-orch-grid">
+        <button type="button" class="mf-platform-card mf-branch-option" data-orch-mode="swarm-teamwork" data-selected="${draft.orchestrationMode === "swarm-teamwork"}">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;">
+            <span style="font-size:13px;font-weight:700;color:var(--mf-ink-strong);">/swarm + /teamwork</span>
+            ${
+              draft.orchestrationMode === "swarm-teamwork"
+                ? `<span class="mf-status-pill mf-pill-success" style="height:20px;padding:0 7px;font-size:10px;">✓ Default</span>`
+                : `<span class="mf-status-pill mf-pill-royal" style="height:20px;padding:0 7px;font-size:10px;">Recommended</span>`
+            }
+          </div>
+          <div style="font-size:11.5px;color:var(--mf-ink-secondary);line-height:1.38;">
+            Parallel <strong>/swarm</strong> workers for live research, building &amp; blind QA, plus <strong>/teamwork</strong> for heavy autonomous campaigns.
+          </div>
+        </button>
+
+        <button type="button" class="mf-platform-card mf-branch-option" data-orch-mode="swarm" data-selected="${draft.orchestrationMode === "swarm"}">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;">
+            <span style="font-size:13px;font-weight:700;color:var(--mf-ink-strong);">/swarm Only</span>
+            ${draft.orchestrationMode === "swarm" ? `<span class="mf-status-pill mf-pill-success" style="height:20px;padding:0 7px;font-size:10px;">✓ Selected</span>` : ""}
+          </div>
+          <div style="font-size:11.5px;color:var(--mf-ink-secondary);line-height:1.38;">
+            Coordinate every stage directly through Antigravity's shared-board parallel swarm workers.
+          </div>
+        </button>
+
+        <button type="button" class="mf-platform-card mf-branch-option" data-orch-mode="teamwork" data-selected="${draft.orchestrationMode === "teamwork"}">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;">
+            <span style="font-size:13px;font-weight:700;color:var(--mf-ink-strong);">/teamwork Only</span>
+            ${draft.orchestrationMode === "teamwork" ? `<span class="mf-status-pill mf-pill-success" style="height:20px;padding:0 7px;font-size:10px;">✓ Selected</span>` : ""}
+          </div>
+          <div style="font-size:11.5px;color:var(--mf-ink-secondary);line-height:1.38;">
+            Delegate execution primarily to Antigravity's managed multi-agent <strong>/teamwork</strong> team (skipping duplicate interviews).
+          </div>
+        </button>
+
+        <button type="button" class="mf-platform-card mf-branch-option" data-orch-mode="single" data-selected="${draft.orchestrationMode === "single"}">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;">
+            <span style="font-size:13px;font-weight:700;color:var(--mf-ink-strong);">Single Agent</span>
+            ${draft.orchestrationMode === "single" ? `<span class="mf-status-pill mf-pill-success" style="height:20px;padding:0 7px;font-size:10px;">✓ Selected</span>` : ""}
+          </div>
+          <div style="font-size:11.5px;color:var(--mf-ink-secondary);line-height:1.38;">
+            Run sequentially in this chat thread without spawning parallel swarm or teamwork agents.
+          </div>
+        </button>
+      </div>
+    </div>
+
     <!-- Live Pipeline Preview -->
     <div class="mf-card">
       <div class="mf-section-head">
@@ -777,17 +848,28 @@ export function renderSetupToolsScreen(
             }
           </p>
         </div>
-        ${
-          hasGitRepo
-            ? `<span class="mf-status-pill mf-mono">${
-                draft.branchStrategy === "new"
-                  ? `New branch: ${esc(suggestedNewBranch)}`
-                  : draft.branchStrategy === "existing"
-                    ? `Branch: ${esc(chosenExistingBranch)}`
-                    : `Branch: ${esc(currentBranch)}`
-              }</span>`
-            : ""
-        }
+        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+          <span class="mf-status-pill mf-pill-royal">${
+            draft.orchestrationMode === "swarm-teamwork"
+              ? "/swarm + /teamwork"
+              : draft.orchestrationMode === "swarm"
+                ? "/swarm"
+                : draft.orchestrationMode === "teamwork"
+                  ? "/teamwork"
+                  : "Single Agent"
+          }</span>
+          ${
+            hasGitRepo
+              ? `<span class="mf-status-pill mf-mono">${
+                  draft.branchStrategy === "new"
+                    ? `New branch: ${esc(suggestedNewBranch)}`
+                    : draft.branchStrategy === "existing"
+                      ? `Branch: ${esc(chosenExistingBranch)}`
+                      : `Branch: ${esc(currentBranch)}`
+                }</span>`
+              : ""
+          }
+        </div>
       </div>
 
       <div class="mf-pipeline-strip">

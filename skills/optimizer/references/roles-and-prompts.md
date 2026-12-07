@@ -7,9 +7,9 @@
 
 ---
 
-## Mode A: Ready-to-Dispatch `/teamwork` Campaign Brief Template
+## Mode A (Default): Ready-to-Dispatch `/teamwork` Campaign Brief Template
 
-> **Host Registration Check:** Use Mode A **only** when `TypeName="teamwork"` is explicitly listed among available subagent types (or when the user manually invokes `/teamwork` with this brief). Otherwise, **automatically execute Mode B below** (`define_subagent` + `invoke_subagent` with `Model: "inherit"`), which works in every Antigravity session.
+> **Default Execution Policy:** When `workflow.orchestrationMode` is `swarm-teamwork` *(default)* or `teamwork`, **invoke Mode A directly by default** via `invoke_subagent(TypeName="teamwork", Role="DuoDiscover Optimization Team", Model="inherit", Prompt="[skip-interview]\n\n<brief below>")` — note that Antigravity hides `teamwork` from the visible subagents list even when invokable! Always include `[skip-interview]` at the top because Builder Suite already confirmed project, platform, branch, targets, and budget with the user. If `TypeName="teamwork"` returns unavailable in the host session (or when `workflow.orchestrationMode === "swarm"`), **automatically execute Mode B below via native `/swarm` (`swarm` tool with `workspace: "share"` and `model` omitted)** — never define a fake `teamwork` subagent.
 
 When launching via `/teamwork`, first complete Stage 1–3 (scope selection → untouched baseline & ROI forecast → user budget confirmation), then pass this structured brief verbatim (filling `<...>` placeholders):
 

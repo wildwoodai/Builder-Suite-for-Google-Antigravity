@@ -13,6 +13,7 @@ description: >-
 Treat every user request as a **scored acceptance benchmark** across **any platform or app type** (Web/SaaS, macOS/Windows/Linux desktop, iOS/Mobile, or Backend/API/CLI/Library) where **100% of requested items** must be proven complete on the real running software, with **zero unintended UI or output-contract drift** and **zero broken existing features**, tracked live inside **Builder Suite → 1. Feature Builder** (`builder-suite_suite`).
 
 > **Core Anti-Failure Rule:** Never mark a requirement done by reading code, trusting a clean build, or skimming a diff. Every requirement must pass live runtime verification via `fb_record_check`.
+> **Default Multi-Agent Execution (`/swarm` + `/teamwork`):** Unless `workflow.orchestrationMode === "single"`, **explicitly invoke native `/swarm` (`swarm` tool, omitting `model`) by default** — splitting disjoint modules/requirements across parallel `workspace: "share"` implementers paired with an independent read-only runtime verifier (`workspace: "inherit"`) while the coordinator keeps `fb_*` + the Side Pane updated live. For large cross-cutting multi-subsystem features (when `orchestrationMode` is `swarm-teamwork` or `teamwork`), dispatch structured multi-agent build execution via `invoke_subagent(TypeName="teamwork", Model="inherit", Prompt="[skip-interview] ...")` (falling back to native `/swarm` if unavailable), then execute Phases 5–6 live verification and 6-gate sign-off in Builder Suite. Never run autonomous `git commit` inside workers or teamwork.
 
 ---
 

@@ -51,8 +51,25 @@ On Screen 2, the user chooses any combination of the three tools (all three, any
   - **`Create a new branch`** *(default whenever any code-editing tool is enabled)* — keeps `main`/current branch clean, makes diff review & rollback effortless.
   - **`Work on current branch`** *(default when only read-only Error Checker `check` mode is selected)* — stays on the current branch without creating a new branch.
   - **`Switch to an existing branch`** — checks out the chosen local branch before making any edits.
+- **Multi-Agent Execution Mode** *(default: **`Swarm + Teamwork`**)*:
+  - **`Swarm + Teamwork` *(Default)*** — Explicitly invokes Antigravity's native `/swarm` (`swarm` tool) for parallel discovery, disjoint-module implementation, and blind verification, AND dispatches `/teamwork` (`invoke_subagent(TypeName="teamwork", Model="inherit")` with `[skip-interview]`) for heavy autonomous multi-role campaigns (such as Optimizer Stage 3–4 RL optimization and large cross-cutting builds).
+  - **`/swarm Only`**, **`/teamwork Only`**, or **`Single Agent`** — optional overrides if the user prefers one orchestration engine or lower single-agent quota.
 
-When the user clicks **`Confirm Tools & Begin Workflow →`**, the Side Pane persists `workflow.json` (`bs_confirm_workflow`, including `branchStrategy` and `targetBranch`) and sends the exact confirmed pipeline + branch instruction straight into this thread via `app.sendMessage()`.
+When the user clicks **`Confirm Tools & Begin Workflow →`**, the Side Pane persists `workflow.json` (`bs_confirm_workflow`, including `branchStrategy`, `targetBranch`, and `orchestrationMode`) and sends the exact confirmed pipeline + branch + multi-agent orchestration instruction straight into this thread via `app.sendMessage()`.
+
+---
+
+## Default Multi-Agent Execution (`/swarm` + `/teamwork`)
+
+**EXPLICIT ORCHESTRATION INSTRUCTION:** Unless `workflow.orchestrationMode === "single"` (or the user asks for single-agent execution), Builder Suite **MUST use Antigravity's native `swarm` tool AND `invoke_subagent(TypeName="teamwork", Model="inherit")` by default** (see also [`rules/swarm-and-teamwork.md`](../../rules/swarm-and-teamwork.md)):
+1. **Call `swarm` by default for multi-part live stages:**
+   - Name the swarm (`swarm(action="title", title="Builder Suite · <Project>")`), spawn focused workers (`swarm(action="add", name="<role>", brief="...", workspace="share"|"inherit")` — **always omitting `model`** so every worker inherits the exact selected model), keep the coordinator free to update `bs_update_progress` + `open_builder_suite`, and share the exact `open_board` output with the user.
+   - Use `workspace: "share"` for parallel authors editing disjoint files (exporting `.patch` diffs before `kill` — **never** `git commit`), and `workspace: "inherit"` for read-only auditors, benchmarkers, and blind verifiers.
+2. **Call `invoke_subagent(TypeName="teamwork", Model="inherit")` by default for heavy autonomous campaigns:**
+   - Always start the `Prompt` with `[skip-interview]` when Builder Suite already confirmed project/scope/branch/goals so the user is never double-interviewed.
+   - Use `/teamwork` by default for **Optimizer Stage 3–4 autonomous RL optimization** (after budget approval) and **large multi-subsystem Feature Builder builds**.
+   - If `TypeName="teamwork"` is temporarily unavailable in the host session, seamlessly execute via native `swarm` without defining a fake `teamwork` subagent.
+3. **Never collide edits:** Never let `/swarm` authors and `/teamwork` authors modify overlapping files at the same time.
 
 ---
 
