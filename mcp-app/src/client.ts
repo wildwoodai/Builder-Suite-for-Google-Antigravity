@@ -273,6 +273,7 @@ const uiState = {
     maxUltraPctCap: "",
     steeringDraft: "",
     initializedFromCampaign: "",
+    initializedGoalsForCampaign: "",
   } as OptUiState,
 
   ec: {
@@ -371,6 +372,7 @@ function syncDraftsFromPayload(payload: SuitePayload, forceScreen = false, pinPr
   const opt = payload.optimizer;
   if (opt?.has_campaign && uiState.opt.initializedFromCampaign !== opt.campaign_dir) {
     uiState.opt.initializedFromCampaign = opt.campaign_dir || "";
+    uiState.opt.initializedGoalsForCampaign = "";
     const items: any[] = opt.discovery?.items || [];
     uiState.opt.selectedTargetIds = new Set(items.map((i: any) => i.id));
     for (const it of items) {
@@ -384,6 +386,23 @@ function syncDraftsFromPayload(payload: SuitePayload, forceScreen = false, pinPr
     else if ((opt.trajectory || []).length > 1) uiState.opt.view = "benchmarks";
     else if (opt.goals) uiState.opt.view = "roi";
     else uiState.opt.view = "targets";
+  }
+
+  // Hydrate per-target goal hours/workers once when Stage 2 ROI forecasts first arrive
+  if (opt?.has_campaign && opt.goals?.project_forecasts?.length && uiState.opt.initializedGoalsForCampaign !== opt.campaign_dir) {
+    uiState.opt.initializedGoalsForCampaign = opt.campaign_dir || "";
+    if (opt.goals.selected_goal === "modest" || opt.goals.selected_goal === "ambitious") {
+      uiState.opt.selectedGoal = opt.goals.selected_goal;
+    }
+    const goalChoice = uiState.opt.selectedGoal === "modest" ? "modest" : "ambitious";
+    for (const f of opt.goals.project_forecasts) {
+      const h =
+        goalChoice === "modest"
+          ? Number(f.modest_hours ?? f.est_hours_modest ?? uiState.opt.targetHours[f.id] ?? 1.0)
+          : Number(f.ambitious_hours ?? f.est_hours_ambitious ?? uiState.opt.targetHours[f.id] ?? 2.0);
+      uiState.opt.targetHours[f.id] = h;
+      if (f.fleet_size) uiState.opt.targetFleet[f.id] = Number(f.fleet_size);
+    }
   }
 
   if (forceScreen || !prev) {
@@ -2334,7 +2353,7 @@ function bindEvents(): void {
       setFeedbackBanner(
         "success",
         "Goal Selected ✓",
-        `Selected ${choice === "modest" ? "Modest Goal (High Confidence)" : "Ambitious Goal (L3–L4 Stretch)"} · ${t.hours}h (~${t.u5}% U5x)`,
+        `Selected ${choice === "modest" ? "Modest — Quick, High-Certainty Wins" : "Ambitious — Deep Full-Stack Optimization"} · ~${t.hours}h (~${t.u5}% Ultra 5x · ~${t.u20}% Ultra 20x)`,
         "Budget & worker counts adjusted automatically. Next: click 'Confirm Budget & Launch Optimizer →' below."
       );
       render();

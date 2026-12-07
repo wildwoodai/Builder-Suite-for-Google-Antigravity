@@ -13,6 +13,125 @@ export interface OptUiState {
   maxUltraPctCap: string;
   steeringDraft: string;
   initializedFromCampaign: string;
+  initializedGoalsForCampaign: string;
+}
+
+function isCompositeIndexUnit(unit?: string, metricName?: string): boolean {
+  return /\bindex\b|x0\s*=\s*100|composite|weighted/i.test(`${unit || ""} ${metricName || ""}`);
+}
+
+function formatPerformanceGainBadge(f: any): { label: string; cls: string } {
+  const raw = String(f?.roi_verdict || "").trim();
+  const norm = raw.toLowerCase();
+  if (norm === "high" || norm === "high roi" || norm === "high gain" || norm === "strong") {
+    return { label: "High Gain", cls: "mf-pill-success" };
+  }
+  if (norm === "medium" || norm === "med" || norm === "moderate" || norm === "medium roi" || norm === "moderate gain") {
+    return { label: "Moderate Gain", cls: "mf-pill-royal" };
+  }
+  if (norm === "low" || norm === "small" || norm === "low roi" || norm === "small gain") {
+    return { label: "Small Gain", cls: "mf-pill-warning" };
+  }
+  if (norm === "skip" || norm === "none" || norm === "noise" || f?.recommended === false) {
+    return { label: "Skip (Low ROI)", cls: "mf-pill-warning" };
+  }
+  return {
+    label: raw || (f?.recommended ? "High Gain" : "Skip (Low ROI)"),
+    cls: f?.recommended ? "mf-pill-success" : "mf-pill-warning",
+  };
+}
+
+function shortenTargetName(title: string): string {
+  const clean = String(title || "").trim();
+  if (!clean) return "Target";
+  const colonIdx = clean.indexOf(": ");
+  if (colonIdx > 4 && colonIdx <= 34) return clean.slice(0, colonIdx).trim();
+  if (clean.length <= 42) return clean;
+  return `${clean.slice(0, 39).trim()}…`;
+}
+
+function computeGoalBudgetEstimate(
+  opt: any,
+  ui: OptUiState,
+  choice: "modest" | "ambitious"
+): { hours: number; workers: number; u5: number; u20: number } {
+  const forecasts: any[] = opt?.goals?.project_forecasts || [];
+  const kept = forecasts.filter((f: any) => ui.selectedTargetIds.has(f.id));
+  if (kept.length > 0) {
+    let hours = 0;
+    let usd = 0;
+    let maxFleet = 2;
+    for (const f of kept) {
+      const h =
+        choice === "modest"
+          ? Number(f.modest_hours ?? f.est_hours_modest ?? 0.75)
+          : Number(f.ambitious_hours ?? f.est_hours_ambitious ?? 1.5);
+      const fl = Math.max(1, Number(f.fleet_size || 2));
+      maxFleet = Math.max(maxFleet, fl);
+      hours += h;
+      usd += estimateLocalNeonUsd(h, fl).usd;
+    }
+    return {
+      hours: Number(hours.toFixed(1)),
+      workers: maxFleet,
+      u5: Number(((usd / 350.0) * 100.0).toFixed(1)),
+      u20: Number(((usd / 1400.0) * 100.0).toFixed(1)),
+    };
+  }
+  const g = opt?.goals?.[choice];
+  const hours = Number(g?.estimated_hours || (choice === "modest" ? 1.25 : 2.5));
+  const workers = Number(g?.fleet_size || g?.budget_estimate?.fleet_size || (choice === "modest" ? 2 : 3));
+  const est = estimateLocalNeonUsd(hours, workers);
+  return {
+    hours: Number(hours.toFixed(1)),
+    workers,
+    u5: Number((g?.budget_estimate?.ultra_5x_weekly_pct?.nominal ?? est.u5).toFixed(1)),
+    u20: Number((g?.budget_estimate?.ultra_20x_weekly_pct?.nominal ?? est.u20).toFixed(1)),
+  };
+}
+
+function formatGoalHeadlinePill(goals: any, choice: "modest" | "ambitious", isComposite: boolean): string {
+  const g = goals?.[choice];
+  const pct = Math.round(Math.abs(Number(g?.pct_improvement ?? 0)));
+  const isMinimize = String(goals?.direction || "").toLowerCase() === "minimize";
+  if (isComposite) {
+    if (pct > 0) return isMinimize ? `~${pct}% avg reduction` : `~${pct}% avg speedup`;
+    return choice === "modest" ? "Quick Wins" : "Maximum Gains";
+  }
+  const baseVal = goals?.baseline_value;
+  const targVal = g?.target_value;
+  const unit = String(goals?.unit || "").trim();
+  const arrow = baseVal != null && targVal != null ? `${baseVal} → ${targVal}` : `${targVal ?? ""}`;
+  const pctPart = pct > 0 ? ` (${isMinimize ? "-" : "+"}${pct}%)` : "";
+  return `${arrow}${unit ? ` ${unit}` : ""}${pctPart}`.trim();
+}
+
+function renderGoalHighlights(
+  choice: "modest" | "ambitious",
+  forecasts: any[],
+  selectedIds: Set<string>,
+  rationale: string
+): string {
+  const kept = forecasts.filter((f: any) => selectedIds.has(f.id));
+  if (kept.length > 1) {
+    const top = kept.slice(0, 4);
+    const remaining = kept.length - top.length;
+    return `
+      <ul class="mf-goal-bullets">
+        ${top
+          .map((f: any) => {
+            const val = choice === "modest" ? f.modest_display || f.modest_label || "—" : f.ambitious_display || f.ambitious_label || "—";
+            return `<li><strong>${esc(shortenTargetName(f.title || f.id))}:</strong> ${esc(val)}</li>`;
+          })
+          .join("")}
+        ${remaining > 0 ? `<li class="mf-goal-more">+ ${remaining} more target${remaining === 1 ? "" : "s"} shown in the table above</li>` : ""}
+      </ul>
+    `;
+  }
+  if (rationale) {
+    return `<div style="font-size:12.5px;color:var(--mf-ink-secondary);line-height:1.5;">${esc(rationale)}</div>`;
+  }
+  return "";
 }
 
 function estimateLocalNeonUsd(hours: number, fleet: number): { usd: number; u5: number; u20: number } {
@@ -312,23 +431,28 @@ export function renderOptimizerWorkspace(
           </div>
           <div class="mf-action-grid">
             ${(() => {
+              const hasFullCoverageOption = options.some((o: any) => {
+                const inc: string[] = Array.isArray(o.includes_items) ? o.includes_items : [];
+                return items.length > 0 && items.every((it: any) => inc.includes(it.id));
+              });
               const allSelected = items.length > 0 && items.every((i: any) => ui.selectedTargetIds.has(i.id));
-              return `<button type="button" class="mf-btn mf-btn-frosted ${allSelected ? "mf-btn-preset-active" : ""}" id="btn-opt-select-all">${allSelected ? "✓ " : ""}Select All (${items.length})</button>`;
+              const fallbackAllBtn = !hasFullCoverageOption
+                ? `<button type="button" class="mf-btn mf-btn-frosted ${allSelected ? "mf-btn-preset-active" : ""}" id="btn-opt-select-all">${allSelected ? "✓ " : ""}Select All (${items.length})</button>`
+                : "";
+              const optBtns = options
+                .map((o: any) => {
+                  const inc: string[] = Array.isArray(o.includes_items) ? o.includes_items : [];
+                  const matches =
+                    inc.length > 0 &&
+                    inc.length === ui.selectedTargetIds.size &&
+                    inc.every((id: string) => ui.selectedTargetIds.has(id));
+                  const baseLabel = String(o.label || o.id);
+                  const countSuffix = inc.length > 0 && !/\(\d+\b/.test(baseLabel) ? ` (${inc.length})` : "";
+                  return `<button type="button" class="mf-btn mf-btn-frosted ${matches ? "mf-btn-preset-active" : ""}" data-opt-preset="${esc(o.id)}">${matches ? "✓ " : ""}${esc(baseLabel)}${esc(countSuffix)}</button>`;
+                })
+                .join("");
+              return `${fallbackAllBtn}${optBtns}`;
             })()}
-            ${
-              options.length
-                ? options
-                    .map((o: any) => {
-                      const inc: string[] = Array.isArray(o.includes_items) ? o.includes_items : [];
-                      const matches =
-                        inc.length > 0 &&
-                        inc.length === ui.selectedTargetIds.size &&
-                        inc.every((id: string) => ui.selectedTargetIds.has(id));
-                      return `<button type="button" class="mf-btn mf-btn-frosted ${matches ? "mf-btn-preset-active" : ""}" data-opt-preset="${esc(o.id)}">${matches ? "✓ " : ""}${esc(o.label || o.id)}</button>`;
-                    })
-                    .join("")
-                : ""
-            }
           </div>
         </div>
 
@@ -426,8 +550,8 @@ export function renderOptimizerWorkspace(
                 <th>Keep</th>
                 <th>Target &amp; Lossless Mechanism</th>
                 <th>Measured Baseline</th>
-                <th>Modest / Ambitious</th>
-                <th>Verdict</th>
+                <th>Expected Improvement</th>
+                <th>Performance Gains</th>
               </tr>
             </thead>
             <tbody>
@@ -437,7 +561,7 @@ export function renderOptimizerWorkspace(
                   : forecasts
                       .map((f: any) => {
                         const kept = ui.selectedTargetIds.has(f.id);
-                        const verdictCls = f.recommended ? "mf-pill-success" : "mf-pill-warning";
+                        const gainBadge = formatPerformanceGainBadge(f);
                         return `
                           <tr>
                             <td><input type="checkbox" class="mf-checkbox" data-opt-target="${esc(f.id)}" ${kept ? "checked" : ""} /></td>
@@ -450,7 +574,7 @@ export function renderOptimizerWorkspace(
                               <div style="font-size:12px;"><strong>Modest:</strong> ${esc(f.modest_display || "—")}</div>
                               <div style="font-size:12px;color:var(--mf-royal-600);"><strong>Ambitious:</strong> ${esc(f.ambitious_display || "—")}</div>
                             </td>
-                            <td><span class="mf-status-pill ${verdictCls}">${esc(f.roi_verdict || (f.recommended ? "High ROI" : "Skip"))}</span></td>
+                            <td><span class="mf-status-pill ${gainBadge.cls}">${esc(gainBadge.label)}</span></td>
                           </tr>
                         `;
                       })
@@ -459,8 +583,8 @@ export function renderOptimizerWorkspace(
             </tbody>
             <tfoot>
               <tr>
-                <td colspan="3">Cumulative Kept Scope (${totals.count} target${totals.count === 1 ? "" : "s"})</td>
-                <td colspan="2">${totals.hours}h wall · ~${totals.u5}% U5x / ~${totals.u20}% U20x</td>
+                <td colspan="3">Kept Scope (${totals.count} target${totals.count === 1 ? "" : "s"})</td>
+                <td colspan="2">Est. ${totals.hours}h · ~${totals.u5}% Ultra 5x · ~${totals.u20}% Ultra 20x</td>
               </tr>
             </tfoot>
           </table>
@@ -469,36 +593,113 @@ export function renderOptimizerWorkspace(
 
       ${
         goals
-          ? `
-          <div class="mf-card">
-            <h3 class="mf-section-title">Select Optimization Goal (Auto-Sets Recommended Budget)</h3>
+          ? (() => {
+              const isComposite = isCompositeIndexUnit(goals.unit, goals.metric_name);
+              const modestEst = computeGoalBudgetEstimate(opt, ui, "modest");
+              const ambitiousEst = computeGoalBudgetEstimate(opt, ui, "ambitious");
+              const modestPct = Math.round(Math.abs(Number(goals.modest?.pct_improvement ?? 0)));
+              const ambitiousPct = Math.round(Math.abs(Number(goals.ambitious?.pct_improvement ?? 0)));
+              const extraPct = Math.max(0, ambitiousPct - modestPct);
+              const timeRatio = modestEst.hours > 0 ? Number((ambitiousEst.hours / modestEst.hours).toFixed(1)) : 1.8;
+              const modestPill = formatGoalHeadlinePill(goals, "modest", isComposite);
+              const ambitiousPill = formatGoalHeadlinePill(goals, "ambitious", isComposite);
+              const isMinimize = String(goals.direction || "").toLowerCase() === "minimize";
+              const goalSubtitle = isComposite
+                ? `Both choices optimize all ${totals.count || forecasts.length} checked target${(totals.count || forecasts.length) === 1 ? "" : "s"} with zero quality loss. The percentage is the projected average ${isMinimize ? "reduction in load time, database reads, compute, and API costs" : "performance speedup"} compared to your app today.`
+                : `Both choices keep 100% lossless output quality and zero UI regressions. Compare expected speedup against estimated time and weekly quota below.`;
+
+              return `
+          <div class="mf-card" id="card-opt-goal-choice">
+            <div class="mf-section-head">
+              <div>
+                <h3 class="mf-section-title">Choose How Deep to Optimize</h3>
+                <p class="mf-section-sub">${esc(goalSubtitle)}</p>
+              </div>
+            </div>
+
             <div class="mf-card-grid-2">
-              <button type="button" class="mf-card mf-card-clickable ${ui.selectedGoal === "modest" ? "mf-card-selected" : ""}" data-opt-goal="modest" style="text-align:left;">
-                <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;width:100%;">
-                  <strong style="font-size:14px;">Modest Goal (High Confidence)</strong>
-                  <span class="mf-status-pill mf-pill-success">${esc(goals.modest?.target_value ?? "")} ${esc(goals.unit || "")} (+${esc(goals.modest?.pct_improvement ?? 0)}%)</span>
+              <button type="button" class="mf-card mf-card-clickable mf-goal-card ${ui.selectedGoal === "modest" ? "mf-card-selected" : ""}" data-opt-goal="modest">
+                <div class="mf-goal-card-head">
+                  <div>
+                    <div class="mf-goal-kicker">Option 1 · Faster &amp; Lower Risk</div>
+                    <strong class="mf-goal-title">Modest — Quick, High-Certainty Wins</strong>
+                  </div>
+                  <span class="mf-status-pill mf-pill-success">${esc(modestPill)}</span>
                 </div>
-                <div style="font-size:12.5px;color:var(--mf-ink-secondary);">${esc(goals.modest?.rationale || "")}</div>
+
+                <div class="mf-goal-best-for">
+                  <strong>Best if you want:</strong> the biggest wins quickly with smaller, low-risk code edits and lower weekly quota.
+                </div>
+
+                <div class="mf-goal-stat-strip">
+                  <div class="mf-goal-stat">
+                    <span class="mf-goal-stat-label">Est. Time</span>
+                    <strong class="mf-goal-stat-val">~${esc(modestEst.hours)}h</strong>
+                  </div>
+                  <div class="mf-goal-stat">
+                    <span class="mf-goal-stat-label">Weekly Quota</span>
+                    <strong class="mf-goal-stat-val">~${esc(modestEst.u5)}% U5x · ~${esc(modestEst.u20)}% U20x</strong>
+                  </div>
+                  <div class="mf-goal-stat">
+                    <span class="mf-goal-stat-label">Changes</span>
+                    <strong class="mf-goal-stat-val">Surgical fixes</strong>
+                  </div>
+                </div>
+
+                ${renderGoalHighlights("modest", forecasts, ui.selectedTargetIds, goals.modest?.rationale || "")}
+
                 <div class="mf-card-footer" style="width:100%;">
-                  <span class="mf-mono">${esc(goals.modest?.estimated_hours || 1.25)}h · ${esc(goals.modest?.fleet_size || 2)} Neon workers</span>
-                  <span class="mf-status-pill ${ui.selectedGoal === "modest" ? "mf-pill-success" : ""}">${ui.selectedGoal === "modest" ? "✓ Selected" : "Choose"}</span>
+                  <span class="mf-goal-footer-meta">${esc(modestEst.workers)} Gemini 4 Neon workers</span>
+                  <span class="mf-status-pill ${ui.selectedGoal === "modest" ? "mf-pill-success" : ""}">${ui.selectedGoal === "modest" ? "✓ Selected" : "Choose Modest"}</span>
                 </div>
               </button>
 
-              <button type="button" class="mf-card mf-card-clickable ${ui.selectedGoal === "ambitious" ? "mf-card-selected" : ""}" data-opt-goal="ambitious" style="text-align:left;">
-                <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;width:100%;">
-                  <strong style="font-size:14px;">Ambitious Goal (L3–L4 Stretch)</strong>
-                  <span class="mf-status-pill mf-pill-royal">${esc(goals.ambitious?.target_value ?? "")} ${esc(goals.unit || "")} (+${esc(goals.ambitious?.pct_improvement ?? 0)}%)</span>
+              <button type="button" class="mf-card mf-card-clickable mf-goal-card ${ui.selectedGoal === "ambitious" ? "mf-card-selected" : ""}" data-opt-goal="ambitious">
+                <div class="mf-goal-card-head">
+                  <div>
+                    <div class="mf-goal-kicker">Option 2 · Maximum Savings</div>
+                    <strong class="mf-goal-title">Ambitious — Deep Full-Stack Optimization</strong>
+                  </div>
+                  <span class="mf-status-pill mf-pill-royal">${esc(ambitiousPill)}</span>
                 </div>
-                <div style="font-size:12.5px;color:var(--mf-ink-secondary);">${esc(goals.ambitious?.rationale || "")}</div>
+
+                <div class="mf-goal-best-for">
+                  <strong>Best if you want:</strong> every last drop of speed &amp; cost savings via deeper refactors and are okay using more time &amp; quota.
+                </div>
+
+                <div class="mf-goal-stat-strip">
+                  <div class="mf-goal-stat">
+                    <span class="mf-goal-stat-label">Est. Time</span>
+                    <strong class="mf-goal-stat-val">~${esc(ambitiousEst.hours)}h</strong>
+                  </div>
+                  <div class="mf-goal-stat">
+                    <span class="mf-goal-stat-label">Weekly Quota</span>
+                    <strong class="mf-goal-stat-val">~${esc(ambitiousEst.u5)}% U5x · ~${esc(ambitiousEst.u20)}% U20x</strong>
+                  </div>
+                  <div class="mf-goal-stat">
+                    <span class="mf-goal-stat-label">Changes</span>
+                    <strong class="mf-goal-stat-val">Deep refactors</strong>
+                  </div>
+                </div>
+
+                ${renderGoalHighlights("ambitious", forecasts, ui.selectedTargetIds, goals.ambitious?.rationale || "")}
+
                 <div class="mf-card-footer" style="width:100%;">
-                  <span class="mf-mono">${esc(goals.ambitious?.estimated_hours || 2.5)}h · ${esc(goals.ambitious?.fleet_size || 3)} Neon workers</span>
-                  <span class="mf-status-pill ${ui.selectedGoal === "ambitious" ? "mf-pill-success" : ""}">${ui.selectedGoal === "ambitious" ? "✓ Selected" : "Choose"}</span>
+                  <span class="mf-goal-footer-meta">${esc(ambitiousEst.workers)} Gemini 4 Neon workers</span>
+                  <span class="mf-status-pill ${ui.selectedGoal === "ambitious" ? "mf-pill-success" : ""}">${ui.selectedGoal === "ambitious" ? "✓ Selected" : "Choose Ambitious"}</span>
                 </div>
               </button>
             </div>
+
+            <div class="mf-mode-hint" id="opt-goal-decision-guide">
+              <strong>How to decide:</strong>
+              Pick <strong>Modest</strong> to capture ~${esc(modestPct)}% average gains in ~${esc(modestEst.hours)}h (~${esc(modestEst.u5)}% Ultra 5x) with surgical, low-risk changes.
+              Pick <strong>Ambitious</strong> to push ${extraPct > 0 ? `+${extraPct} points further (~${ambitiousPct}% total)` : "to the maximum stretch target"} via deeper architectural refactors (~${esc(ambitiousEst.hours)}h / ~${esc(ambitiousEst.u5)}% Ultra 5x — about ${esc(timeRatio)}× the time &amp; quota).
+              Both guarantee lossless quality and zero UI regressions.
+            </div>
           </div>
-        `
+        `;
+            })()
           : ""
       }
 
@@ -821,26 +1022,62 @@ export function renderOptimizerWorkspace(
     ${handoffBanner}
 
     <div class="mf-kpi-grid">
+      ${(() => {
+        const unit = String(opt.goals?.unit || "").trim();
+        const isComposite = isCompositeIndexUnit(unit, opt.goals?.metric_name);
+        let baselineValueHtml = `<span style="font-size:18px;color:var(--mf-ink-muted);">Not measured yet</span>`;
+        let baselineSub = "Run Stage 1 to measure untouched app baselines";
+        if (opt.baseline_raw_median != null && !isComposite) {
+          baselineValueHtml = `${esc(opt.baseline_raw_median)}${unit ? ` ${esc(unit)}` : ""}`;
+          baselineSub = "Untouched baseline · lossless parity locked";
+        } else if (forecasts.length > 0) {
+          baselineValueHtml = `<span style="font-size:19px;">${forecasts.length} target${forecasts.length === 1 ? "" : "s"} measured</span>`;
+          baselineSub = "Untouched baselines recorded · lossless parity locked";
+        } else if (opt.goals?.baseline_value != null && !isComposite) {
+          baselineValueHtml = `${esc(opt.goals.baseline_value)}${unit ? ` ${esc(unit)}` : ""}`;
+          baselineSub = "Untouched baseline · lossless parity locked";
+        }
+
+        let bestValueHtml = `<span style="font-size:18px;color:var(--mf-ink-muted);">Not run yet</span>`;
+        let bestSub = opt.goals
+          ? "Pick Modest or Ambitious below to begin"
+          : `${wins.length} confirmed lossless win${wins.length === 1 ? "" : "s"}`;
+        if (opt.best_lcb?.median_raw_score != null) {
+          if (isComposite && opt.baseline_raw_median) {
+            const base = Number(opt.baseline_raw_median);
+            const best = Number(opt.best_lcb.median_raw_score);
+            const isMin = String(opt.goals?.direction || "").toLowerCase() === "minimize";
+            const pct = base > 0 ? Math.round(((isMin ? base - best : best - base) / base) * 100) : 0;
+            bestValueHtml = `<span style="color:var(--mf-success);">${pct >= 0 ? `${pct}% avg ${isMin ? "reduction" : "speedup"}` : `${esc(best)}`}</span>`;
+          } else {
+            bestValueHtml = `<span style="color:var(--mf-success);">${esc(opt.best_lcb.median_raw_score)}${unit ? ` ${esc(unit)}` : ""}</span>`;
+          }
+          bestSub = `${wins.length} confirmed lossless win${wins.length === 1 ? "" : "s"}`;
+        }
+
+        return `
       <div class="mf-card">
         <div class="mf-kpi-label">Optimizer Scope</div>
-        <div class="mf-kpi-value" style="font-size:16px;">${esc(scopeLabel)}</div>
+        <div class="mf-kpi-value" style="font-size:17px;">${esc(scopeLabel)}</div>
         <div class="mf-kpi-sub">${esc(opt.contract?.project_name || payload.project.projectName || "Campaign")}</div>
       </div>
       <div class="mf-card">
         <div class="mf-kpi-label">Untouched Baseline</div>
-        <div class="mf-kpi-value">${opt.baseline_raw_median != null ? esc(opt.baseline_raw_median) : "—"} ${esc(opt.goals?.unit || "")}</div>
-        <div class="mf-kpi-sub">Lossless quality &amp; UI parity locked</div>
+        <div class="mf-kpi-value">${baselineValueHtml}</div>
+        <div class="mf-kpi-sub">${esc(baselineSub)}</div>
       </div>
       <div class="mf-card">
         <div class="mf-kpi-label">Best Verified Result</div>
-        <div class="mf-kpi-value" style="color:var(--mf-success);">${opt.best_lcb?.median_raw_score != null ? esc(opt.best_lcb.median_raw_score) : "—"} ${esc(opt.goals?.unit || "")}</div>
-        <div class="mf-kpi-sub">${wins.length} confirmed lossless win${wins.length === 1 ? "" : "s"}</div>
+        <div class="mf-kpi-value">${bestValueHtml}</div>
+        <div class="mf-kpi-sub">${esc(bestSub)}</div>
       </div>
       <div class="mf-card">
-        <div class="mf-kpi-label">Quota Guard</div>
+        <div class="mf-kpi-label">Estimated Budget</div>
         <div class="mf-kpi-value">${totals.hours}h</div>
-        <div class="mf-kpi-sub">~${totals.u5}% U5x · ~${totals.u20}% U20x</div>
+        <div class="mf-kpi-sub">~${totals.u5}% Ultra 5x · ~${totals.u20}% Ultra 20x</div>
       </div>
+        `;
+      })()}
     </div>
 
     <div class="mf-section-head">

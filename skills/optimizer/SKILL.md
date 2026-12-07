@@ -69,7 +69,8 @@ python3 "$OPT_CLI" --help
 2. **Stage 2 (Phase 0 & 0.5) — Untouched Baselines & Honest ROI Table:**
    - Read [references/regression-parity-and-repair.md](./references/regression-parity-and-repair.md).
    - Stream live baseline progress via `dd_campaign.py baseline-progress` and `bs_update_progress`.
-   - Measure $\ge 4\times$ untouched baseline repeats on user-selected targets (avoiding `df=1` noise blowup), verify baseline $I_{\text{func}}$, $I_{\text{UI}}$, $I_{\text{qual}}$, and publish Modest vs. Ambitious goals + per-target ROI verdicts (`High ROI` / `Medium ROI` / `Low ROI · Skip`) via `dd_campaign.py set-goals`.
+   - Measure $\ge 4\times$ untouched baseline repeats on user-selected targets (avoiding `df=1` noise blowup), verify baseline $I_{\text{func}}$, $I_{\text{UI}}$, $I_{\text{qual}}$, and publish Modest vs. Ambitious goals + per-target Performance Gains ratings (`High Gain` / `Moderate Gain` / `Small Gain` / `Skip`) via `dd_campaign.py set-goals`.
+   - **Plain-English Copy Rule:** Write `--modest-rationale` and `--ambitious-rationale` in crisp, plain English explaining the tradeoff between Modest (faster, surgical, lower-risk fixes) and Ambitious (deeper architectural refactors for extra gains) — avoid opaque internal jargon or walls of dense symbols.
    - Refresh `open_builder_suite({ screen: "optimizer", subview: "roi" })`.
    - Wait for the user to confirm goal/budget and click **`Confirm Budget & Launch Optimizer →`**.
 3. **Stage 3 (Phases 1–3) — Fleet Search, 5-Stage Clean-Room Gate & Keep-Gains-Fix-Regressions:**
