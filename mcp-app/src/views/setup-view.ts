@@ -25,51 +25,6 @@ export interface SetupDraft {
   detecting: boolean;
 }
 
-function renderOnboardingStepper(activeStep: 1 | 2, payload: SuitePayload): string {
-  const step1Done = payload.project.confirmed;
-  const step2Done = payload.workflow.confirmed;
-  return `
-    <div class="mf-stepper">
-      <button type="button" class="mf-step-card" data-nav-screen="setup-project" data-active="${activeStep === 1}" data-done="${step1Done && activeStep !== 1}">
-        <span class="mf-step-num">${step1Done ? "✓" : "1"}</span>
-        <div style="min-width:0;">
-          <div style="font-size:13px;font-weight:700;color:var(--mf-ink-strong);">1. Project &amp; Platform</div>
-          <div style="font-size:11.5px;color:var(--mf-ink-secondary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">
-            ${
-              payload.project.confirmed
-                ? `${esc(payload.project.projectName)} · ${esc(payload.project.platformLabel)}`
-                : payload.project.detected
-                  ? `Detected: ${esc(payload.project.projectName)} (${esc(payload.project.platformLabel)})`
-                  : "Pick a folder or paste a GitHub repo"
-            }
-          </div>
-        </div>
-      </button>
-      <button type="button" class="mf-step-card" data-nav-screen="setup-tools" data-active="${activeStep === 2}" data-done="${step2Done && activeStep !== 2}">
-        <span class="mf-step-num">${step2Done ? "✓" : "2"}</span>
-        <div style="min-width:0;">
-          <div style="font-size:13px;font-weight:700;color:var(--mf-ink-strong);">2. Choose Tools &amp; Scope</div>
-          <div style="font-size:11.5px;color:var(--mf-ink-secondary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">
-            ${
-              payload.workflow.confirmed
-                ? payload.workflow.order
-                    .map((id) =>
-                      id === "feature-builder"
-                        ? "Feature Builder"
-                        : id === "optimizer"
-                          ? "Optimizer"
-                          : "Error Checker"
-                    )
-                    .join(" → ")
-                : "Feature Builder · Optimizer · Error Checker"
-            }
-          </div>
-        </div>
-      </button>
-    </div>
-  `;
-}
-
 export function renderSetupProjectScreen(
   payload: SuitePayload,
   draft: SetupDraft,
@@ -86,14 +41,16 @@ export function renderSetupProjectScreen(
   const p = payload.project;
   const attachedCount = payload.attachedRoots.length;
   const hasThreadAttachment = attachedCount > 0 || Boolean(p.githubUrl);
+  const selectedPlatLabel =
+    payload.platforms.find((x) => x.id === draft.platform)?.label || draft.platform;
 
   const detectionBanner = p.detected
     ? `
       <div class="mf-card mf-card-selected" style="gap:10px;">
         <div class="mf-section-head">
           <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
-            <span class="mf-status-pill mf-pill-success">Project Identified</span>
-            <span class="mf-status-pill mf-pill-royal">${esc(p.platformLabel)}</span>
+            <span class="mf-status-pill mf-pill-success">Project Identified ✓</span>
+            <span class="mf-status-pill mf-pill-royal">${esc(selectedPlatLabel)}</span>
             <span class="mf-status-pill">${p.sourceType === "github" ? "GitHub Repo" : p.sourceType === "demo" ? "Interactive Demo" : "Local Folder"}</span>
             ${p.branch ? `<span class="mf-status-pill mf-mono">${esc(p.branch)}</span>` : ""}
           </div>
@@ -103,7 +60,7 @@ export function renderSetupProjectScreen(
         </div>
         <div>
           <h3 class="mf-section-title" style="font-size:17px;">
-            Working on <span style="color:var(--mf-royal-600);">${esc(p.projectName)}</span> for <span>${esc(p.platformLabel)}</span>
+            Working on <span style="color:var(--mf-royal-600);">${esc(draft.projectName || p.projectName)}</span> for <span>${esc(selectedPlatLabel)}</span>
           </h3>
           <p class="mf-section-sub">
             ${
@@ -129,8 +86,10 @@ export function renderSetupProjectScreen(
           `
             : ""
         }
-        <div style="font-size:12px;color:var(--mf-ink-secondary);">
-          Confirm this project and platform below, or switch to a different folder or GitHub repository.
+        <div class="mf-action-now-box mf-action-now-box--royal">
+          <div class="mf-action-now-label">What You Should Do Right Now · Setup Step 1 of 2</div>
+          <div class="mf-action-now-title">Verify your project &amp; platform below, then click "Confirm Project &amp; Platform →"</div>
+          <div class="mf-action-now-text">If this folder and platform look right, click Confirm to move to Step 2 (picking which tools to run). You can switch folders or override the platform card below before confirming.</div>
         </div>
       </div>
     `
@@ -138,16 +97,20 @@ export function renderSetupProjectScreen(
       <div class="mf-align-banner">
         <div class="mf-section-head">
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-            <span class="mf-status-pill mf-pill-warning">No Attached Project Detected</span>
+            <span class="mf-status-pill mf-pill-warning">Step 1 of 2 · Project Needed</span>
             <span class="mf-status-pill">${canMessage ? "Thread Connected · No Workspace Attached" : "Standalone Sidebar Mode"}</span>
           </div>
         </div>
-        <div style="font-size:13px;color:var(--mf-ink-strong);line-height:1.5;">
-          ${
-            hasThreadAttachment
-              ? "Inspecting your attached workspace… or choose a folder / GitHub repository below."
-              : "This thread does not have a local folder or GitHub repository attached yet. Pick a local folder or paste a GitHub repository URL below so Builder Suite can identify your project and platform."
-          }
+        <div class="mf-action-now-box mf-action-now-box--warning">
+          <div class="mf-action-now-label">What You Should Do Right Now</div>
+          <div class="mf-action-now-title">Pick a local project folder or paste a GitHub repository URL below</div>
+          <div class="mf-action-now-text">
+            ${
+              hasThreadAttachment
+                ? "Builder Suite is inspecting your attached workspace — or pick a different folder / GitHub repository below, then click Confirm."
+                : "Choose a local folder or paste a GitHub repo URL below. Builder Suite reads it safely (read-only) to auto-detect your stack and configure the right tools."
+            }
+          </div>
         </div>
       </div>
     `;
@@ -218,7 +181,6 @@ export function renderSetupProjectScreen(
       `;
 
   return `
-    ${renderOnboardingStepper(1, payload)}
     ${detectionBanner}
 
     <div class="mf-card">
@@ -265,9 +227,15 @@ export function renderSetupProjectScreen(
             const isAuto = p.detected && p.platform === plat.id;
             return `
               <button type="button" class="mf-platform-card" data-select-platform="${plat.id}" data-selected="${selected}">
-                <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;">
                   <span style="font-size:13px;font-weight:700;color:var(--mf-ink-strong);">${esc(plat.shortLabel)}</span>
-                  ${isAuto ? `<span class="mf-status-pill mf-pill-royal" style="height:20px;padding:0 7px;font-size:10px;">Auto</span>` : ""}
+                  ${
+                    selected
+                      ? `<span class="mf-status-pill mf-pill-success" style="height:20px;padding:0 7px;font-size:10px;">✓ Selected</span>`
+                      : isAuto
+                        ? `<span class="mf-status-pill mf-pill-royal" style="height:20px;padding:0 7px;font-size:10px;">Auto</span>`
+                        : ""
+                  }
                 </div>
                 <div style="font-size:11.5px;color:var(--mf-ink-secondary);line-height:1.38;">${esc(plat.desc)}</div>
               </button>
@@ -326,10 +294,39 @@ export function renderSetupToolsScreen(
     });
   }
 
-  return `
-    ${renderOnboardingStepper(2, payload)}
+  const activePreset =
+    draft.featureBuilder && draft.optimizer && draft.errorChecker
+      ? "all"
+      : draft.featureBuilder && !draft.optimizer && draft.errorChecker
+        ? "build-qa"
+        : !draft.featureBuilder && draft.optimizer && draft.errorChecker
+          ? "opt-qa"
+          : draft.featureBuilder && !draft.optimizer && !draft.errorChecker
+            ? "only-fb"
+            : !draft.featureBuilder && draft.optimizer && !draft.errorChecker
+              ? "only-opt"
+              : !draft.featureBuilder && !draft.optimizer && draft.errorChecker
+                ? "only-ec"
+                : null;
 
-    <div class="mf-card-subtle">
+  const presets: Array<{ id: string; label: string }> = [
+    { id: "all", label: "Full Suite (1→2→3)" },
+    { id: "build-qa", label: "Build & Check (1→3)" },
+    { id: "opt-qa", label: "Optimize & Check (2→3)" },
+    { id: "only-fb", label: "Feature Builder Only" },
+    { id: "only-opt", label: "Optimizer Only" },
+    { id: "only-ec", label: "Error Checker Only" },
+  ];
+
+  const ecModeHint =
+    draft.errorCheckerMode === "loop"
+      ? "Finds real bugs, shows you what's broken and Gemini's exact repair plan, applies safe patches, and independently blind-verifies every fix."
+      : draft.errorCheckerMode === "check"
+        ? "Audits your app read-only and produces an actionable bug report without modifying any source code."
+        : "Locks your starting feature checks and visual/runtime baselines so future runs detect regressions accurately.";
+
+  return `
+    <div class="mf-card-subtle" style="gap:10px;">
       <div class="mf-section-head">
         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
           <span class="mf-status-pill mf-pill-success">✓ Confirmed Project</span>
@@ -342,6 +339,11 @@ export function renderSetupToolsScreen(
           Change Project
         </button>
       </div>
+      <div class="mf-action-now-box mf-action-now-box--royal">
+        <div class="mf-action-now-label">What You Should Do Right Now · Setup Step 2 of 2</div>
+        <div class="mf-action-now-title">Pick a preset or toggle tools below, then click "Confirm Tools &amp; Begin Workflow →"</div>
+        <div class="mf-action-now-text">Clicking Confirm sends your workflow directly to Gemini in your chat thread and immediately opens your first selected tool — no second confirmation needed.</div>
+      </div>
     </div>
 
     <div class="mf-card">
@@ -349,18 +351,18 @@ export function renderSetupToolsScreen(
         <div>
           <h3 class="mf-section-title">Choose Which Tools to Run</h3>
           <p class="mf-section-sub">
-            Select any combination — run all three together as a unified pipeline, pair any two, or run a single tool independently. Tools always execute in canonical order: <strong>1. Feature Builder → 2. Optimizer → 3. Error Checker</strong>.
+            Pick a quick preset or toggle individual tools below. Selected tools always run in canonical order: <strong>1. Feature Builder → 2. Optimizer → 3. Error Checker</strong>.
           </p>
         </div>
       </div>
 
       <div class="mf-action-grid">
-        <button type="button" class="mf-btn mf-btn-frosted" data-preset="all">Full Suite (1→2→3)</button>
-        <button type="button" class="mf-btn mf-btn-frosted" data-preset="build-qa">Build &amp; Check (1→3)</button>
-        <button type="button" class="mf-btn mf-btn-frosted" data-preset="opt-qa">Optimize &amp; Check (2→3)</button>
-        <button type="button" class="mf-btn mf-btn-frosted" data-preset="only-fb">Feature Builder Only</button>
-        <button type="button" class="mf-btn mf-btn-frosted" data-preset="only-opt">Optimizer Only</button>
-        <button type="button" class="mf-btn mf-btn-frosted" data-preset="only-ec">Error Checker Only</button>
+        ${presets
+          .map((pr) => {
+            const isAct = activePreset === pr.id;
+            return `<button type="button" class="mf-btn mf-btn-frosted ${isAct ? "mf-btn-preset-active" : ""}" data-preset="${pr.id}" data-active="${isAct}">${isAct ? "✓ " : ""}${esc(pr.label)}</button>`;
+          })
+          .join("")}
       </div>
     </div>
 
@@ -381,7 +383,7 @@ export function renderSetupToolsScreen(
         </div>
         <label style="display:inline-flex;align-items:center;gap:8px;cursor:pointer;font-size:12.5px;font-weight:700;color:var(--mf-ink-strong);">
           <input type="checkbox" class="mf-checkbox" id="chk-tool-fb" ${draft.featureBuilder ? "checked" : ""} />
-          <span>${draft.featureBuilder ? "Enabled" : "Off"}</span>
+          <span class="mf-status-pill ${draft.featureBuilder ? "mf-pill-success" : ""}">${draft.featureBuilder ? "✓ Enabled" : "Off"}</span>
         </label>
       </div>
 
@@ -416,7 +418,7 @@ export function renderSetupToolsScreen(
         </div>
         <label style="display:inline-flex;align-items:center;gap:8px;cursor:pointer;font-size:12.5px;font-weight:700;color:var(--mf-ink-strong);">
           <input type="checkbox" class="mf-checkbox" id="chk-tool-opt" ${draft.optimizer ? "checked" : ""} />
-          <span>${draft.optimizer ? "Enabled" : "Off"}</span>
+          <span class="mf-status-pill ${draft.optimizer ? "mf-pill-success" : ""}">${draft.optimizer ? "✓ Enabled" : "Off"}</span>
         </label>
       </div>
 
@@ -477,7 +479,7 @@ export function renderSetupToolsScreen(
         </div>
         <label style="display:inline-flex;align-items:center;gap:8px;cursor:pointer;font-size:12.5px;font-weight:700;color:var(--mf-ink-strong);">
           <input type="checkbox" class="mf-checkbox" id="chk-tool-ec" ${draft.errorChecker ? "checked" : ""} />
-          <span>${draft.errorChecker ? "Enabled" : "Off"}</span>
+          <span class="mf-status-pill ${draft.errorChecker ? "mf-pill-success" : ""}">${draft.errorChecker ? "✓ Enabled" : "Off"}</span>
         </label>
       </div>
 
@@ -516,6 +518,7 @@ export function renderSetupToolsScreen(
                 <button type="button" class="mf-pill-item" data-ec-mode="baseline" data-active="${draft.errorCheckerMode === "baseline"}">Baseline Setup</button>
               </div>
             </div>
+            <div class="mf-mode-hint"><strong>Selected mode:</strong> ${esc(ecModeHint)}</div>
 
             ${
               !draft.featureBuilder && !draft.optimizer && draft.errorCheckerScope === "task-area"
@@ -565,6 +568,11 @@ export function renderSetupToolsScreen(
                 .join("")
         }
       </div>
+      ${
+        order.length > 0
+          ? `<div class="mf-mode-hint"><strong>What happens next when you click Confirm:</strong> Gemini will immediately begin <strong>${order[0].num}. ${esc(order[0].label)}</strong> in your thread${order.length > 1 ? ` and hand off automatically through ${order.slice(1).map((n) => `${n.num}. ${esc(n.label)}`).join(" → ")}` : ""}.</div>`
+          : ""
+      }
 
       <div class="mf-card-footer">
         <button type="button" class="mf-btn mf-btn-frosted" data-nav-screen="setup-project">

@@ -88,6 +88,15 @@ export function renderErrorCheckerWorkspace(
         <p class="mf-section-sub" style="max-width:560px;">
           ${esc(copy.ecEmptyDesc)}
         </p>
+        <div class="mf-mini-stepper" style="justify-content:center;margin:4px 0;">
+          <span class="mf-mini-step">1. Run 4-Pillar Checks</span>
+          <span class="mf-journey-arrow">→</span>
+          <span class="mf-mini-step">2. Actionable Bug Report &amp; Plan</span>
+          <span class="mf-journey-arrow">→</span>
+          <span class="mf-mini-step">3. Patch &amp; Live-Verify</span>
+          <span class="mf-journey-arrow">→</span>
+          <span class="mf-mini-step">4. Independent Blind Sign-Off</span>
+        </div>
         ${
           payload.handoff.touchedFiles.length > 0 && wf.errorCheckerScope === "task-area"
             ? `<div class="mf-chip-list" style="justify-content:center;">
@@ -155,12 +164,52 @@ export function renderErrorCheckerWorkspace(
   const agentNote = payload.agentNote?.tool === "error-checker" || !payload.agentNote?.tool ? payload.agentNote : null;
   const lastCompleted = payload.lastCompletedActivity?.tool === "error-checker" ? payload.lastCompletedActivity : null;
 
+  const isRunningState = ts.state === "running";
+  const fixAllBtn = guardedBtn(
+    "ec-fix-all",
+    guard,
+    `Fix All ${openRealIssues.length} Bug${openRealIssues.length === 1 ? "" : "s"} Now →`,
+    { busyText: "Starting Fixes…", sentText: "Sent Fix Request", sendsPrompt: true }
+  );
   const continueBtn = guardedBtn(
     "ec-ask-continue",
     guard,
-    ts.isDone ? "Ask Gemini to Re-Run / Finalize →" : "Ask Gemini to Continue QA →",
+    ts.isDone ? "Re-Run Fresh Check →" : "Continue QA in Thread →",
     { busyText: "Sending…", sentText: "Sent to Thread", sendsPrompt: true }
   );
+
+  const heroPrimaryCta = !canMessage
+    ? ""
+    : isRunningState
+      ? ""
+      : openRealIssues.length > 0
+        ? `<button type="button" class="mf-btn mf-btn-primary ${fixAllBtn.extraCls}" id="btn-ec-fix-all" ${fixAllBtn.attrs}>${fixAllBtn.html}</button>`
+        : `<button type="button" class="mf-btn ${ts.isDone ? "mf-btn-frosted" : "mf-btn-primary"} ${continueBtn.extraCls}" id="btn-ec-ask-continue" ${continueBtn.attrs}>${continueBtn.html}</button>`;
+
+  const plansReady =
+    ts.state === "completed_clean" ||
+    fixedClusters.length > 0 ||
+    (openRealIssues.length > 0 && openRealIssues.every((b: any) => (b.planSteps?.length || 0) > 0 || Boolean(b.rootCause)));
+  const patchStageDone =
+    ts.state === "completed_clean" ||
+    (openRealIssues.length === 0 && fixedClusters.length > 0 && !isRunningState);
+  const ecPhases = [
+    { label: "1. Run Checks", state: "done" },
+    { label: "2. Plan Fixes", state: plansReady ? "done" : "active" },
+    {
+      label: "3. Patch & Live-Verify",
+      state: patchStageDone ? "done" : plansReady ? "active" : "pending",
+    },
+    {
+      label: "4. Blind Sign-Off",
+      state:
+        ts.state === "completed_clean"
+          ? "done"
+          : patchStageDone
+            ? "active"
+            : "pending",
+    },
+  ];
 
   const heroHtml = `
     <div class="mf-status-hero mf-status-hero--${heroTone}">
@@ -186,12 +235,21 @@ export function renderErrorCheckerWorkspace(
               ? `<button type="button" class="mf-btn mf-btn-frosted" data-open-file="${esc(hs.combinedPatchPath)}">View Patch Diff ↗</button>`
               : ""
           }
-          ${
-            canMessage
-              ? `<button type="button" class="mf-btn mf-btn-primary ${continueBtn.extraCls}" id="btn-ec-ask-continue" ${continueBtn.attrs}>${continueBtn.html}</button>`
-              : ""
-          }
+          ${heroPrimaryCta}
         </div>
+      </div>
+
+      <div class="mf-mini-stepper">
+        ${ecPhases
+          .map(
+            (ph, i) => `
+            ${i > 0 ? `<span class="mf-journey-arrow" aria-hidden="true">→</span>` : ""}
+            <span class="mf-mini-step ${ph.state === "done" ? "mf-mini-step--done" : ph.state === "active" ? "mf-mini-step--active" : ""}">
+              ${ph.state === "done" ? "✓ " : ph.state === "active" ? "● " : ""}${esc(ph.label)}
+            </span>
+          `
+          )
+          .join("")}
       </div>
 
       <div>
@@ -200,33 +258,51 @@ export function renderErrorCheckerWorkspace(
       </div>
 
       ${
+        ts.userActionTitle || ts.userActionText
+          ? `
+          <div class="mf-action-now-box mf-action-now-box--${heroTone}">
+            <div class="mf-action-now-label">What You Should Do Right Now</div>
+            <div class="mf-action-now-title">${esc(ts.userActionTitle || "")}</div>
+            ${ts.userActionText ? `<div class="mf-action-now-text">${esc(ts.userActionText)}</div>` : ""}
+          </div>
+        `
+          : ""
+      }
+
+      ${
         agentNote?.note && agentNote.note !== ts.subtext
-          ? `<div class="mf-agent-note-box"><strong>Latest Gemini Recommendation:</strong> ${esc(agentNote.note)}</div>`
+          ? `<div class="mf-agent-note-box"><strong>Latest Gemini Summary:</strong> ${esc(agentNote.note)}</div>`
           : lastCompleted?.detail && lastCompleted.detail !== ts.subtext
             ? `<div class="mf-agent-note-box"><strong>Latest Gemini Summary:</strong> ${esc(lastCompleted.detail)}</div>`
             : ""
       }
 
       <div class="mf-hero-metrics">
-        <div class="mf-hero-metric ${fixedClusters.length > 0 ? "mf-hero-metric--ok" : ""}">
-          <span class="mf-hero-metric-lbl">Completed &amp; Verified</span>
-          <span class="mf-hero-metric-val">${fixedClusters.length} fix${fixedClusters.length === 1 ? "" : "es"}</span>
-          <span class="mf-hero-metric-sub">${fixedClusters.length > 0 ? "Blind-reviewed &amp; live-verified ✓" : "No code patches yet"}</span>
-        </div>
-        <div class="mf-hero-metric ${decisionsNeeded.length > 0 ? "mf-hero-metric--warn" : "mf-hero-metric--ok"}">
-          <span class="mf-hero-metric-lbl">Waiting On Your Decision</span>
-          <span class="mf-hero-metric-val">${decisionsNeeded.length} item${decisionsNeeded.length === 1 ? "" : "s"}</span>
-          <span class="mf-hero-metric-sub">${decisionsNeeded.length > 0 ? "Choose an option below to proceed" : "Nothing blocking on you ✓"}</span>
-        </div>
-        <div class="mf-hero-metric">
-          <span class="mf-hero-metric-lbl">Other Automated Notices</span>
-          <span class="mf-hero-metric-val">${openRealIssues.length > 0 ? `${openRealIssues.length} open` : styleLintGroups.length > 0 ? `${styleLintGroups.length} style rules` : "0 open"}</span>
+        <div class="mf-hero-metric ${openRealIssues.length > 0 ? "mf-hero-metric--warn" : "mf-hero-metric--ok"}">
+          <span class="mf-hero-metric-lbl">Bugs To Fix</span>
+          <span class="mf-hero-metric-val">${openRealIssues.length} bug${openRealIssues.length === 1 ? "" : "s"}</span>
           <span class="mf-hero-metric-sub">${
             openRealIssues.length > 0
-              ? `Plus ${totalStyleLintNotices} grouped style notices`
+              ? isRunningState
+                ? "Gemini is fixing these right now"
+                : "See Gemini's fix plan below"
+              : "Zero open real bugs ✓"
+          }</span>
+        </div>
+        <div class="mf-hero-metric ${fixedClusters.length > 0 ? "mf-hero-metric--ok" : ""}">
+          <span class="mf-hero-metric-lbl">Fixed &amp; Verified</span>
+          <span class="mf-hero-metric-val">${fixedClusters.length} fix${fixedClusters.length === 1 ? "" : "es"}</span>
+          <span class="mf-hero-metric-sub">${fixedClusters.length > 0 ? "Blind-reviewed &amp; live-verified ✓" : "Waiting for first verified patch"}</span>
+        </div>
+        <div class="mf-hero-metric ${decisionsNeeded.length > 0 ? "mf-hero-metric--warn" : "mf-hero-metric--ok"}">
+          <span class="mf-hero-metric-lbl">Waiting On You</span>
+          <span class="mf-hero-metric-val">${decisionsNeeded.length} item${decisionsNeeded.length === 1 ? "" : "s"}</span>
+          <span class="mf-hero-metric-sub">${
+            decisionsNeeded.length > 0
+              ? "Choose an option below to proceed"
               : totalStyleLintNotices > 0
-                ? `${totalStyleLintNotices} grouped DOM/style lint notices`
-                : "Clean across all checks ✓"
+                ? `${styleLintGroups.length} grouped style notice${styleLintGroups.length === 1 ? "" : "s"}`
+                : "Nothing blocking on you ✓"
           }</span>
         </div>
       </div>
@@ -311,128 +387,238 @@ export function renderErrorCheckerWorkspace(
       `
         : "";
 
-    const fixedCardHtml =
-      fixedClusters.length > 0
+    const actionableBugsCardHtml =
+      openRealIssues.length > 0
         ? `
         <div class="mf-card">
-          <div class="mf-section-head">
-            <div>
-              <h3 class="mf-section-title">What Gemini Already Fixed &amp; Verified (${fixedClusters.length})</h3>
-              <p class="mf-section-sub">Each fix passed automated audit, independent blind review, and live verification — applied cleanly to your working tree.</p>
+          <div class="mf-section-head" style="flex-wrap:wrap;align-items:flex-start;">
+            <div style="min-width:0;flex:1;">
+              <h3 class="mf-section-title">Actionable Bug Report — What Needs Fixed &amp; What Gemini Will Do (${openRealIssues.length})</h3>
+              <p class="mf-section-sub">${
+                isRunningState
+                  ? "Gemini is actively working through these bugs right now. Each card shows what's broken and Gemini's exact repair plan."
+                  : "Plain-English breakdown of each bug found and the exact steps Gemini will take to fix and verify it."
+              }</p>
             </div>
-            <span class="mf-status-pill mf-pill-success">All Verified ✓</span>
+            ${
+              !isRunningState && canMessage
+                ? `<button type="button" class="mf-btn mf-btn-primary ${fixAllBtn.extraCls}" data-ec-fix-all="true" ${fixAllBtn.attrs}>${fixAllBtn.html}</button>`
+                : `<span class="mf-status-pill mf-pill-royal">${isRunningState ? "Fixing Now…" : `${openRealIssues.length} Open`}</span>`
+            }
           </div>
-          <div style="display:flex;flex-direction:column;gap:8px;">
-            ${fixedClusters
-              .map(
-                (fx: any) => `
-                <div class="mf-fixed-row">
-                  <div style="display:flex;align-items:flex-start;gap:10px;min-width:0;flex:1;">
-                    <span class="mf-check-glyph mf-check-glyph-fixed" style="width:22px;height:22px;font-size:12px;">✓</span>
-                    <div style="min-width:0;">
-                      <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-                        <strong style="font-size:13.5px;color:var(--mf-ink-strong);">${esc(fx.humanTitle)}</strong>
-                        ${fx.blindAccepted ? `<span class="mf-status-pill mf-pill-success">Blind Accepted ✓</span>` : ""}
-                        ${fx.f2pVerified ? `<span class="mf-status-pill mf-pill-royal">Live Verified ✓</span>` : ""}
-                        <span class="mf-status-pill">Round ${fx.round ?? 0}</span>
+
+          <div style="display:flex;flex-direction:column;gap:12px;">
+            ${openRealIssues
+              .map((ri: any) => {
+                const rankLabel = ri.rank === 1 ? "Critical" : ri.rank === 2 ? "High Priority" : "UI / Polish";
+                const rankCls = ri.rank === 1 ? "mf-pill-danger" : ri.rank === 2 ? "mf-pill-warning" : "mf-pill-royal";
+                const stMeta = pmStatusPill(ri.pmStatus);
+                const fixOneBtn = guardedBtn(`ec-fix:${ri.cause}`, guard, "Fix This Bug in Thread →", {
+                  busyText: "Sending…",
+                  sentText: "Sent to Thread",
+                  sendsPrompt: true,
+                });
+                const steps: any[] = Array.isArray(ri.planSteps) ? ri.planSteps : [];
+                const files: string[] = Array.isArray(ri.targetFiles) ? ri.targetFiles : [];
+                return `
+                  <div class="mf-bug-report-card">
+                    <div class="mf-section-head" style="flex-wrap:wrap;align-items:flex-start;gap:8px;">
+                      <div style="min-width:0;flex:1;">
+                        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:5px;">
+                          <span class="mf-status-pill ${rankCls}">${rankLabel}</span>
+                          <span class="mf-status-pill ${stMeta.cls}">${esc(stMeta.label)}</span>
+                          <span class="mf-status-pill">${esc(PILLAR_LABELS[ri.pillar] || ri.pillar)}</span>
+                          <span class="mf-mono" style="font-size:11px;color:var(--mf-ink-muted);">${esc(ri.cause)}</span>
+                        </div>
+                        <strong style="font-size:14.5px;color:var(--mf-ink-strong);line-height:1.35;">${esc(ri.title)}</strong>
                       </div>
-                      ${fx.summary ? `<div style="font-size:12.5px;color:var(--mf-ink-secondary);margin-top:3px;line-height:1.45;">${esc(fx.summary)}</div>` : ""}
+                      <div class="mf-action-grid">
+                        <button type="button" class="mf-btn mf-btn-frosted" data-ec-inspect="${esc(ri.cause)}">Inspect Evidence${ri.evidenceCount ? ` (${ri.evidenceCount})` : ""}</button>
+                        ${
+                          canMessage && !isRunningState
+                            ? `<button type="button" class="mf-btn mf-btn-primary ${fixOneBtn.extraCls}" data-ec-fix-cause="${esc(ri.cause)}" data-ec-fix-title="${esc(ri.title)}" ${fixOneBtn.attrs}>${fixOneBtn.html}</button>`
+                            : ""
+                        }
+                      </div>
+                    </div>
+
+                    <div class="mf-bug-split-grid">
+                      <div class="mf-plan-box">
+                        <div class="mf-research-label">What Needs to Be Fixed</div>
+                        <div style="font-size:12.5px;color:var(--mf-ink-primary);line-height:1.5;">
+                          ${esc(ri.whatIsBroken || ri.title)}
+                        </div>
+                        ${
+                          ri.expectedBehavior
+                            ? `<div style="font-size:12px;color:var(--mf-ink-secondary);margin-top:6px;line-height:1.45;"><strong>Expected:</strong> ${esc(ri.expectedBehavior)}</div>`
+                            : ""
+                        }
+                      </div>
+
+                      <div class="mf-plan-box mf-plan-box--gemini">
+                        <div class="mf-research-label">${isRunningState ? "What Gemini Is Doing to Fix It" : "What Gemini Will Do to Fix It"}</div>
+                        ${
+                          ri.rootCause
+                            ? `<div style="font-size:12px;color:var(--mf-ink-secondary);margin-bottom:6px;line-height:1.45;"><strong>Root Cause:</strong> ${esc(ri.rootCause)}</div>`
+                            : ""
+                        }
+                        ${
+                          steps.length > 0
+                            ? `
+                              <ol class="mf-plan-step-list">
+                                ${steps
+                                  .map(
+                                    (st: any, idx: number) => `
+                                    <li>
+                                      <span class="mf-plan-step-dot ${st.done ? "mf-plan-step-dot--done" : ""}">${st.done ? "✓" : idx + 1}</span>
+                                      <span>${esc(st.text)}</span>
+                                    </li>
+                                  `
+                                  )
+                                  .join("")}
+                              </ol>
+                            `
+                            : `<div style="font-size:12.5px;color:var(--mf-ink-primary);line-height:1.5;">Gemini will isolate the root cause, write a minimal rollback-safe patch, verify the fix live against this failure, and pass it through an independent blind reviewer before marking it done.</div>`
+                        }
+                        ${
+                          files.length > 0
+                            ? `<div class="mf-chip-list" style="margin-top:8px;">
+                                ${files.slice(0, 4).map((f: string) => `<span class="mf-chip mf-mono">${esc(f.split(/[\\/]/).pop() || f)}</span>`).join("")}
+                              </div>`
+                            : ""
+                        }
+                      </div>
                     </div>
                   </div>
-                  ${
-                    fx.patchPath
-                      ? `<button type="button" class="mf-source-link" data-open-file="${esc(fx.patchPath)}" title="${esc(fx.patchPath)}">${esc(fx.patchFile || "View Patch")} ↗</button>`
-                      : ""
-                  }
-                </div>
-              `
-              )
+                `;
+              })
               .join("")}
           </div>
         </div>
       `
         : "";
 
-    const remainingCardHtml =
-      openRealIssues.length > 0 || styleLintGroups.length > 0
+    const fixedCardHtml =
+      fixedClusters.length > 0
         ? `
         <div class="mf-card">
           <div class="mf-section-head">
             <div>
-              <h3 class="mf-section-title">Other Items Found (Grouped for Clarity)</h3>
-              <p class="mf-section-sub">Grouped by rule so repetitive automated DOM/style notices don't bury real bugs.</p>
+              <h3 class="mf-section-title">What Gemini Fixed &amp; Verified (${fixedClusters.length})</h3>
+              <p class="mf-section-sub">Each bug below was patched cleanly in your working tree, audited against regressions, and verified live.</p>
             </div>
-            <button type="button" class="mf-btn mf-btn-frosted" data-ec-view="checklist">Inspect All ${issues.length} Raw Checks →</button>
+            <span class="mf-status-pill mf-pill-success">All Verified ✓</span>
           </div>
-
-          ${
-            openRealIssues.length > 0
-              ? `
-              <div style="display:flex;flex-direction:column;gap:8px;">
-                ${openRealIssues
-                  .map(
-                    (ri: any) => `
-                    <div class="mf-fixed-row">
+          <div style="display:flex;flex-direction:column;gap:10px;">
+            ${fixedClusters
+              .map((fx: any) => {
+                const steps: any[] = Array.isArray(fx.planSteps) ? fx.planSteps : [];
+                return `
+                  <div class="mf-fixed-row">
+                    <div style="display:flex;align-items:flex-start;gap:10px;min-width:0;flex:1;">
+                      <span class="mf-check-glyph mf-check-glyph-fixed" style="width:22px;height:22px;font-size:12px;">✓</span>
                       <div style="min-width:0;flex:1;">
                         <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-                          <span class="mf-status-pill mf-pill-warning">${esc(PILLAR_LABELS[ri.pillar] || ri.pillar)}</span>
-                          <strong style="font-size:13px;color:var(--mf-ink-strong);">${esc(ri.title)}</strong>
+                          <strong style="font-size:13.5px;color:var(--mf-ink-strong);line-height:1.35;">${esc(fx.humanTitle)}</strong>
+                          <span class="mf-mono" style="font-size:11px;color:var(--mf-ink-muted);">${esc(fx.cause)}</span>
+                          ${fx.blindAccepted ? `<span class="mf-status-pill mf-pill-success">Blind Checker Agreed ✓</span>` : ""}
+                          ${fx.f2pVerified ? `<span class="mf-status-pill mf-pill-royal">Live Verified ✓</span>` : ""}
+                          <span class="mf-status-pill">Round ${fx.round ?? 0}</span>
                         </div>
-                      </div>
-                      <button type="button" class="mf-btn mf-btn-frosted" data-ec-inspect="${esc(ri.cause)}">Inspect Evidence</button>
-                    </div>
-                  `
-                  )
-                  .join("")}
-              </div>
-            `
-              : ""
-          }
-
-          ${
-            styleLintGroups.length > 0
-              ? `
-              <details class="mf-research-accordion">
-                <summary class="mf-research-summary">
-                  <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-                    <span class="mf-status-pill">${totalStyleLintNotices} notices</span>
-                    <strong style="font-size:13px;color:var(--mf-ink-strong);">Automated UI &amp; Style Rule Notices (${styleLintGroups.length} rule groups — non-blocking)</strong>
-                  </div>
-                  <span style="font-size:11.5px;color:var(--mf-ink-muted);">Expand to inspect ▾</span>
-                </summary>
-                <div class="mf-research-body">
-                  ${styleLintGroups
-                    .map(
-                      (g: any) => `
-                      <div class="mf-card-subtle">
-                        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
-                          <strong style="font-size:13px;color:var(--mf-ink-strong);">${esc(g.humanName)}</strong>
-                          <span class="mf-status-pill">${g.count} match${g.count === 1 ? "" : "es"} · <span class="mf-mono">${esc(g.ruleId)}</span></span>
-                        </div>
-                        <div style="font-size:12px;color:var(--mf-ink-secondary);line-height:1.4;">${esc(g.sampleDetail)}</div>
                         ${
-                          g.screens?.length
-                            ? `<div style="font-size:11.5px;color:var(--mf-ink-muted);">Screens: ${esc(g.screens.join(", "))}${g.count > g.screens.length ? "…" : ""}</div>`
+                          fx.rootCause
+                            ? `<div style="font-size:12px;color:var(--mf-ink-secondary);margin-top:4px;line-height:1.45;"><strong>Root Cause Fixed:</strong> ${esc(fx.rootCause)}</div>`
+                            : fx.summary
+                              ? `<div style="font-size:12.5px;color:var(--mf-ink-secondary);margin-top:4px;line-height:1.45;">${esc(fx.summary)}</div>`
+                              : ""
+                        }
+                        ${
+                          steps.length > 0
+                            ? `
+                              <ol class="mf-plan-step-list" style="margin-top:6px;">
+                                ${steps
+                                  .map(
+                                    (st: any) => `
+                                    <li>
+                                      <span class="mf-plan-step-dot mf-plan-step-dot--done">✓</span>
+                                      <span>${esc(st.text)}</span>
+                                    </li>
+                                  `
+                                  )
+                                  .join("")}
+                              </ol>
+                            `
                             : ""
                         }
                       </div>
-                    `
-                    )
-                    .join("")}
-                </div>
-              </details>
-            `
-              : ""
-          }
+                    </div>
+                    <div class="mf-action-grid">
+                      ${
+                        fx.patchPath
+                          ? `<button type="button" class="mf-source-link" data-open-file="${esc(fx.patchPath)}" title="${esc(fx.patchPath)}">${esc(fx.patchFile || "View Patch")} ↗</button>`
+                          : ""
+                      }
+                      <button type="button" class="mf-btn mf-btn-frosted" data-ec-inspect="${esc(fx.cause)}">Inspect Evidence</button>
+                    </div>
+                  </div>
+                `;
+              })
+              .join("")}
+          </div>
+        </div>
+      `
+        : "";
+
+    const styleLintCardHtml =
+      styleLintGroups.length > 0
+        ? `
+        <div class="mf-card">
+          <div class="mf-section-head">
+            <div>
+              <h3 class="mf-section-title">Automated UI &amp; Style Rule Notices (${styleLintGroups.length} rule groups)</h3>
+              <p class="mf-section-sub">Grouped by rule so repetitive automated DOM/style notices stay out of the way of real bugs.</p>
+            </div>
+            <button type="button" class="mf-btn mf-btn-frosted" data-ec-view="checklist">Inspect All ${issues.length} Raw Checks →</button>
+          </div>
+          <details class="mf-research-accordion">
+            <summary class="mf-research-summary">
+              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                <span class="mf-status-pill">${totalStyleLintNotices} notices</span>
+                <strong style="font-size:13px;color:var(--mf-ink-strong);">Expand grouped style/lint notices (${styleLintGroups.length} groups)</strong>
+              </div>
+              <span style="font-size:11.5px;color:var(--mf-ink-muted);">Expand ▾</span>
+            </summary>
+            <div class="mf-research-body">
+              ${styleLintGroups
+                .map(
+                  (g: any) => `
+                  <div class="mf-card-subtle">
+                    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+                      <strong style="font-size:13px;color:var(--mf-ink-strong);">${esc(g.humanName)}</strong>
+                      <span class="mf-status-pill">${g.count} match${g.count === 1 ? "" : "es"} · <span class="mf-mono">${esc(g.ruleId)}</span></span>
+                    </div>
+                    <div style="font-size:12px;color:var(--mf-ink-secondary);line-height:1.4;">${esc(g.sampleDetail)}</div>
+                    ${
+                      g.screens?.length
+                        ? `<div style="font-size:11.5px;color:var(--mf-ink-muted);">Screens: ${esc(g.screens.join(", "))}${g.count > g.screens.length ? "…" : ""}</div>`
+                        : ""
+                    }
+                  </div>
+                `
+                )
+                .join("")}
+            </div>
+          </details>
         </div>
       `
         : "";
 
     subHtml = `
       ${decisionsCardHtml}
-      ${nextStepsCardHtml}
+      ${actionableBugsCardHtml}
       ${fixedCardHtml}
-      ${remainingCardHtml}
+      ${nextStepsCardHtml}
+      ${styleLintCardHtml}
     `;
   } else if (ui.view === "checklist") {
     subHtml = `

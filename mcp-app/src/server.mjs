@@ -251,11 +251,13 @@ async function main() {
       try {
         const attachedRoots = await listAttachedRoots(server);
         const resolvedFolder = projectPath || project;
+        const isToolScreen = screen === "feature-builder" || screen === "optimizer" || screen === "error-checker";
         await manager.detectProject({
           folderPath: resolvedFolder,
           githubUrl,
           attachedRoots,
-          preserveConfirmed: !resolvedFolder && !githubUrl,
+          preserveConfirmed: true,
+          autoConfirm: Boolean(isToolScreen && (resolvedFolder || githubUrl || session || campaignDir)),
         });
         if (campaignDir) {
           try {
@@ -264,7 +266,7 @@ async function main() {
             // non-fatal if directory not initialized yet
           }
         }
-        if (session && resolvedFolder) {
+        if (session || resolvedFolder) {
           try {
             manager.ecResolveTarget({ project: resolvedFolder, session }, attachedRoots);
           } catch {
@@ -284,6 +286,7 @@ async function main() {
             focusScreen: screen || null,
             focusSubview: subview || null,
             focusId: focusId || null,
+            ecOpts: { project: resolvedFolder || undefined, session: session || undefined },
           })
         );
         return {

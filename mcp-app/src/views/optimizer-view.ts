@@ -109,6 +109,15 @@ export function renderOptimizerWorkspace(
         <p class="mf-section-sub" style="max-width:580px;">
           Optimizer first studies your entire confirmed scope across code, local resources, and external APIs, then runs mandatory deep external research on SOTA lossless techniques before proposing benchmarkable targets, measuring untouched baselines, and forecasting Modest vs. Ambitious ROI.
         </p>
+        <div class="mf-mini-stepper" style="justify-content:center;margin:4px 0;">
+          <span class="mf-mini-step">1. Study &amp; Deep Research</span>
+          <span class="mf-journey-arrow">→</span>
+          <span class="mf-mini-step">2. Measure Untouched Baselines</span>
+          <span class="mf-journey-arrow">→</span>
+          <span class="mf-mini-step">3. Approve ROI &amp; Budget</span>
+          <span class="mf-journey-arrow">→</span>
+          <span class="mf-mini-step">4. Verified Lossless Wins</span>
+        </div>
         ${
           payload.handoff.touchedFiles.length > 0 && wf.optimizerScope === "task-area"
             ? `<div class="mf-chip-list" style="justify-content:center;">
@@ -295,14 +304,21 @@ export function renderOptimizerWorkspace(
             <p class="mf-section-sub">Pick which researched opportunities to benchmark untouched first so we can compute honest ROI before you commit weekly quota.</p>
           </div>
           <div class="mf-action-grid">
-            <button type="button" class="mf-btn mf-btn-frosted" id="btn-opt-select-all">Select All (${items.length})</button>
+            ${(() => {
+              const allSelected = items.length > 0 && items.every((i: any) => ui.selectedTargetIds.has(i.id));
+              return `<button type="button" class="mf-btn mf-btn-frosted ${allSelected ? "mf-btn-preset-active" : ""}" id="btn-opt-select-all">${allSelected ? "✓ " : ""}Select All (${items.length})</button>`;
+            })()}
             ${
               options.length
                 ? options
-                    .map(
-                      (o: any) =>
-                        `<button type="button" class="mf-btn mf-btn-frosted" data-opt-preset="${esc(o.id)}">${esc(o.label || o.id)}</button>`
-                    )
+                    .map((o: any) => {
+                      const inc: string[] = Array.isArray(o.includes_items) ? o.includes_items : [];
+                      const matches =
+                        inc.length > 0 &&
+                        inc.length === ui.selectedTargetIds.size &&
+                        inc.every((id: string) => ui.selectedTargetIds.has(id));
+                      return `<button type="button" class="mf-btn mf-btn-frosted ${matches ? "mf-btn-preset-active" : ""}" data-opt-preset="${esc(o.id)}">${matches ? "✓ " : ""}${esc(o.label || o.id)}</button>`;
+                    })
                     .join("")
                 : ""
             }
@@ -458,7 +474,7 @@ export function renderOptimizerWorkspace(
                 <div style="font-size:12.5px;color:var(--mf-ink-secondary);">${esc(goals.modest?.rationale || "")}</div>
                 <div class="mf-card-footer" style="width:100%;">
                   <span class="mf-mono">${esc(goals.modest?.estimated_hours || 1.25)}h · ${esc(goals.modest?.fleet_size || 2)} Neon workers</span>
-                  <span class="mf-status-pill">${ui.selectedGoal === "modest" ? "Selected ✓" : "Choose"}</span>
+                  <span class="mf-status-pill ${ui.selectedGoal === "modest" ? "mf-pill-success" : ""}">${ui.selectedGoal === "modest" ? "✓ Selected" : "Choose"}</span>
                 </div>
               </button>
 
@@ -470,7 +486,7 @@ export function renderOptimizerWorkspace(
                 <div style="font-size:12.5px;color:var(--mf-ink-secondary);">${esc(goals.ambitious?.rationale || "")}</div>
                 <div class="mf-card-footer" style="width:100%;">
                   <span class="mf-mono">${esc(goals.ambitious?.estimated_hours || 2.5)}h · ${esc(goals.ambitious?.fleet_size || 3)} Neon workers</span>
-                  <span class="mf-status-pill">${ui.selectedGoal === "ambitious" ? "Selected ✓" : "Choose"}</span>
+                  <span class="mf-status-pill ${ui.selectedGoal === "ambitious" ? "mf-pill-success" : ""}">${ui.selectedGoal === "ambitious" ? "✓ Selected" : "Choose"}</span>
                 </div>
               </button>
             </div>
@@ -704,41 +720,94 @@ export function renderOptimizerWorkspace(
     `;
   }
 
+  const baselinesRunning = Boolean(
+    opt.baseline_progress && (opt.baseline_progress.status === "starting" || opt.baseline_progress.status === "running")
+  );
   const optStageTone =
-    wins.length > 0 ? "success" : opt.goals ? "warning" : items.length > 0 ? "warning" : "royal";
+    wins.length > 0 ? "success" : baselinesRunning ? "royal" : opt.goals ? "warning" : items.length > 0 ? "warning" : "royal";
   const optStageBadge =
     wins.length > 0
       ? `Verified Wins Ready · ${wins.length} Win${wins.length === 1 ? "" : "s"} ✓`
-      : opt.goals
-        ? "Step 2 of 3 · Your Budget Approval Needed"
-        : "Step 1 of 3 · Pick Targets to Benchmark";
+      : baselinesRunning
+        ? "Benchmarking Untouched Baselines…"
+        : opt.goals
+          ? "Step 2 of 3 · Your Budget Approval Needed"
+          : "Step 1 of 3 · Pick Targets to Benchmark";
   const optStageBadgeCls =
     optStageTone === "success" ? "mf-pill-success" : optStageTone === "warning" ? "mf-pill-warning" : "mf-pill-royal";
   const optStageHeadline =
     wins.length > 0
       ? `${wins.length} Lossless Optimization${wins.length === 1 ? "" : "s"} Verified & Ready`
-      : opt.goals
-        ? "Untouched Baselines & ROI Ready — Pick Your Goal Below"
-        : `Codebase Studied & Researched — ${items.length} Benchmarkable ${items.length === 1 ? "Opportunity" : "Opportunities"} Found`;
+      : baselinesRunning
+        ? "Measuring Untouched App Baselines (Zero Budget Spent Yet)"
+        : opt.goals
+          ? "Untouched Baselines & ROI Ready — Pick Your Goal Below"
+          : `Codebase Studied & Researched — ${items.length} Benchmarkable ${items.length === 1 ? "Opportunity" : "Opportunities"} Found`;
   const optStageSub =
     wins.length > 0
-      ? "Review the verified speedups in '5. Wins' below, or proceed to 3. Error Checker for final sign-off."
-      : opt.goals
-        ? "Check which high-ROI targets to keep, select Modest or Ambitious, and click 'Confirm Budget & Launch Optimizer →'."
-        : "Review the Deep Research Dossier below, check the targets you want measured untouched first, and click 'Run Baselines & Forecast ROI →' (zero budget spent yet).";
+      ? "Review the verified lossless speedups in '5. Wins' below, or proceed to 3. Error Checker for final sign-off."
+      : baselinesRunning
+        ? "Gemini is measuring untouched baseline metrics before computing honest Modest vs. Ambitious ROI."
+        : opt.goals
+          ? "Check which high-ROI targets to keep, pick Modest or Ambitious, and click 'Confirm Budget & Launch Optimizer →'."
+          : "Review the Deep Research Dossier below, check the targets you want measured untouched first, and click 'Run Baselines & Forecast ROI →' (zero budget spent yet).";
+
+  const optActionNowTitle =
+    wins.length > 0
+      ? nextToolId
+        ? 'Review verified wins below or click "Proceed to 3. Error Checker →"'
+        : "Review your verified lossless wins below & commit in your terminal when ready"
+      : baselinesRunning
+        ? "Nothing needed right now — Gemini is running untouched baseline benchmarks"
+        : opt.goals
+          ? 'Select your kept targets & Modest/Ambitious goal, then click "Confirm Budget & Launch Optimizer →"'
+          : 'Check your target opportunities below & click "Run Baselines & Forecast ROI →"';
+  const optActionNowText =
+    wins.length > 0
+      ? "Every documented win passed 5-stage clean-room verification with bit-exact / lossless parity and zero UI regressions."
+      : baselinesRunning
+        ? "No weekly RL budget is being spent during baseline measurements. Modest vs. Ambitious forecasts will appear here automatically."
+        : opt.goals
+          ? "Use 'Keep Recommended Only' to skip low-ROI targets and save weekly quota. You can fine-tune hours/workers or launch directly."
+          : "Nothing is edited and no weekly quota is committed yet — Stage 1 only benchmarks your untouched code so you see real ROI first.";
+
+  const optPhases = [
+    { label: "1. Research & Targets", state: items.length > 0 ? "done" : "active" },
+    { label: "2. Untouched Baselines", state: opt.goals ? "done" : baselinesRunning ? "active" : items.length > 0 ? "active" : "pending" },
+    { label: "3. Budget & Optimize", state: wins.length > 0 ? "done" : opt.goals ? "active" : "pending" },
+    { label: "4. Verified Wins", state: wins.length > 0 ? "done" : "pending" },
+  ];
 
   return `
     <div class="mf-status-hero mf-status-hero--${optStageTone}">
       <div class="mf-section-head">
         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          ${baselinesRunning ? `<span class="mf-pulse-dot" aria-hidden="true"></span>` : ""}
           <span class="mf-status-pill ${optStageBadgeCls}">${esc(optStageBadge)}</span>
           <span class="mf-status-pill">${esc(scopeLabel)}</span>
         </div>
         <span class="mf-status-pill">Lossless &amp; Zero-Regression Locked ✓</span>
       </div>
+      <div class="mf-mini-stepper">
+        ${optPhases
+          .map(
+            (ph, i) => `
+            ${i > 0 ? `<span class="mf-journey-arrow" aria-hidden="true">→</span>` : ""}
+            <span class="mf-mini-step ${ph.state === "done" ? "mf-mini-step--done" : ph.state === "active" ? "mf-mini-step--active" : ""}">
+              ${ph.state === "done" ? "✓ " : ph.state === "active" ? "● " : ""}${esc(ph.label)}
+            </span>
+          `
+          )
+          .join("")}
+      </div>
       <div>
         <h2 class="mf-hero-headline">${esc(optStageHeadline)}</h2>
         <p class="mf-hero-subtext">${esc(optStageSub)}</p>
+      </div>
+      <div class="mf-action-now-box mf-action-now-box--${optStageTone}">
+        <div class="mf-action-now-label">What You Should Do Right Now</div>
+        <div class="mf-action-now-title">${esc(optActionNowTitle)}</div>
+        <div class="mf-action-now-text">${esc(optActionNowText)}</div>
       </div>
     </div>
 

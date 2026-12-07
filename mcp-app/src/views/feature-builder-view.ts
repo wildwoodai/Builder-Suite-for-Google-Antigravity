@@ -90,6 +90,15 @@ export function renderFeatureBuilderWorkspace(
         <p class="mf-section-sub" style="max-width:540px;">
           Feature Builder turns every clause of your request into atomic requirements, captures a pre-change visual or runtime baseline, confirms scope alignment, and proves 100% completion live across 6 mechanical gates (G1–G6).
         </p>
+        <div class="mf-mini-stepper" style="justify-content:center;margin:4px 0;">
+          <span class="mf-mini-step">1. Capture Baseline</span>
+          <span class="mf-journey-arrow">→</span>
+          <span class="mf-mini-step">2. Align Scope With You</span>
+          <span class="mf-journey-arrow">→</span>
+          <span class="mf-mini-step">3. Build &amp; Live-Verify</span>
+          <span class="mf-journey-arrow">→</span>
+          <span class="mf-mini-step">4. 6-Gate Sign-Off</span>
+        </div>
         <div class="mf-action-grid" style="margin-top:6px;">
           ${
             canMessage
@@ -402,6 +411,30 @@ export function renderFeatureBuilderWorkspace(
         ? `Current focus: ${ev.blockers[0]}. Click any requirement card below to inspect live Before/After proof or add a note.`
         : "Gemini is implementing and live-verifying each requirement. Click any card to view proof or send feedback.";
 
+  const fbActionNowTitle = ev.passed
+    ? nextToolId
+      ? `All 6 gates passed — click "Proceed to ${nextToolId === "optimizer" ? "2. Optimizer" : "3. Error Checker"} →" below`
+      : "All 6 gates passed — ready to review & commit in your terminal"
+    : ledger.alignment?.status === "pending-user"
+      ? 'Review Gemini\'s alignment options below & click "Approve & Continue Thread →"'
+      : "Nothing required right now — or click any card below to inspect proof / send a note";
+  const fbActionNowText = ev.passed
+    ? nextToolId
+      ? "Every requirement is verified live with zero regressions. Click the green handoff button below to pass touched files straight into the next stage."
+      : "Every requirement is live-verified with zero UI/output drift. Inspect the Sign-Off tab or commit your changes in your terminal when ready."
+    : ledger.alignment?.status === "pending-user"
+      ? "Gemini paused at Gate G2 to confirm UI and scope choices before editing files. Add any notes and click Approve so implementation starts immediately."
+      : `Gemini has verified ${ev.passedReqs} of ${ev.totalReqs} requirements (${Math.max(0, ev.totalReqs - ev.passedReqs)} remaining). Click any Kanban card to see live Before/After proof or ask Gemini to prioritize it.`;
+
+  const hasBaseline = Boolean(ledger.baseline?.ui || ledger.baseline?.functionality);
+  const alignDone = ledger.alignment?.status === "approved";
+  const fbPhases = [
+    { label: "1. Baseline", state: hasBaseline ? "done" : "active" },
+    { label: "2. Align Scope", state: alignDone ? "done" : hasBaseline ? "active" : "pending" },
+    { label: "3. Build & Live-Verify", state: ev.passed ? "done" : alignDone ? "active" : "pending" },
+    { label: "4. 6-Gate Sign-Off", state: ev.passed ? "done" : "pending" },
+  ];
+
   return `
     <div class="mf-status-hero mf-status-hero--${fbHeroTone}">
       <div class="mf-section-head">
@@ -411,9 +444,26 @@ export function renderFeatureBuilderWorkspace(
         </div>
         <span class="mf-status-pill">${ev.gatesPassed}/${ev.totalGates} Quality Gates Passed</span>
       </div>
+      <div class="mf-mini-stepper">
+        ${fbPhases
+          .map(
+            (ph, i) => `
+            ${i > 0 ? `<span class="mf-journey-arrow" aria-hidden="true">→</span>` : ""}
+            <span class="mf-mini-step ${ph.state === "done" ? "mf-mini-step--done" : ph.state === "active" ? "mf-mini-step--active" : ""}">
+              ${ph.state === "done" ? "✓ " : ph.state === "active" ? "● " : ""}${esc(ph.label)}
+            </span>
+          `
+          )
+          .join("")}
+      </div>
       <div>
         <h2 class="mf-hero-headline">${esc(fbHeroHeadline)}</h2>
         <p class="mf-hero-subtext">${esc(fbHeroSub)}</p>
+      </div>
+      <div class="mf-action-now-box mf-action-now-box--${fbHeroTone}">
+        <div class="mf-action-now-label">What You Should Do Right Now</div>
+        <div class="mf-action-now-title">${esc(fbActionNowTitle)}</div>
+        <div class="mf-action-now-text">${esc(fbActionNowText)}</div>
       </div>
       <div class="mf-progress-track"><div class="mf-progress-fill mf-progress-fill-success" style="width:${ev.completionPct}%;"></div></div>
     </div>

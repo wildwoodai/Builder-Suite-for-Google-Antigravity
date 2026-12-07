@@ -274,6 +274,16 @@ export function renderLaunchingCard(opts: {
         <p class="mf-section-sub">${esc(opts.detail)}</p>
       </div>
 
+      <div class="mf-action-now-box ${opts.canMessage ? "mf-action-now-box--royal" : "mf-action-now-box--warning"}">
+        <div class="mf-action-now-label">What You Should Do Right Now</div>
+        <div class="mf-action-now-title">${opts.canMessage ? "Nothing needed from you right now — Gemini is working" : "Copy & paste the launch prompt into a chat thread"}</div>
+        <div class="mf-action-now-text">${
+          opts.canMessage
+            ? "Your confirmed workflow is already running in your chat thread. Sit tight — this panel auto-refreshes every few seconds and will alert you if your input is needed."
+            : "Builder Suite was opened from the global sidebar without an attached chat thread. Click 'Copy Launch Prompt for Chat' below and paste it into any Antigravity thread."
+        }</div>
+      </div>
+
       <div class="mf-launch-checklist">
         <div class="mf-launch-row">
           <span class="mf-check-glyph mf-check-glyph-fixed" style="width:20px;height:20px;font-size:11px;">✓</span>

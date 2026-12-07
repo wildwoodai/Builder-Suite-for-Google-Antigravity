@@ -208,6 +208,13 @@ const uiState = {
   busyButtonId: "",
   lastLaunchPrompt: "",
   lastSentNote: "",
+  feedbackBanner: null as null | {
+    tone: "success" | "royal" | "warning" | "error";
+    badge: string;
+    title: string;
+    detail: string;
+    working?: boolean;
+  },
   mobileDrawerOpen: false,
   modal: null as null | "new-contract" | "new-req",
   modalError: "",
@@ -351,11 +358,27 @@ async function callServer(name: string, args: Record<string, any> = {}): Promise
 
 type SendOutcome = "sent" | "deduped" | "busy" | "no-thread" | "error";
 
+function setFeedbackBanner(
+  tone: "success" | "royal" | "warning" | "error",
+  badge: string,
+  title: string,
+  detail: string,
+  working = false
+): void {
+  uiState.feedbackBanner = { tone, badge, title, detail, working };
+}
+
 async function sendThreadMessage(text: string, groupKey?: string): Promise<SendOutcome> {
   const normalized = normalizePromptKey(text);
   uiState.lastLaunchPrompt = text;
   if (!uiState.canMessage) {
     uiState.lastSentNote = "Saved in Builder Suite — copy prompt below into any conversation thread to run.";
+    setFeedbackBanner(
+      "warning",
+      "Ready to Paste",
+      "Builder Suite is open outside a chat thread",
+      "Click 'Copy Launch Prompt' below and paste it into any Antigravity chat thread to run this action."
+    );
     showToast("Opened outside a thread — click 'Copy Launch Prompt' to paste into chat.", "default");
     return "no-thread";
   }
@@ -374,6 +397,12 @@ async function sendThreadMessage(text: string, groupKey?: string): Promise<SendO
   const lastTs = recentSentPrompts.get(normalized);
   if (lastTs && now - lastTs < RECENT_PROMPT_DEDUP_MS) {
     const remSec = Math.ceil((RECENT_PROMPT_DEDUP_MS - (now - lastTs)) / 1000);
+    setFeedbackBanner(
+      "warning",
+      "Duplicate Prevented",
+      "That exact request was already sent to Gemini",
+      `No duplicate prompt was sent. Gemini already has your instruction (re-enable cooldown: ${remSec}s).`
+    );
     showToast(`Same prompt was already sent — duplicate blocked (${remSec}s cooldown).`, "default");
     return "deduped";
   }
@@ -381,12 +410,25 @@ async function sendThreadMessage(text: string, groupKey?: string): Promise<SendO
     const grpTs = recentSentGroups.get(groupKey);
     if (grpTs && now - grpTs < RECENT_GROUP_DEDUP_MS) {
       const remSec = Math.ceil((RECENT_GROUP_DEDUP_MS - (now - grpTs)) / 1000);
+      setFeedbackBanner(
+        "warning",
+        "Duplicate Prevented",
+        "Your workflow launch was already sent to Gemini",
+        `Gemini is already starting your workflow — no second prompt was sent (${remSec}s cooldown).`
+      );
       showToast(`Workflow prompt was just sent — duplicate blocked (${remSec}s cooldown).`, "default");
       return "deduped";
     }
   }
 
   threadSendInFlight = true;
+  setFeedbackBanner(
+    "royal",
+    "Sending to Gemini…",
+    "Delivering your choice directly to your Antigravity thread…",
+    "Hold tight — Gemini will receive this instruction in a moment and begin working automatically.",
+    true
+  );
   render();
   try {
     await app.sendMessage({ role: "user", content: [{ type: "text", text }] });
@@ -398,6 +440,12 @@ async function sendThreadMessage(text: string, groupKey?: string): Promise<SendO
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     uiState.lastSentNote = `Could not auto-send (${msg}) — use Re-send or copy prompt.`;
+    setFeedbackBanner(
+      "error",
+      "Could Not Auto-Send",
+      "Builder Suite could not message your chat thread automatically",
+      `${msg}. Use Re-send or Copy Prompt to send this instruction manually.`
+    );
     showToast(`Could not message thread: ${msg}`, "error");
     return "error";
   } finally {
@@ -659,7 +707,7 @@ function renderFloatingDock(guard: ActionGuardState): string {
   let sendsPrompt = false;
 
   if (uiState.screen === "setup-project") {
-    statText = `${uiState.setup.projectName || "No project yet"} · ${p.platforms.find((x) => x.id === uiState.setup.platform)?.shortLabel || uiState.setup.platform}`;
+    statText = `Step 1 of 2 · ${uiState.setup.projectName || "Pick a project"} · ${p.platforms.find((x) => x.id === uiState.setup.platform)?.shortLabel || uiState.setup.platform}`;
     ctaId = "dock-confirm-project";
     ctaLabel = "Confirm Project &amp; Platform →";
     actionKey = "confirm-project";
@@ -670,7 +718,7 @@ function renderFloatingDock(guard: ActionGuardState): string {
       (uiState.setup.featureBuilder ? 1 : 0) +
       (uiState.setup.optimizer ? 1 : 0) +
       (uiState.setup.errorChecker ? 1 : 0);
-    statText = `${count} tool${count === 1 ? "" : "s"} selected`;
+    statText = `Step 2 of 2 · ${count} tool${count === 1 ? "" : "s"} selected`;
     ctaId = "dock-confirm-workflow";
     ctaLabel = "Confirm Tools &amp; Begin Workflow →";
     actionKey = "confirm-workflow";
@@ -680,7 +728,7 @@ function renderFloatingDock(guard: ActionGuardState): string {
   } else if (uiState.screen === "optimizer" && p.optimizer?.has_campaign) {
     const t = computeOptTotals(p.optimizer, uiState.opt);
     if (uiState.opt.view === "targets") {
-      statText = `${t.count} target${t.count === 1 ? "" : "s"} selected · No budget committed`;
+      statText = `Stage 1 · ${t.count} target${t.count === 1 ? "" : "s"} selected · No budget spent yet`;
       ctaId = "dock-opt-baselines";
       ctaLabel = "Run Baselines &amp; Forecast ROI →";
       actionKey = "opt-run-baselines";
@@ -688,7 +736,7 @@ function renderFloatingDock(guard: ActionGuardState): string {
       sentText = "Baselines Sent";
       sendsPrompt = true;
     } else if (uiState.opt.view === "roi" || uiState.opt.view === "tuning") {
-      statText = `${t.hours}h · ~${t.u5}% U5x / ~${t.u20}% U20x`;
+      statText = `Stage 2 · ${t.hours}h · ~${t.u5}% U5x / ~${t.u20}% U20x`;
       ctaId = "dock-opt-launch";
       ctaLabel = "Confirm Budget &amp; Launch →";
       actionKey = "opt-launch";
@@ -736,6 +784,128 @@ function isShowingDedicatedLaunchCard(): boolean {
     return Boolean((wf.confirmed && wf.tools.errorChecker && wf.activeStage === "error-checker") || (p.activity?.active && p.activity.tool === "error-checker"));
   }
   return false;
+}
+
+function renderJourneyStrip(): string {
+  const p = uiState.payload;
+  if (!p) return "";
+  const wf = p.workflow;
+
+  const toolSteps: Array<{ screen: TopScreen; label: string; done: boolean }> = [];
+  const useLiveSetupDraft = uiState.screen === "setup-tools" || !wf.confirmed;
+  const enabledOrder: Array<"feature-builder" | "optimizer" | "error-checker"> = useLiveSetupDraft
+    ? [
+        ...(uiState.setup.featureBuilder ? (["feature-builder"] as const) : []),
+        ...(uiState.setup.optimizer ? (["optimizer"] as const) : []),
+        ...(uiState.setup.errorChecker ? (["error-checker"] as const) : []),
+      ]
+    : wf.order;
+
+  for (const id of enabledOrder) {
+    if (id === "feature-builder") {
+      toolSteps.push({
+        screen: "feature-builder",
+        label: "Feature Builder",
+        done: Boolean(p.featureBuilder?.evaluation?.passed),
+      });
+    } else if (id === "optimizer") {
+      toolSteps.push({
+        screen: "optimizer",
+        label: "Optimizer",
+        done: (p.optimizer?.wins || []).length > 0,
+      });
+    } else if (id === "error-checker") {
+      toolSteps.push({
+        screen: "error-checker",
+        label: "Error Checker",
+        done: p.errorChecker?.humanSummary?.truthfulStatus?.state === "completed_clean",
+      });
+    }
+  }
+  // Ensure the active screen is always shown even if the user manually navigated to an un-enabled tool
+  if (
+    (uiState.screen === "feature-builder" || uiState.screen === "optimizer" || uiState.screen === "error-checker") &&
+    !toolSteps.some((s) => s.screen === uiState.screen)
+  ) {
+    toolSteps.push({
+      screen: uiState.screen,
+      label:
+        uiState.screen === "feature-builder"
+          ? "Feature Builder"
+          : uiState.screen === "optimizer"
+            ? "Optimizer"
+            : "Error Checker",
+      done:
+        uiState.screen === "feature-builder"
+          ? Boolean(p.featureBuilder?.evaluation?.passed)
+          : uiState.screen === "optimizer"
+            ? (p.optimizer?.wins || []).length > 0
+            : p.errorChecker?.humanSummary?.truthfulStatus?.state === "completed_clean",
+    });
+  }
+
+  const allSteps: Array<{ screen: TopScreen; label: string; done: boolean }> = [
+    { screen: "setup-project", label: "Project", done: Boolean(p.project.confirmed) },
+    { screen: "setup-tools", label: "Tools & Scope", done: Boolean(wf.confirmed) },
+    ...toolSteps,
+  ];
+
+  const activeIdx = Math.max(0, allSteps.findIndex((s) => s.screen === uiState.screen));
+
+  return `
+    <nav class="mf-journey-strip" aria-label="Builder Suite Workflow Progress">
+      <div class="mf-journey-steps">
+        ${allSteps
+          .map((st, idx) => {
+            const isActive = st.screen === uiState.screen;
+            const state = isActive ? "active" : st.done ? "done" : "pending";
+            return `
+              ${idx > 0 ? `<span class="mf-journey-arrow" aria-hidden="true">→</span>` : ""}
+              <button type="button" class="mf-journey-step" data-nav-screen="${st.screen}" data-state="${state}">
+                <span class="mf-journey-step-num">${st.done && !isActive ? "✓" : idx + 1}</span>
+                <span>${esc(st.label)}</span>
+              </button>
+            `;
+          })
+          .join("")}
+      </div>
+      <span class="mf-status-pill mf-pill-royal">Step ${activeIdx + 1} of ${allSteps.length}</span>
+    </nav>
+  `;
+}
+
+function renderActionFeedbackBanner(): string {
+  const fb = uiState.feedbackBanner;
+  if (!fb) return "";
+  const barCls =
+    fb.tone === "royal"
+      ? "mf-action-feedback-bar--royal"
+      : fb.tone === "warning"
+        ? "mf-action-feedback-bar--warning"
+        : fb.tone === "error"
+          ? "mf-action-feedback-bar--error"
+          : "";
+  const pillCls =
+    fb.tone === "royal"
+      ? "mf-pill-royal"
+      : fb.tone === "warning"
+        ? "mf-pill-warning"
+        : fb.tone === "error"
+          ? "mf-pill-danger"
+          : "mf-pill-success";
+  return `
+    <div class="mf-action-feedback-bar ${barCls}" role="status" aria-live="polite">
+      <div class="mf-action-feedback-body">
+        <div class="mf-action-feedback-head">
+          ${fb.working ? `<span class="mf-pulse-dot" aria-hidden="true"></span>` : ""}
+          <span class="mf-status-pill ${pillCls}">${esc(fb.badge)}</span>
+          <span class="mf-action-feedback-title">${esc(fb.title)}</span>
+        </div>
+        <div class="mf-action-feedback-detail">${esc(fb.detail)}</div>
+      </div>
+      <button type="button" class="mf-icon-btn" id="btn-dismiss-feedback" aria-label="Dismiss status notice">✕</button>
+    </div>
+  `;
 }
 
 function renderActivityStrip(): string {
@@ -952,6 +1122,8 @@ function render(): void {
 
           <div class="mf-content-moat">
             <main class="mf-content-pane">
+              ${renderJourneyStrip()}
+              ${renderActionFeedbackBanner()}
               ${renderActivityStrip()}
               ${mainContent}
             </main>
@@ -1028,6 +1200,12 @@ async function handleConfirmProject(): Promise<void> {
           platform: uiState.setup.platform,
         });
         if (res) syncDraftsFromPayload(res, true);
+        setFeedbackBanner(
+          "success",
+          "Step 1 Complete ✓",
+          `Confirmed ${uiState.payload?.project.projectName || projectName} (${uiState.payload?.project.platformLabel || uiState.setup.platform})`,
+          "Moved to Step 2: choose which tools to run below, then click 'Confirm Tools & Begin Workflow →' to start."
+        );
         showToast("Project & platform confirmed — now choose your tools.", "success");
         return true;
       } catch (err) {
@@ -1093,6 +1271,19 @@ async function handleConfirmWorkflow(): Promise<void> {
 
         const outcome = await sendThreadMessage(msg, "workflow-launch");
         if (outcome === "sent") {
+          const firstTool =
+            wf.order[0] === "feature-builder"
+              ? "1. Feature Builder"
+              : wf.order[0] === "optimizer"
+                ? "2. Optimizer"
+                : "3. Error Checker";
+          setFeedbackBanner(
+            "success",
+            "Sent to Gemini ✓",
+            `Workflow confirmed — Gemini is starting ${firstTool} now`,
+            "Nothing else needed from you right now. Live progress and results will stream into this panel automatically.",
+            true
+          );
           showToast(`Sent workflow to Antigravity thread — starting ${wf.order[0].replace("-", " ")} ✓`, "success");
           return true;
         }
@@ -1202,12 +1393,24 @@ function bindEvents(): void {
     uiState.setup.blockerMessage = "";
     render();
   });
+  document.getElementById("btn-dismiss-feedback")?.addEventListener("click", () => {
+    uiState.feedbackBanner = null;
+    render();
+  });
 
   // ── SCREEN 1 EVENTS ───────────────────────────────────────────────────────
   document.querySelectorAll<HTMLElement>("[data-source-tab]").forEach((el) => {
     el.addEventListener("click", () => {
       uiState.setup.sourceTab = el.dataset.sourceTab as "folder" | "github";
       uiState.setup.blockerMessage = "";
+      setFeedbackBanner(
+        "royal",
+        "Source Switched",
+        uiState.setup.sourceTab === "github" ? "Using GitHub Repository source" : "Using Local Project Folder source",
+        uiState.setup.sourceTab === "github"
+          ? "Paste a GitHub URL or owner/repo below and click 'Detect Repo', then confirm."
+          : "Pick or enter a local folder path below and click 'Detect Folder', then confirm."
+      );
       showToast(uiState.setup.sourceTab === "github" ? "Switched to GitHub Repository source" : "Switched to Local Folder source", "default");
       render();
     });
@@ -1236,6 +1439,12 @@ function bindEvents(): void {
           uiState.setup.blockerMessage = res.reason || "Paste your project folder path below.";
         } else if (res?.project) {
           syncDraftsFromPayload(res, false);
+          setFeedbackBanner(
+            "success",
+            "Folder Detected ✓",
+            `Identified ${res.project.projectName} (${res.project.platformLabel})`,
+            "Verify the selected platform card below, then click 'Confirm Project & Platform →' to move to Step 2."
+          );
           showToast(`Detected ${res.project.projectName} (${res.project.platformLabel})`, "success");
         }
         return true;
@@ -1262,6 +1471,12 @@ function bindEvents(): void {
         const res = await callServer("bs_detect_project", { folderPath: folderPath.trim() });
         if (res) {
           syncDraftsFromPayload(res, false);
+          setFeedbackBanner(
+            "success",
+            "Folder Detected ✓",
+            `Identified ${res.project.projectName} (${res.project.platformLabel})`,
+            "Verify the selected platform card below, then click 'Confirm Project & Platform →' to move to Step 2."
+          );
           showToast(`Detected ${res.project.projectName} (${res.project.platformLabel})`, "success");
         }
         return true;
@@ -1293,6 +1508,12 @@ function bindEvents(): void {
         const res = await callServer("bs_detect_project", { githubUrl: gh });
         if (res) {
           syncDraftsFromPayload(res, false);
+          setFeedbackBanner(
+            "success",
+            "GitHub Repo Detected ✓",
+            `Identified ${res.project.projectName} (${res.project.platformLabel})`,
+            "Verify the selected platform card below, then click 'Confirm Project & Platform →' to move to Step 2."
+          );
           showToast(`Detected ${res.project.projectName} (${res.project.platformLabel})`, "success");
         }
         return true;
@@ -1309,6 +1530,12 @@ function bindEvents(): void {
     btn.addEventListener("click", () => {
       uiState.setup.platform = btn.dataset.selectPlatform as PlatformId;
       const platLabel = uiState.payload?.platforms.find((x) => x.id === uiState.setup.platform)?.label || uiState.setup.platform;
+      setFeedbackBanner(
+        "success",
+        "Choice Recorded ✓",
+        `Target platform set to ${platLabel}`,
+        "Next step: click 'Confirm Project & Platform →' below to continue to Step 2 (Tools & Scope)."
+      );
       showToast(`Platform set to ${platLabel} ✓`, "success");
       render();
     });
@@ -1354,7 +1581,14 @@ function bindEvents(): void {
         uiState.setup.errorCheckerScope = "entire-app";
       }
       uiState.setup.blockerMessage = "";
-      showToast(`Preset applied: ${btn.textContent?.trim() || preset} ✓`, "success");
+      const presetName = (btn.textContent || preset || "").replace(/^✓\s*/, "").trim();
+      setFeedbackBanner(
+        "success",
+        "Preset Selected ✓",
+        `Workflow preset applied: ${presetName}`,
+        "Review your enabled tool cards & pipeline preview below, then click 'Confirm Tools & Begin Workflow →' to launch."
+      );
+      showToast(`Preset applied: ${presetName} ✓`, "success");
       render();
     });
   });
@@ -1362,36 +1596,78 @@ function bindEvents(): void {
   document.getElementById("chk-tool-fb")?.addEventListener("change", (e) => {
     uiState.setup.featureBuilder = (e.target as HTMLInputElement).checked;
     uiState.setup.blockerMessage = "";
+    setFeedbackBanner(
+      "success",
+      "Tool Updated ✓",
+      `1. Feature Builder is now ${uiState.setup.featureBuilder ? "Enabled" : "Off"}`,
+      "Your Execution Pipeline Preview below has updated. Click 'Confirm Tools & Begin Workflow →' when ready."
+    );
     render();
   });
   document.getElementById("chk-tool-opt")?.addEventListener("change", (e) => {
     uiState.setup.optimizer = (e.target as HTMLInputElement).checked;
     if (!uiState.setup.featureBuilder) uiState.setup.optimizerScope = "entire-app";
     uiState.setup.blockerMessage = "";
+    setFeedbackBanner(
+      "success",
+      "Tool Updated ✓",
+      `2. Optimizer is now ${uiState.setup.optimizer ? "Enabled" : "Off"}`,
+      "Your Execution Pipeline Preview below has updated. Click 'Confirm Tools & Begin Workflow →' when ready."
+    );
     render();
   });
   document.getElementById("chk-tool-ec")?.addEventListener("change", (e) => {
     uiState.setup.errorChecker = (e.target as HTMLInputElement).checked;
     if (!uiState.setup.featureBuilder && !uiState.setup.optimizer) uiState.setup.errorCheckerScope = "entire-app";
     uiState.setup.blockerMessage = "";
+    setFeedbackBanner(
+      "success",
+      "Tool Updated ✓",
+      `3. Error Checker is now ${uiState.setup.errorChecker ? "Enabled" : "Off"}`,
+      "Your Execution Pipeline Preview below has updated. Click 'Confirm Tools & Begin Workflow →' when ready."
+    );
     render();
   });
 
   document.querySelectorAll<HTMLElement>("[data-opt-scope]").forEach((btn) => {
     btn.addEventListener("click", () => {
       uiState.setup.optimizerScope = btn.dataset.optScope as "task-area" | "entire-app";
+      setFeedbackBanner(
+        "success",
+        "Scope Updated ✓",
+        `Optimizer scope set to ${uiState.setup.optimizerScope === "entire-app" ? "Entire App" : "Task-Related Area Only"}`,
+        "Pipeline preview updated below. Click 'Confirm Tools & Begin Workflow →' when ready."
+      );
       render();
     });
   });
   document.querySelectorAll<HTMLElement>("[data-ec-scope]").forEach((btn) => {
     btn.addEventListener("click", () => {
       uiState.setup.errorCheckerScope = btn.dataset.ecScope as "task-area" | "entire-app";
+      setFeedbackBanner(
+        "success",
+        "Scope Updated ✓",
+        `Error Checker scope set to ${uiState.setup.errorCheckerScope === "entire-app" ? "Entire App" : "Affected Area Only"}`,
+        "Pipeline preview updated below. Click 'Confirm Tools & Begin Workflow →' when ready."
+      );
       render();
     });
   });
   document.querySelectorAll<HTMLElement>("[data-ec-mode]").forEach((btn) => {
     btn.addEventListener("click", () => {
       uiState.setup.errorCheckerMode = btn.dataset.ecMode as "loop" | "check" | "baseline";
+      const modeName =
+        uiState.setup.errorCheckerMode === "loop"
+          ? "QA + Guarded Fix Loop"
+          : uiState.setup.errorCheckerMode === "check"
+            ? "Check Only (Read-Only Report)"
+            : "Baseline Setup";
+      setFeedbackBanner(
+        "success",
+        "Mode Updated ✓",
+        `Error Checker mode set to ${modeName}`,
+        "Click 'Confirm Tools & Begin Workflow →' below whenever you're ready to start."
+      );
       render();
     });
   });
@@ -1432,7 +1708,16 @@ function bindEvents(): void {
           const outcome = await sendThreadMessage(
             `Proceed to **${label}** on **${p.project.projectName}** (${p.project.platformLabel}) with scope: **${scope}**.${files}`
           );
-          if (outcome === "sent") showToast(`Sent handoff to ${label} ✓`, "success");
+          if (outcome === "sent") {
+            setFeedbackBanner(
+              "success",
+              "Handoff Sent ✓",
+              `Handed off to ${label} (${scope})`,
+              "Gemini received your handoff and is starting the next stage now. This panel updates automatically.",
+              true
+            );
+            showToast(`Sent handoff to ${label} ✓`, "success");
+          }
           return outcome === "sent" || outcome === "deduped";
         },
         { cooldownMs: 15_000, alsoCooldownKeys: [targetStartKey], sendsPrompt: true }
@@ -1518,7 +1803,15 @@ function bindEvents(): void {
           });
           if (res) syncDraftsFromPayload(res, false);
           const outcome = await sendThreadMessage(`[Feature Builder · ${reqId}] ${note}`);
-          if (outcome === "sent") showToast(`Sent note for ${reqId} to thread ✓`, "success");
+          if (outcome === "sent") {
+            setFeedbackBanner(
+              "success",
+              "Note Sent to Gemini ✓",
+              `Added note on ${reqId} and notified your thread`,
+              "Gemini has your note and will incorporate it into the active Feature Builder work."
+            );
+            showToast(`Sent note for ${reqId} to thread ✓`, "success");
+          }
           return true;
         } catch (err) {
           uiState.fb.composerDraft = note;
@@ -1535,7 +1828,16 @@ function bindEvents(): void {
       `fb-work-thread:${reqId}`,
       async () => {
         const outcome = await sendThreadMessage(`Please work on and live-verify Feature Builder requirement **${reqId}** next.`);
-        if (outcome === "sent") showToast(`Sent ${reqId} directive to thread ✓`, "success");
+        if (outcome === "sent") {
+          setFeedbackBanner(
+            "success",
+            "Sent to Gemini ✓",
+            `Asked Gemini to implement & live-verify ${reqId}`,
+            "Gemini is working on this requirement now — watch the Kanban board update automatically.",
+            true
+          );
+          showToast(`Sent ${reqId} directive to thread ✓`, "success");
+        }
         return outcome === "sent" || outcome === "deduped";
       },
       { cooldownMs: 15_000, sendsPrompt: true }
@@ -1560,7 +1862,16 @@ function bindEvents(): void {
           });
           if (res) syncDraftsFromPayload(res, false);
           const outcome = await sendThreadMessage(`[Feature Builder · Alignment Gate G2 Approved] ${fb}`);
-          if (outcome === "sent") showToast("Approved Alignment Gate G2 & notified thread ✓", "success");
+          if (outcome === "sent") {
+            setFeedbackBanner(
+              "success",
+              "Alignment Approved ✓",
+              "Gate G2 approved — Gemini is starting implementation now",
+              "Nothing needed right now. Gemini will build and live-verify each requirement and update this board automatically.",
+              true
+            );
+            showToast("Approved Alignment Gate G2 & notified thread ✓", "success");
+          }
           return true;
         } catch (err) {
           uiState.fb.alignFeedbackDraft = fb;
@@ -1588,7 +1899,16 @@ function bindEvents(): void {
           `Start **1. Feature Builder** on **${p.project.projectName}** (${p.project.platformLabel}): capture Phase 1 baseline, register atomic requirements, and keep the Side Pane updated.`,
           "workflow-launch"
         );
-        if (outcome === "sent") showToast("Sent Feature Builder prompt to Antigravity thread ✓", "success");
+        if (outcome === "sent") {
+          setFeedbackBanner(
+            "success",
+            "Sent to Gemini ✓",
+            "Started 1. Feature Builder in your chat thread",
+            "Gemini is capturing your baseline and breaking requirements into atomic checks. Updates stream here automatically.",
+            true
+          );
+          showToast("Sent Feature Builder prompt to Antigravity thread ✓", "success");
+        }
         return outcome === "sent" || outcome === "deduped";
       },
       { cooldownMs: 15_000, sendsPrompt: true }
@@ -1601,7 +1921,16 @@ function bindEvents(): void {
         const outcome = await sendThreadMessage(
           "Run the Feature Builder 6-gate audit (`fb_evaluate_gate`) and confirm all requirements and regression checks pass."
         );
-        if (outcome === "sent") showToast("Sent 6-gate audit request to thread ✓", "success");
+        if (outcome === "sent") {
+          setFeedbackBanner(
+            "success",
+            "Audit Requested ✓",
+            "Asked Gemini to run the 6-Gate Feature Builder Audit",
+            "Gemini is evaluating G1–G6 and will refresh this view once all gates are verified.",
+            true
+          );
+          showToast("Sent 6-gate audit request to thread ✓", "success");
+        }
         return outcome === "sent" || outcome === "deduped";
       },
       { cooldownMs: 15_000, sendsPrompt: true }
@@ -1718,7 +2047,16 @@ function bindEvents(): void {
           `Start **2. Optimizer** on **${p.project.projectName}** (${p.project.platformLabel}) with scope: **${sc}**. Execute **Phase 00A** (exhaustive read-only codebase study across all lenses) followed by **Phase 00B** (mandatory very deep external research on SOTA lossless optimizations, platform docs, and benchmarks via \`dd_campaign.py record-research\`), then publish evidence-backed targets via \`record-discovery\` to Builder Suite.`,
           "workflow-launch"
         );
-        if (outcome === "sent") showToast("Sent Optimizer deep research & discovery prompt to Antigravity thread ✓", "success");
+        if (outcome === "sent") {
+          setFeedbackBanner(
+            "success",
+            "Research Started ✓",
+            "Gemini is studying your codebase & running deep SOTA research",
+            "Phase 00A + 00B runs read-only with zero RL budget spent. Targets and citations will populate here automatically.",
+            true
+          );
+          showToast("Sent Optimizer deep research & discovery prompt to Antigravity thread ✓", "success");
+        }
         return outcome === "sent" || outcome === "deduped";
       },
       { cooldownMs: 15_000, sendsPrompt: true }
@@ -1727,6 +2065,12 @@ function bindEvents(): void {
   document.getElementById("btn-opt-select-all")?.addEventListener("click", () => {
     const items: any[] = uiState.payload?.optimizer?.discovery?.items || [];
     uiState.opt.selectedTargetIds = new Set(items.map((i) => i.id));
+    setFeedbackBanner(
+      "success",
+      "Targets Selected ✓",
+      `Selected all ${items.length} optimization target${items.length === 1 ? "" : "s"}`,
+      "No weekly budget spent yet. Next: click 'Run Baselines & Forecast ROI →' to measure untouched baselines."
+    );
     render();
   });
   document.querySelectorAll<HTMLElement>("[data-opt-preset]").forEach((btn) => {
@@ -1735,6 +2079,12 @@ function bindEvents(): void {
       const option = (uiState.payload?.optimizer?.discovery?.options || []).find((o: any) => o.id === optId);
       if (option?.includes_items) {
         uiState.opt.selectedTargetIds = new Set(option.includes_items);
+        setFeedbackBanner(
+          "success",
+          "Target Preset Selected ✓",
+          `Applied ${option.label || optId} (${option.includes_items.length} target${option.includes_items.length === 1 ? "" : "s"})`,
+          "No weekly budget spent yet. Next: click 'Run Baselines & Forecast ROI →' to measure untouched baselines."
+        );
         render();
       }
     });
@@ -1743,7 +2093,15 @@ function bindEvents(): void {
     const recs = (uiState.payload?.optimizer?.goals?.project_forecasts || [])
       .filter((f: any) => f.recommended)
       .map((f: any) => f.id);
-    if (recs.length) uiState.opt.selectedTargetIds = new Set(recs);
+    if (recs.length) {
+      uiState.opt.selectedTargetIds = new Set(recs);
+      setFeedbackBanner(
+        "success",
+        "Filtered to High-ROI ✓",
+        `Kept ${recs.length} recommended high-ROI target${recs.length === 1 ? "" : "s"} (skipped low-ROI items)`,
+        "Next: choose Modest or Ambitious goal below, then click 'Confirm Budget & Launch Optimizer →'."
+      );
+    }
     render();
   });
   document.querySelectorAll<HTMLInputElement>("[data-opt-target]").forEach((chk) => {
@@ -1751,6 +2109,15 @@ function bindEvents(): void {
       const id = chk.dataset.optTarget || "";
       if (chk.checked) uiState.opt.selectedTargetIds.add(id);
       else uiState.opt.selectedTargetIds.delete(id);
+      const count = uiState.opt.selectedTargetIds.size;
+      setFeedbackBanner(
+        "success",
+        "Selection Updated ✓",
+        `${count} optimization target${count === 1 ? "" : "s"} currently checked`,
+        uiState.opt.view === "targets"
+          ? "Next: click 'Run Baselines & Forecast ROI →' to measure untouched baselines first."
+          : "Cumulative quota estimate updated in the table footer. Click 'Confirm Budget & Launch Optimizer →' when ready."
+      );
       render();
     });
   });
@@ -1763,6 +2130,13 @@ function bindEvents(): void {
         uiState.opt.targetHours[f.id] = choice === "modest" ? Number(f.modest_hours || 1.0) : Number(f.ambitious_hours || 2.25);
         if (f.fleet_size) uiState.opt.targetFleet[f.id] = Number(f.fleet_size);
       }
+      const t = computeOptTotals(uiState.payload?.optimizer, uiState.opt);
+      setFeedbackBanner(
+        "success",
+        "Goal Selected ✓",
+        `Selected ${choice === "modest" ? "Modest Goal (High Confidence)" : "Ambitious Goal (L3–L4 Stretch)"} · ${t.hours}h (~${t.u5}% U5x)`,
+        "Budget & worker counts adjusted automatically. Next: click 'Confirm Budget & Launch Optimizer →' below."
+      );
       render();
       try {
         await callServer("opt_select_goal", { choice });
@@ -1773,6 +2147,13 @@ function bindEvents(): void {
   });
   document.getElementById("chk-opt-assembly")?.addEventListener("change", (e) => {
     uiState.opt.assemblyEnabled = (e.target as HTMLInputElement).checked;
+    const t = computeOptTotals(uiState.payload?.optimizer, uiState.opt);
+    setFeedbackBanner(
+      "success",
+      "Assembly Pass Updated ✓",
+      `Optional formal-proof Assembly pass is now ${uiState.opt.assemblyEnabled ? "ON" : "OFF"} (total ${t.hours}h · ~${t.u5}% U5x)`,
+      "Next: click 'Confirm Budget & Launch Optimizer →' when your target scope and budget look right."
+    );
     render();
   });
   document.querySelectorAll<HTMLInputElement>("[data-opt-hours]").forEach((el) => {
@@ -1820,7 +2201,16 @@ function bindEvents(): void {
           const outcome = await sendThreadMessage(
             `[Optimizer Stage 1 Confirmed] Run untouched baseline benchmarks & ROI forecasts on: ${selected.map((s) => s.title || s.id).join(", ")}.`
           );
-          if (outcome === "sent") showToast("Sent untouched baseline benchmark request to thread ✓", "success");
+          if (outcome === "sent") {
+            setFeedbackBanner(
+              "success",
+              "Baselines Started ✓",
+              `Gemini is benchmarking ${selected.length} untouched target${selected.length === 1 ? "" : "s"} now`,
+              "Zero RL budget spent yet. ROI forecasts and Modest vs. Ambitious goals will populate here automatically.",
+              true
+            );
+            showToast("Sent untouched baseline benchmark request to thread ✓", "success");
+          }
           return outcome === "sent" || outcome === "deduped";
         } catch (err) {
           showToast(err instanceof Error ? err.message : String(err), "error");
@@ -1869,7 +2259,16 @@ function bindEvents(): void {
           const outcome = await sendThreadMessage(
             `[Optimizer Budget Confirmed] Launch Gemini 4 Neon lossless RL optimization (${selected.length} target(s) · ${t.hours}h · goal=${uiState.opt.selectedGoal} · assembly=${uiState.opt.assemblyEnabled ? "ON" : "OFF"}).`
           );
-          if (outcome === "sent") showToast("Sent Optimizer launch confirmation to thread ✓", "success");
+          if (outcome === "sent") {
+            setFeedbackBanner(
+              "success",
+              "Optimizer Launched ✓",
+              `Budget confirmed (${t.hours}h · ${uiState.opt.selectedGoal}) — Gemini 4 Neon is optimizing now`,
+              "Nothing needed right now. Live benchmark trajectory and lossless verified wins will appear automatically.",
+              true
+            );
+            showToast("Sent Optimizer launch confirmation to thread ✓", "success");
+          }
           return outcome === "sent" || outcome === "deduped";
         } catch (err) {
           showToast(err instanceof Error ? err.message : String(err), "error");
@@ -1897,7 +2296,15 @@ function bindEvents(): void {
           const res = await callServer("opt_post_steering", { author: "user", note });
           if (res) syncDraftsFromPayload(res, false);
           const outcome = await sendThreadMessage(`[Optimizer Steering] ${note}`);
-          if (outcome === "sent") showToast("Sent steering note to Optimizer & thread ✓", "success");
+          if (outcome === "sent") {
+            setFeedbackBanner(
+              "success",
+              "Steering Sent ✓",
+              "Sent your steering note to the Optimizer fleet & chat thread",
+              "Gemini logged your directive to MEMORY.md and will apply it on the next optimization iteration."
+            );
+            showToast("Sent steering note to Optimizer & thread ✓", "success");
+          }
           return true;
         } catch (err) {
           uiState.opt.steeringDraft = note;
@@ -1956,7 +2363,16 @@ function bindEvents(): void {
           `Start **3. Error Checker** on **${p.project.projectName}** (${p.project.platformLabel}) — Scope: **${sc}**, Mode: **${p.workflow.errorCheckerMode}**. Stream live progress via \`bs_update_progress\` and update Builder Suite live.`,
           "workflow-launch"
         );
-        if (outcome === "sent") showToast("Sent Error Checker prompt to Antigravity thread ✓", "success");
+        if (outcome === "sent") {
+          setFeedbackBanner(
+            "success",
+            "Error Checker Started ✓",
+            `Gemini is running 3. Error Checker (${sc}) now`,
+            "Nothing needed right now. Live findings, fix plans, and verified patches will stream into this panel automatically.",
+            true
+          );
+          showToast("Sent Error Checker prompt to Antigravity thread ✓", "success");
+        }
         return outcome === "sent" || outcome === "deduped";
       },
       { cooldownMs: 15_000, sendsPrompt: true }
@@ -2020,6 +2436,12 @@ function bindEvents(): void {
           { parse: (v: any) => v }
         )) as any;
         if (!res?.isError) {
+          setFeedbackBanner(
+            "success",
+            "Opened File ✓",
+            `Opened ${filePath.split(/[\\/]/).pop() || filePath} in Antigravity`,
+            "Check the file viewer pane to inspect the full patch diff or visual QA report."
+          );
           showToast("Opened file in Antigravity pane ✓", "success");
           return;
         }
@@ -2035,6 +2457,65 @@ function bindEvents(): void {
     });
   });
 
+  const handleEcFixAll = () =>
+    runGuardedAction(
+      "ec-fix-all",
+      async () => {
+        const p = uiState.payload!;
+        const openBugs: any[] = p.errorChecker?.humanSummary?.openRealIssues || [];
+        const listText = openBugs
+          .map((b, i) => `${i + 1}. ${b.cause} — ${b.title}`)
+          .join("\n");
+        const prompt = `Proceed with fixing all ${openBugs.length} open bug(s) in **3. Error Checker** on **${p.project.projectName}** (${p.project.platformLabel}) following the planned fix steps:\n${listText}\nVerify each fix live, run blind independent verification, and update Builder Suite live with plain-English status.`;
+        const outcome = await sendThreadMessage(prompt);
+        if (outcome === "sent") {
+          setFeedbackBanner(
+            "success",
+            "Fix Request Sent ✓",
+            `Asked Gemini to fix & blind-verify all ${openBugs.length} bug${openBugs.length === 1 ? "" : "s"}`,
+            "Gemini is applying surgical patches and running independent blind verification now. This screen updates automatically.",
+            true
+          );
+          showToast(`Sent fix request for ${openBugs.length} bug(s) to thread ✓`, "success");
+        }
+        return outcome === "sent" || outcome === "deduped";
+      },
+      { cooldownMs: 15_000, sendsPrompt: true }
+    );
+
+  document.getElementById("btn-ec-fix-all")?.addEventListener("click", handleEcFixAll);
+  document.querySelectorAll<HTMLElement>("[data-ec-fix-all]").forEach((btn) => {
+    btn.addEventListener("click", handleEcFixAll);
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-ec-fix-cause]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const cause = btn.dataset.ecFixCause || "";
+      const title = btn.dataset.ecFixTitle || cause;
+      if (!cause) return;
+      return runGuardedAction(
+        `ec-fix:${cause}`,
+        async () => {
+          const p = uiState.payload!;
+          const prompt = `Fix **${cause}** (${title}) in **3. Error Checker** on **${p.project.projectName}**, verify the fix live with blind verification, and update Builder Suite live.`;
+          const outcome = await sendThreadMessage(prompt);
+          if (outcome === "sent") {
+            setFeedbackBanner(
+              "success",
+              "Fix Request Sent ✓",
+              `Asked Gemini to fix ${cause} (${title})`,
+              "Gemini is implementing the fix and running live + blind verification now. Updates will appear automatically.",
+              true
+            );
+            showToast(`Sent fix request for ${cause} to thread ✓`, "success");
+          }
+          return outcome === "sent" || outcome === "deduped";
+        },
+        { cooldownMs: 15_000, sendsPrompt: true }
+      );
+    });
+  });
+
   document.getElementById("btn-ec-ask-continue")?.addEventListener("click", () =>
     runGuardedAction(
       "ec-ask-continue",
@@ -2045,7 +2526,16 @@ function bindEvents(): void {
           ? `Review the current **3. Error Checker** status on **${p.project.projectName}**, summarize any remaining decisions or commit steps, or run a fresh verification check if ready.`
           : `Continue **3. Error Checker** on **${p.project.projectName}** (${p.project.platformLabel}) and update Builder Suite live with plain-English progress and next steps.`;
         const outcome = await sendThreadMessage(prompt);
-        if (outcome === "sent") showToast("Sent request to Antigravity thread ✓", "success");
+        if (outcome === "sent") {
+          setFeedbackBanner(
+            "success",
+            "Sent to Gemini ✓",
+            hs?.truthfulStatus?.isDone ? "Asked Gemini to review / run a fresh verification check" : "Asked Gemini to continue Error Checker QA",
+            "Gemini received your instruction and is working now. This panel will refresh automatically.",
+            true
+          );
+          showToast("Sent request to Antigravity thread ✓", "success");
+        }
         return outcome === "sent" || outcome === "deduped";
       },
       { cooldownMs: 15_000, sendsPrompt: true }
@@ -2056,13 +2546,23 @@ function bindEvents(): void {
     btn.addEventListener("click", () => {
       const prompt = btn.dataset.ecDecisionPrompt || "";
       const key = btn.dataset.ecDecisionKey || `ec-dec:${prompt.slice(0, 40)}`;
+      const choiceLabel = btn.textContent?.trim() || "your decision";
       if (!prompt) return;
       return runGuardedAction(
         key,
         async () => {
           if (uiState.canMessage) {
             const outcome = await sendThreadMessage(prompt);
-            if (outcome === "sent") showToast("Sent your decision to Antigravity thread ✓", "success");
+            if (outcome === "sent") {
+              setFeedbackBanner(
+                "success",
+                "Decision Sent ✓",
+                `Sent your choice: "${choiceLabel}"`,
+                "Gemini received your ruling and is applying it now. This screen will update automatically once verified.",
+                true
+              );
+              showToast("Sent your decision to Antigravity thread ✓", "success");
+            }
             return outcome === "sent" || outcome === "deduped";
           }
           try {
@@ -2088,7 +2588,16 @@ function bindEvents(): void {
         async () => {
           if (uiState.canMessage) {
             const outcome = await sendThreadMessage(`[Error Checker Owner Ruling] Please apply this ruling: \`${cmd}\``);
-            if (outcome === "sent") showToast("Sent ruling directly into conversation thread ✓", "success");
+            if (outcome === "sent") {
+              setFeedbackBanner(
+                "success",
+                "Ruling Sent ✓",
+                "Sent your Error Checker ruling directly to Gemini",
+                "Gemini is applying your ruling and updating the ledger now.",
+                true
+              );
+              showToast("Sent ruling directly into conversation thread ✓", "success");
+            }
             return outcome === "sent" || outcome === "deduped";
           }
           try {

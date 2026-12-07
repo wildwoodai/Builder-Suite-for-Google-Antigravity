@@ -432,17 +432,25 @@ export class BuilderSuiteManager {
   /**
    * Auto-detect project from explicit inputs OR attached MCP workspace roots.
    */
-  async detectProject({ folderPath, githubUrl, attachedRoots = [], preserveConfirmed = false } = {}) {
+  async detectProject({
+    folderPath,
+    githubUrl,
+    attachedRoots = [],
+    preserveConfirmed = true,
+    autoConfirm = false,
+  } = {}) {
     const existing = this.readProjectState();
 
     // Explicit folder override
     if (folderPath && String(folderPath).trim()) {
       const info = inspectLocalFolder(folderPath);
-      const sameProject = existing.localPath && path.resolve(existing.localPath) === path.resolve(info.localPath);
+      const sameProject = Boolean(existing.localPath && path.resolve(existing.localPath) === path.resolve(info.localPath));
+      const nextConfirmed = Boolean(autoConfirm || (sameProject && preserveConfirmed && existing.confirmed));
       return this.saveProjectState(
         {
           ...info,
-          confirmed: preserveConfirmed && sameProject ? existing.confirmed : false,
+          confirmed: nextConfirmed,
+          confirmedAt: nextConfirmed ? existing.confirmedAt || utcNow() : null,
         },
         { addToRecent: true }
       );
@@ -451,14 +459,17 @@ export class BuilderSuiteManager {
     // Explicit GitHub URL override
     if (githubUrl && String(githubUrl).trim()) {
       const info = await inspectGitHubRepo(githubUrl, attachedRoots);
-      const sameProject =
+      const sameProject = Boolean(
         existing.githubSlug &&
-        info.githubSlug &&
-        existing.githubSlug.toLowerCase() === info.githubSlug.toLowerCase();
+          info.githubSlug &&
+          existing.githubSlug.toLowerCase() === info.githubSlug.toLowerCase()
+      );
+      const nextConfirmed = Boolean(autoConfirm || (sameProject && preserveConfirmed && existing.confirmed));
       return this.saveProjectState(
         {
           ...info,
-          confirmed: preserveConfirmed && sameProject ? existing.confirmed : false,
+          confirmed: nextConfirmed,
+          confirmedAt: nextConfirmed ? existing.confirmedAt || utcNow() : null,
         },
         { addToRecent: true }
       );
@@ -473,17 +484,26 @@ export class BuilderSuiteManager {
         return existing;
       }
       const info = inspectLocalFolder(primaryRoot);
-      const sameProject = existing.localPath && path.resolve(existing.localPath) === path.resolve(info.localPath);
+      const sameProject = Boolean(existing.localPath && path.resolve(existing.localPath) === path.resolve(info.localPath));
+      const nextConfirmed = Boolean(autoConfirm || (sameProject && existing.confirmed));
       return this.saveProjectState(
         {
           ...info,
-          confirmed: sameProject ? existing.confirmed : false,
+          confirmed: nextConfirmed,
+          confirmedAt: nextConfirmed ? existing.confirmedAt || utcNow() : null,
         },
         { addToRecent: true }
       );
     }
 
-    // No roots attached and no explicit path — return existing (if any) or clean undetected state
+    // No roots attached and no explicit path — preserve existing (or auto-confirm if detected and jumping into active tool)
+    if (autoConfirm && existing.detected && !existing.confirmed && (existing.localPath || existing.githubUrl)) {
+      return this.saveProjectState({
+        ...existing,
+        confirmed: true,
+        confirmedAt: existing.confirmedAt || utcNow(),
+      });
+    }
     return existing;
   }
 
@@ -1393,11 +1413,83 @@ export class BuilderSuiteManager {
 
     const fixedMap = new Map();
     const parkedMap = new Map();
+    const metaByCause = new Map();
     let latestLoopExit = null;
     let totalEntries = 0;
     let latestReviewHtml = null;
     let latestCombinedPatch = null;
+    let latestFallbackPatch = null;
     let latestPatchesDir = null;
+
+    const mergeCauseMeta = (cause, patch) => {
+      if (!cause) return;
+      const prev = metaByCause.get(cause) || {
+        cause,
+        title: "",
+        pillar: "",
+        rank: 2,
+        pmStatus: "open",
+        whatIsBroken: "",
+        expectedBehavior: "",
+        rootCause: "",
+        planSteps: [],
+        targetFiles: [],
+        aroundChecks: [],
+        evidenceCount: 0,
+      };
+      metaByCause.set(cause, {
+        ...prev,
+        title: patch.title || prev.title,
+        pillar: patch.pillar || prev.pillar,
+        rank: patch.rank ?? prev.rank,
+        pmStatus: patch.pmStatus || prev.pmStatus,
+        whatIsBroken: patch.whatIsBroken || prev.whatIsBroken,
+        expectedBehavior: patch.expectedBehavior || prev.expectedBehavior,
+        rootCause: patch.rootCause || prev.rootCause,
+        planSteps: Array.isArray(patch.planSteps) && patch.planSteps.length > 0 ? patch.planSteps : prev.planSteps,
+        targetFiles: Array.isArray(patch.targetFiles) && patch.targetFiles.length > 0 ? patch.targetFiles : prev.targetFiles,
+        aroundChecks: Array.isArray(patch.aroundChecks) && patch.aroundChecks.length > 0 ? patch.aroundChecks : prev.aroundChecks,
+        evidenceCount: Math.max(prev.evidenceCount || 0, patch.evidenceCount || 0),
+      });
+    };
+
+    const normalizePlanSteps = (rawSteps) => {
+      if (!Array.isArray(rawSteps)) return [];
+      return rawSteps
+        .map((st, idx) => {
+          if (typeof st === "string") {
+            const clean = st.trim();
+            return clean ? { id: `S${idx + 1}`, text: clean.replace(/^S\d+\s*:\s*/i, ""), done: false } : null;
+          }
+          if (st && typeof st === "object") {
+            const text = String(st.text || st.step || st.summary || "").trim();
+            return text
+              ? { id: String(st.id || `S${idx + 1}`), text: text.replace(/^S\d+\s*:\s*/i, ""), done: Boolean(st.done) }
+              : null;
+          }
+          return null;
+        })
+        .filter(Boolean);
+    };
+
+    // Seed rich metadata from rawState.issues first
+    for (const iss of rawState?.issues || []) {
+      const f0 = Array.isArray(iss.findings) && iss.findings.length > 0 ? iss.findings[0] : null;
+      const fp = iss.fix_plan && typeof iss.fix_plan === "object" ? iss.fix_plan : null;
+      mergeCauseMeta(String(iss.cause || "").trim(), {
+        title: String(iss.title || "").trim(),
+        pillar: String(iss.pillar || "").trim(),
+        rank: iss.rank ?? 2,
+        pmStatus: String(iss.pm_status || "open"),
+        whatIsBroken: String(f0?.actual || f0?.summary || "").trim(),
+        expectedBehavior: String(f0?.expected || "").trim(),
+        rootCause: String(fp?.root_cause || fp?.suspected_root_cause || "").trim(),
+        planSteps: normalizePlanSteps(fp?.steps),
+        targetFiles: Array.isArray(fp?.target_files) && fp.target_files.length ? fp.target_files : Array.isArray(fp?.files) ? fp.files : [],
+        aroundChecks: Array.isArray(fp?.around_checks) ? fp.around_checks : [],
+        evidenceCount: Array.isArray(iss.findings) ? iss.findings.length : 0,
+      });
+    }
 
     for (const rd of roundDirs) {
       const revPath = path.join(rd.dir, "review.html");
@@ -1409,9 +1501,11 @@ export class BuilderSuiteManager {
         try {
           const pfiles = fs.readdirSync(patchesDir).filter((f) => f.endsWith(".patch")).sort();
           for (const pf of pfiles) {
+            const full = path.join(patchesDir, pf);
             if (/^ALL[-_]/i.test(pf)) {
-              latestCombinedPatch = path.join(patchesDir, pf);
+              latestCombinedPatch = full;
             }
+            latestFallbackPatch = full;
           }
         } catch {
           // ignore
@@ -1436,7 +1530,23 @@ export class BuilderSuiteManager {
         }
         const type = entry?.type;
         const data = entry?.data || {};
-        if (type === "fix-attempt") {
+        if (type === "triage") {
+          const cause = String(data.cause || "").trim();
+          if (cause && data.title) {
+            mergeCauseMeta(cause, { title: String(data.title).trim() });
+          }
+        } else if (type === "fix-plan") {
+          const cause = String(data.cause || "").trim();
+          if (cause) {
+            mergeCauseMeta(cause, {
+              title: data.title ? String(data.title).trim() : "",
+              rootCause: String(data.root_cause || data.suspected_root_cause || "").trim(),
+              planSteps: normalizePlanSteps(data.steps),
+              targetFiles: Array.isArray(data.target_files) ? data.target_files : Array.isArray(data.files) ? data.files : [],
+              aroundChecks: Array.isArray(data.around_checks) ? data.around_checks : [],
+            });
+          }
+        } else if (type === "fix-attempt") {
           const cause = String(data.cause || "").trim();
           if (!cause) continue;
           const accepted =
@@ -1446,12 +1556,15 @@ export class BuilderSuiteManager {
             data.blind_review === "accept";
           if (accepted) {
             const prev = fixedMap.get(cause) || {};
+            const meta = metaByCause.get(cause);
+            const patchPath = data.patch ? path.resolve(rd.dir, String(data.patch)) : prev.patchPath || "";
+            if (patchPath && isFile(patchPath)) latestFallbackPatch = patchPath;
             fixedMap.set(cause, {
               cause,
-              humanTitle: humanizeCause(cause),
+              humanTitle: meta?.title || prev.humanTitle || humanizeCause(cause),
               summary: data.summary || data.note || data.reason || prev.summary || "",
               patchFile: data.patch ? path.basename(String(data.patch)) : prev.patchFile || "",
-              patchPath: data.patch ? path.resolve(rd.dir, String(data.patch)) : prev.patchPath || "",
+              patchPath,
               attempt: data.attempt || prev.attempt || 1,
               round: rd.round,
               blindAccepted: data.blind_review === "ACCEPT" || data.blind_review === "accept" || Boolean(prev.blindAccepted),
@@ -1465,9 +1578,10 @@ export class BuilderSuiteManager {
           if (!cause) continue;
           if (data.post_fix_verdict === "working" || data.post_fix_verdict === "pass") {
             const prev = fixedMap.get(cause) || {};
+            const meta = metaByCause.get(cause);
             fixedMap.set(cause, {
               cause,
-              humanTitle: humanizeCause(cause),
+              humanTitle: meta?.title || prev.humanTitle || humanizeCause(cause),
               summary: data.summary || prev.summary || (data.check_id ? `Live-verified fix on ${data.check_id}` : ""),
               patchFile: prev.patchFile || "",
               patchPath: prev.patchPath || "",
@@ -1482,9 +1596,10 @@ export class BuilderSuiteManager {
         } else if (type === "fix-parked") {
           const cause = String(data.cause || "").trim();
           if (!cause) continue;
+          const meta = metaByCause.get(cause);
           parkedMap.set(cause, {
             cause,
-            humanTitle: humanizeCause(cause),
+            humanTitle: meta?.title || humanizeCause(cause),
             reasonCode: String(data.reason_code || "NEEDS_DECISION"),
             summary: String(data.summary || data.reason || "Needs your decision before changing locked test/spec."),
             round: rd.round,
@@ -1695,11 +1810,13 @@ export class BuilderSuiteManager {
       });
       if (matchesFixed) continue;
 
+      const meta = metaByCause.get(iss.cause) || {};
+      const hasExplicitFixPlan = Boolean((meta.planSteps && meta.planSteps.length > 0) || meta.rootCause);
       const ruleMatch = titleStr.match(/^(R-[a-z0-9_-]+)\s+on\s+([^:]+):\s*(.*)$/i);
-      if (iss.pillar === "ui-adherence" && (ruleMatch || (iss.rank ?? 3) >= 3)) {
-        const ruleId = ruleMatch ? ruleMatch[1] : "ui-style-check";
-        const screen = ruleMatch ? ruleMatch[2].trim() : "UI screen";
-        const detail = ruleMatch ? ruleMatch[3].trim() : titleStr;
+      if (iss.pillar === "ui-adherence" && ruleMatch && !hasExplicitFixPlan) {
+        const ruleId = ruleMatch[1];
+        const screen = ruleMatch[2].trim();
+        const detail = ruleMatch[3].trim();
         const grp = lintGroupMap.get(ruleId) || {
           ruleId,
           humanName: humanizeRule(ruleId),
@@ -1713,69 +1830,179 @@ export class BuilderSuiteManager {
       } else {
         openRealIssues.push({
           cause: iss.cause,
-          title: iss.title || humanizeCause(iss.cause),
-          pillar: iss.pillar || "features",
-          rank: iss.rank ?? 2,
-          pmStatus: iss.pm_status || "open",
+          title: meta.title || iss.title || humanizeCause(iss.cause),
+          pillar: iss.pillar || meta.pillar || "features",
+          rank: iss.rank ?? meta.rank ?? 2,
+          pmStatus: iss.pm_status || meta.pmStatus || "open",
+          whatIsBroken: meta.whatIsBroken || "",
+          expectedBehavior: meta.expectedBehavior || "",
+          rootCause: meta.rootCause || "",
+          planSteps: meta.planSteps || [],
+          targetFiles: meta.targetFiles || [],
+          aroundChecks: meta.aroundChecks || [],
+          evidenceCount: meta.evidenceCount || (Array.isArray(iss.findings) ? iss.findings.length : 0),
         });
       }
     }
 
-    const fixedClusters = [...fixedMap.values()];
+    openRealIssues.sort((a, b) => (a.rank ?? 2) - (b.rank ?? 2));
+
+    const isBareCauseCode = (str) => !str || /^(?:CAUSE[-_\s]*)?[A-Z]{0,3}[-_\s]?\d+$/i.test(String(str).trim());
+    const summarizeSentence = (text) => {
+      const clean = String(text || "")
+        .replace(/^\[[^\]]+\]\s*/, "")
+        .replace(/`([^`]+)`/g, "$1")
+        .replace(/\s+/g, " ")
+        .trim();
+      if (!clean) return "";
+      const firstSentence = clean.split(/(?<=[.!?])\s+/)[0] || clean;
+      if (firstSentence.length <= 96) return firstSentence.replace(/[.]+$/, "");
+      return `${firstSentence.slice(0, 93).replace(/\s+\S*$/, "")}…`;
+    };
+    const derivePlainTitle = (cause, meta, fallbackText = "") => {
+      if (meta?.title && !isBareCauseCode(meta.title)) return meta.title;
+      const fromBroken = summarizeSentence(meta?.whatIsBroken);
+      if (fromBroken && !isBareCauseCode(fromBroken)) return fromBroken;
+      const fromRoot = summarizeSentence(meta?.rootCause);
+      if (fromRoot && !isBareCauseCode(fromRoot)) return fromRoot;
+      const fromPlan = summarizeSentence(meta?.planSteps?.[0]?.text || meta?.planSteps?.[0]?.desc);
+      if (fromPlan && !isBareCauseCode(fromPlan)) return fromPlan;
+      const fromFallback = summarizeSentence(fallbackText);
+      if (fromFallback && !isBareCauseCode(fromFallback)) return fromFallback;
+      return humanizeCause(cause);
+    };
+
+    const verifierAgreed = String(rawState?.status?.verifier?.verdict || "").toLowerCase() === "agree";
+    const fixedClusters = [...fixedMap.values()].map((fx) => {
+      const meta = metaByCause.get(fx.cause) || {};
+      const resolvedTitle = derivePlainTitle(fx.cause, meta, fx.summary || fx.humanTitle);
+      const stepsDone = (meta.planSteps || []).map((st) => ({ ...st, done: true }));
+      return {
+        ...fx,
+        humanTitle: resolvedTitle,
+        whatIsBroken: meta.whatIsBroken || "",
+        rootCause: meta.rootCause || "",
+        planSteps: stepsDone,
+        targetFiles: meta.targetFiles || [],
+        blindAccepted: Boolean(fx.blindAccepted || verifierAgreed),
+      };
+    });
+    for (const ri of openRealIssues) {
+      if (isBareCauseCode(ri.title)) {
+        ri.title = derivePlainTitle(ri.cause, ri, ri.whatIsBroken || ri.rootCause);
+      }
+    }
     const styleLintGroups = [...lintGroupMap.values()].sort((a, b) => b.count - a.count);
     const totalStyleLintNotices = styleLintGroups.reduce((s, g) => s + g.count, 0);
 
     // Determine TRUTHFUL overall status (scoped strictly to target.project so another thread NEVER bleeds onto this project!)
     const exitCode = latestLoopExit?.exit || rawState?.status?.exit_status || null;
-    const isDone = Boolean(latestLoopExit || exitCode === "NEEDS_YOU" || exitCode === "PASS" || exitCode === "CLEAN" || exitCode === "ESCAPED");
     const act = this.readActivity(target.project);
+    const lastCompleted = this.readLastCompletedActivity(target.project);
+    const agentNote = this.readAgentNote(target.project);
+    const lastDoneForEc = Boolean(lastCompleted && lastCompleted.tool === "error-checker");
     const isActivelyRunning = Boolean(
       act?.active &&
         act.tool === "error-checker" &&
-        (!latestLoopExit?.ts || Date.parse(act.updatedAt || act.startedAt || "") > Date.parse(latestLoopExit.ts))
+        (!latestLoopExit?.ts || Date.parse(act.updatedAt || act.startedAt || "") > Date.parse(latestLoopExit.ts)) &&
+        (!lastCompleted?.completedAt || Date.parse(act.updatedAt || act.startedAt || "") >= Date.parse(lastCompleted.completedAt))
     );
+    const finishedCleanBySignals = Boolean(
+      !isActivelyRunning &&
+        openRealIssues.length === 0 &&
+        decisionsNeeded.length === 0 &&
+        (exitCode === "PASS" || exitCode === "CLEAN" || (verifierAgreed && (lastDoneForEc || fixedClusters.length > 0)))
+    );
+    const isDone = Boolean(
+      finishedCleanBySignals ||
+        latestLoopExit ||
+        exitCode === "NEEDS_YOU" ||
+        exitCode === "PASS" ||
+        exitCode === "CLEAN" ||
+        exitCode === "ESCAPED" ||
+        (lastDoneForEc && !isActivelyRunning)
+    );
+    const isDraftMode = Boolean(rawState?.meta?.draft);
 
     let truthfulStatus;
     if (isActivelyRunning) {
       truthfulStatus = {
         state: "running",
-        badgeText: `Running Now · ${act.percent ?? 15}%`,
+        badgeText: `Gemini Is Working · ${act.percent ?? 15}%`,
         tone: "royal",
-        headline: act.title || act.step || "Error Checker is running…",
-        subtext: act.detail || act.step || "Checking your app and streaming live evidence.",
+        headline:
+          openRealIssues.length > 0
+            ? `Gemini Is Fixing ${openRealIssues.length} Bug${openRealIssues.length === 1 ? "" : "s"} (Round ${rawState?.status?.round ?? 0})`
+            : act.title || act.step || "Error Checker is running…",
+        subtext: act.detail || act.step || "Checking your app, applying fixes, and streaming live verification evidence.",
+        userActionTitle: "Nothing needed from you right now",
+        userActionText:
+          openRealIssues.length > 0
+            ? `Gemini is actively working through the ${openRealIssues.length} bug${openRealIssues.length === 1 ? "" : "s"} listed below and will verify every fix automatically. This screen updates live when finished or if your input is needed.`
+            : "Gemini is actively running verification checks on your app. This panel will update automatically once findings or fixes are ready.",
         isDone: false,
         percentDisplay: act.percent ?? 15,
       };
-    } else if (exitCode === "PASS" || exitCode === "CLEAN") {
+    } else if (finishedCleanBySignals) {
       truthfulStatus = {
         state: "completed_clean",
-        badgeText: "Finished · All Checks Passed ✓",
+        badgeText: verifierAgreed ? "Complete · Blind Checker Agreed ✓" : "Finished · All Checks Passed ✓",
         tone: "success",
         headline:
           fixedClusters.length > 0
-            ? `All Done — ${fixedClusters.length} Fix${fixedClusters.length === 1 ? "" : "es"} Verified Clean`
-            : "All Done — Zero Blocking Issues Found",
-        subtext: latestLoopExit?.reason || "Every verification check and blind audit passed.",
+            ? `All Done — ${fixedClusters.length} Bug${fixedClusters.length === 1 ? "" : "s"} Fixed & Independently Verified ✓`
+            : "All Done — Zero Blocking Bugs Found ✓",
+        subtext:
+          agentNote?.note ||
+          lastCompleted?.detail ||
+          latestLoopExit?.reason ||
+          "Every verification check and independent blind audit passed with zero regressions.",
+        userActionTitle: fixedClusters.length > 0 ? "Ready for your review & terminal commit" : "No fixes needed — ready to ship",
+        userActionText:
+          fixedClusters.length > 0
+            ? "All verified fixes are applied cleanly to your working tree (Builder Suite never commits automatically). Review what Gemini fixed below, inspect the patch diff if you'd like, and commit in your terminal when ready."
+            : "All automated checks and blind verification passed cleanly. You're good to go.",
         isDone: true,
         percentDisplay: 100,
       };
-    } else if (exitCode === "NEEDS_YOU" || decisionsNeeded.length > 0) {
+    } else if (decisionsNeeded.length > 0 || exitCode === "NEEDS_YOU") {
       truthfulStatus = {
         state: "completed_needs_you",
-        badgeText: "Finished · Your Review Needed",
+        badgeText: decisionsNeeded.length > 0 ? `Action Needed · ${decisionsNeeded.length} Decision${decisionsNeeded.length === 1 ? "" : "s"}` : "Finished · Your Review Needed",
         tone: "warning",
         headline:
           fixedClusters.length > 0 && decisionsNeeded.length > 0
             ? `Run Complete — ${fixedClusters.length} Fix${fixedClusters.length === 1 ? "" : "es"} Verified · ${decisionsNeeded.length} Decision${decisionsNeeded.length === 1 ? "" : "s"} Waiting on You`
             : decisionsNeeded.length > 0
-              ? `Run Complete — ${decisionsNeeded.length} Decision${decisionsNeeded.length === 1 ? "" : "s"} Waiting on You`
+              ? `Action Needed — ${decisionsNeeded.length} Decision${decisionsNeeded.length === 1 ? "" : "s"} Waiting on You`
               : "Run Complete — Ready for Your Review & Sign-Off",
         subtext:
           latestLoopExit?.reason ||
-          rawState?.status?.honest_summary ||
+          agentNote?.note ||
+          lastCompleted?.detail ||
           "Automated checks finished. Review the items below and pick your next step.",
+        userActionTitle: decisionsNeeded.length > 0 ? "Choose an option on each decision card below" : "Review the report below and commit when ready",
+        userActionText:
+          decisionsNeeded.length > 0
+            ? "Gemini paused before touching locked tests or ambiguous specs. One click on your preferred option sends your choice straight to Gemini to wrap up."
+            : "Review the verified fixes below or ask Gemini to run a final check.",
         isDone: true,
         percentDisplay: 100,
+      };
+    } else if (openRealIssues.length > 0) {
+      truthfulStatus = {
+        state: "needs_fixes",
+        badgeText: `Report Ready · ${openRealIssues.length} Bug${openRealIssues.length === 1 ? "" : "s"} Need Fixing`,
+        tone: "warning",
+        headline: `Found ${openRealIssues.length} Bug${openRealIssues.length === 1 ? "" : "s"} to Fix — Review Gemini's Plan Below`,
+        subtext:
+          agentNote?.note ||
+          `Error Checker identified ${openRealIssues.length} real defect${openRealIssues.length === 1 ? "" : "s"} in Round ${rawState?.status?.round ?? 0}. Review what's broken and what Gemini plans to do below.`,
+        userActionTitle: `Review the fix plan below & click "Fix All ${openRealIssues.length} Bugs Now →"`,
+        userActionText:
+          "Each card below explains what is broken and the exact steps Gemini will take to fix and verify it. Click 'Fix All Bugs Now →' (or fix an individual bug) to proceed.",
+        isDone: false,
+        percentDisplay: null,
       };
     } else {
       truthfulStatus = {
@@ -1786,7 +2013,9 @@ export class BuilderSuiteManager {
           fixedClusters.length > 0
             ? `${fixedClusters.length} Fix${fixedClusters.length === 1 ? "" : "es"} Verified So Far (Round ${rawState?.status?.round ?? 0})`
             : `QA Sweep Recorded (Round ${rawState?.status?.round ?? 0})`,
-        subtext: rawState?.status?.honest_summary || "Review the findings below or ask Gemini to continue the QA loop.",
+        subtext: agentNote?.note || lastCompleted?.detail || "Review the findings below or ask Gemini to continue the QA loop.",
+        userActionTitle: "Review findings or resume QA in thread",
+        userActionText: "Click 'Ask Gemini to Continue QA →' above to finish remaining checks and blind verification.",
         isDone: false,
         percentDisplay: null,
       };
@@ -1794,22 +2023,43 @@ export class BuilderSuiteManager {
 
     // Build clear plain-English "What You Should Do Next" steps
     const recommendedNextSteps = [];
-    if (decisionsNeeded.length > 0) {
+    if (isActivelyRunning) {
       recommendedNextSteps.push(
-        `Choose an option on each of the ${decisionsNeeded.length} decision card${decisionsNeeded.length === 1 ? "" : "s"} above so Gemini knows whether to update locked test expectations or keep the original spec.`
+        "Sit tight — Gemini is actively implementing fixes and running live verification checks right now. You do not need to click anything."
       );
-    }
-    if (fixedClusters.length > 0) {
-      recommendedNextSteps.push(
-        `Review the ${fixedClusters.length} verified fix${fixedClusters.length === 1 ? "" : "es"} already applied to your working tree${latestReviewHtml ? " (or open the full visual HTML report)" : ""}.`
-      );
-    }
-    if (isDone) {
-      recommendedNextSteps.push(
-        "When you're happy with the changes, commit them in your terminal using your configured git/signing setup (Builder Suite never runs autonomous git commits)."
-      );
-    } else if (!isActivelyRunning) {
-      recommendedNextSteps.push("Ask Gemini in your chat thread to continue or finish the remaining verification checks.");
+      if (openRealIssues.length > 0) {
+        recommendedNextSteps.push(
+          `While it runs, you can read Gemini's step-by-step repair plan for each of the ${openRealIssues.length} bug${openRealIssues.length === 1 ? "" : "s"} below.`
+        );
+      }
+    } else {
+      if (decisionsNeeded.length > 0) {
+        recommendedNextSteps.push(
+          `Choose an option on each of the ${decisionsNeeded.length} decision card${decisionsNeeded.length === 1 ? "" : "s"} above so Gemini knows whether to update locked test expectations or keep the original spec.`
+        );
+      }
+      if (openRealIssues.length > 0) {
+        recommendedNextSteps.push(
+          `Review the ${openRealIssues.length} bug${openRealIssues.length === 1 ? "" : "s"} and Gemini's planned fix steps below, then click "Fix All ${openRealIssues.length} Bugs Now →" to apply and verify them.`
+        );
+      }
+      if (fixedClusters.length > 0) {
+        recommendedNextSteps.push(
+          `Review the ${fixedClusters.length} verified fix${fixedClusters.length === 1 ? "" : "es"} applied to your working tree${latestCombinedPatch || latestFallbackPatch ? " (click 'View Patch Diff ↗' above to inspect exact code changes)" : ""}.`
+        );
+      }
+      if (isDone) {
+        recommendedNextSteps.push(
+          "When you're happy with the changes, commit them in your terminal using your configured git/signing setup (Builder Suite never runs autonomous git commits)."
+        );
+        if (isDraftMode) {
+          recommendedNextSteps.push(
+            "Optional: Committing the `.qa/master-qa-loop/` spec files alongside your fix locks the QA baseline so future runs graduate from DRAFT to locked release-gate status."
+          );
+        }
+      } else if (openRealIssues.length === 0) {
+        recommendedNextSteps.push("Ask Gemini in your chat thread to continue or finish the remaining verification checks.");
+      }
     }
 
     return {
@@ -1825,7 +2075,7 @@ export class BuilderSuiteManager {
       totalStyleLintNotices,
       recommendedNextSteps,
       reviewHtmlPath: latestReviewHtml,
-      combinedPatchPath: latestCombinedPatch,
+      combinedPatchPath: latestCombinedPatch || latestFallbackPatch,
     };
   }
 
@@ -2450,7 +2700,7 @@ export class BuilderSuiteManager {
   // ==========================================================================
   // 8. UNIFIED SUITE PAYLOAD (for open_builder_suite & bs_get_state)
   // ==========================================================================
-  buildUnifiedPayload({ attachedRoots = [], focusScreen = null, focusSubview = null, focusId = null } = {}) {
+  buildUnifiedPayload({ attachedRoots = [], focusScreen = null, focusSubview = null, focusId = null, ecOpts = {} } = {}) {
     const project = this.readProjectState();
     const workflow = this.readWorkflowState();
     const projectScope = project.localPath || project.githubSlug || project.projectName || null;
@@ -2459,7 +2709,7 @@ export class BuilderSuiteManager {
     const agentNote = this.readAgentNote(projectScope);
     const featureBuilder = this.fbBuildState();
     const optimizer = this.optBuildState();
-    const errorChecker = this.ecBuildState({}, attachedRoots);
+    const errorChecker = this.ecBuildState(ecOpts || {}, attachedRoots);
 
     // Truthfulness guard: if Error Checker has already recorded a loop-exit newer than a stale running activity, suppress the stale running banner!
     if (
