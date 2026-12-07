@@ -197,6 +197,9 @@ async function runGuardedAction(
 
 const uiState = {
   payload: null as SuitePayload | null,
+  pinnedProjectPath: "",
+  pinnedCampaignDir: "",
+  pinnedEcSession: "",
   screen: "setup-project" as TopScreen,
   chrome: "frost" as ChromeMode,
   refract: "low" as RefractMode,
@@ -275,12 +278,52 @@ const uiState = {
   } as EcUiState,
 };
 
-function syncDraftsFromPayload(payload: SuitePayload, forceScreen = false): void {
+let projectPinEpoch = 0;
+let receivedInitialToolResult = false;
+
+const PROJECT_SCOPED_TOOLS = new Set([
+  "bs_get_state",
+  "bs_confirm_workflow",
+  "bs_update_progress",
+  "fb_init_contract",
+  "fb_switch_contract",
+  "opt_select_goal",
+  "opt_post_steering",
+  "opt_save_benchmark_scope",
+  "opt_save_launch_plan",
+  "opt_switch_campaign",
+  "ec_get_state",
+  "ec_get_media",
+]);
+
+function syncDraftsFromPayload(payload: SuitePayload, forceScreen = false, pinProject = false): void {
   const prev = uiState.payload;
   uiState.payload = payload;
 
   const p = payload.project;
-  if (!prev || prev.project.localPath !== p.localPath || prev.project.githubUrl !== p.githubUrl) {
+  const nextScope = p.localPath || p.githubUrl || "";
+  const projectChanged = Boolean(
+    prev && ((prev.project.localPath || "") !== (p.localPath || "") || (prev.project.githubUrl || "") !== (p.githubUrl || ""))
+  );
+  if (nextScope && (pinProject || !uiState.pinnedProjectPath)) {
+    if (uiState.pinnedProjectPath && uiState.pinnedProjectPath !== nextScope) {
+      projectPinEpoch++;
+      uiState.pinnedCampaignDir = "";
+      uiState.pinnedEcSession = "";
+    }
+    uiState.pinnedProjectPath = nextScope;
+  } else if (projectChanged && nextScope) {
+    uiState.pinnedCampaignDir = "";
+    uiState.pinnedEcSession = "";
+  }
+  if (payload.optimizer?.has_campaign && payload.optimizer.campaign_dir) {
+    uiState.pinnedCampaignDir = payload.optimizer.campaign_dir;
+  }
+  if (payload.errorChecker?.hasSession && payload.errorChecker.activeTarget?.session) {
+    uiState.pinnedEcSession = payload.errorChecker.activeTarget.session;
+  }
+
+  if (!prev || projectChanged) {
     uiState.setup.folderInput = p.localPath || "";
     uiState.setup.githubInput = p.githubUrl || "";
     uiState.setup.projectName = p.projectName || "";
@@ -348,7 +391,18 @@ async function callServer(name: string, args: Record<string, any> = {}): Promise
   if (!uiState.canServerTools) {
     throw new Error("MCP server tools are not connected in this preview context.");
   }
-  const res = await app.callServerTool({ name, arguments: args });
+  const mergedArgs: Record<string, any> = { ...args };
+  if (PROJECT_SCOPED_TOOLS.has(name) && uiState.pinnedProjectPath) {
+    if (name === "ec_get_state") {
+      if (!mergedArgs.project) mergedArgs.project = uiState.pinnedProjectPath;
+    } else if (!mergedArgs.projectPath) {
+      mergedArgs.projectPath = uiState.pinnedProjectPath;
+    }
+    if ((name === "bs_get_state" || name.startsWith("opt_")) && uiState.pinnedCampaignDir && !mergedArgs.campaignDir) {
+      mergedArgs.campaignDir = uiState.pinnedCampaignDir;
+    }
+  }
+  const res = await app.callServerTool({ name, arguments: mergedArgs });
   if (res?.isError) {
     const txt = (res.content as any[])?.[0]?.text || `Tool ${name} failed.`;
     throw new Error(txt);
@@ -456,26 +510,35 @@ async function sendThreadMessage(text: string, groupKey?: string): Promise<SendO
 let pollTimer: number | null = null;
 let tickTimer: number | null = null;
 
+const STALE_LAUNCH_POLL_MS = 10 * 60 * 1000;
+
 function syncLivePolling(): void {
-  const actActive = Boolean(uiState.payload?.activity?.active);
+  const p = uiState.payload;
+  const actActive = Boolean(p?.activity?.active);
+  const doneTool = p?.lastCompletedActivity?.tool || "";
+  const wfTs = Date.parse(p?.workflow?.confirmedAt || "");
+  const wfFresh = Number.isNaN(wfTs) ? false : Date.now() - wfTs <= STALE_LAUNCH_POLL_MS;
   const wfLaunching = Boolean(
-    uiState.payload?.workflow?.confirmed &&
-      ((uiState.screen === "feature-builder" && !uiState.payload.featureBuilder?.hasContract) ||
-        (uiState.screen === "optimizer" && !uiState.payload.optimizer?.has_campaign) ||
-        (uiState.screen === "error-checker" && !uiState.payload.errorChecker?.hasSession))
+    p?.workflow?.confirmed &&
+      wfFresh &&
+      ((uiState.screen === "feature-builder" && !p.featureBuilder?.hasContract && doneTool !== "feature-builder") ||
+        (uiState.screen === "optimizer" && !p.optimizer?.has_campaign && doneTool !== "optimizer") ||
+        (uiState.screen === "error-checker" && !p.errorChecker?.hasSession && doneTool !== "error-checker"))
   );
   const shouldPoll = uiState.canServerTools && (actActive || wfLaunching);
 
   if (shouldPoll && pollTimer === null) {
     pollTimer = window.setInterval(async () => {
       if (uiState.busy) return;
+      const epoch = projectPinEpoch;
       try {
         const res = await callServer("bs_get_state", { focusScreen: uiState.screen });
+        if (epoch !== projectPinEpoch) return;
         if (res) {
           const prevFb = Boolean(uiState.payload?.featureBuilder?.hasContract);
           const prevOpt = Boolean(uiState.payload?.optimizer?.has_campaign);
           const prevEc = Boolean(uiState.payload?.errorChecker?.hasSession);
-          syncDraftsFromPayload(res, false);
+          syncDraftsFromPayload(res, false, false);
           // Clear initial "launching" banner automatically once real workspace data appears
           if (
             (!prevFb && res.featureBuilder?.hasContract) ||
@@ -498,7 +561,7 @@ function syncLivePolling(): void {
   if (shouldPoll && tickTimer === null) {
     tickTimer = window.setInterval(() => {
       if (uiState.payload?.activity?.active || wfLaunching) {
-        const badges = document.querySelectorAll(".mf-launch-card .mf-pill-success");
+        const badges = document.querySelectorAll('.mf-launch-card [data-live-elapsed="true"]');
         if (badges.length > 0 && uiState.payload) {
           const started = uiState.payload.activity?.startedAt || uiState.payload.workflow?.confirmedAt;
           if (started) {
@@ -815,10 +878,19 @@ function renderJourneyStrip(): string {
         done: (p.optimizer?.wins || []).length > 0,
       });
     } else if (id === "error-checker") {
+      const ecClean = p.errorChecker?.humanSummary?.truthfulStatus?.state === "completed_clean";
+      const ecExitTs = Date.parse(p.errorChecker?.humanSummary?.loopExit?.ts || "");
+      const wfStartTs = Date.parse(wf.confirmedAt || "");
+      const isQueuedFromPriorRun =
+        wf.confirmed &&
+        wf.stageStatus?.["error-checker"] === "queued" &&
+        !Number.isNaN(ecExitTs) &&
+        !Number.isNaN(wfStartTs) &&
+        ecExitTs < wfStartTs;
       toolSteps.push({
         screen: "error-checker",
         label: "Error Checker",
-        done: p.errorChecker?.humanSummary?.truthfulStatus?.state === "completed_clean",
+        done: Boolean(ecClean && !isQueuedFromPriorRun),
       });
     }
   }
@@ -1199,7 +1271,7 @@ async function handleConfirmProject(): Promise<void> {
           githubUrl: githubUrl || undefined,
           platform: uiState.setup.platform,
         });
-        if (res) syncDraftsFromPayload(res, true);
+        if (res) syncDraftsFromPayload(res, true, true);
         setFeedbackBanner(
           "success",
           "Step 1 Complete ✓",
@@ -1241,7 +1313,7 @@ async function handleConfirmWorkflow(): Promise<void> {
           taskBrief: uiState.setup.taskBrief.trim(),
           customFocusArea: uiState.setup.customFocusArea.trim(),
         });
-        if (res) syncDraftsFromPayload(res, true);
+        if (res) syncDraftsFromPayload(res, true, true);
 
         const p = uiState.payload!.project;
         const wf = uiState.payload!.workflow;
@@ -1377,7 +1449,7 @@ function bindEvents(): void {
       async () => {
         try {
           const res = await callServer("bs_load_demo", {});
-          if (res) syncDraftsFromPayload(res, true);
+          if (res) syncDraftsFromPayload(res, true, true);
           showToast("Loaded anonymized Kestrel Studio (Demo) across all 3 tools ✓", "success");
           return true;
         } catch (err) {
@@ -1438,7 +1510,7 @@ function bindEvents(): void {
         } else if (res?.unsupported) {
           uiState.setup.blockerMessage = res.reason || "Paste your project folder path below.";
         } else if (res?.project) {
-          syncDraftsFromPayload(res, false);
+          syncDraftsFromPayload(res, false, true);
           setFeedbackBanner(
             "success",
             "Folder Detected ✓",
@@ -1470,7 +1542,7 @@ function bindEvents(): void {
       try {
         const res = await callServer("bs_detect_project", { folderPath: folderPath.trim() });
         if (res) {
-          syncDraftsFromPayload(res, false);
+          syncDraftsFromPayload(res, false, true);
           setFeedbackBanner(
             "success",
             "Folder Detected ✓",
@@ -1507,7 +1579,7 @@ function bindEvents(): void {
       try {
         const res = await callServer("bs_detect_project", { githubUrl: gh });
         if (res) {
-          syncDraftsFromPayload(res, false);
+          syncDraftsFromPayload(res, false, true);
           setFeedbackBanner(
             "success",
             "GitHub Repo Detected ✓",
@@ -2636,7 +2708,9 @@ async function boot(): Promise<void> {
 
   app.ontoolresult = (result: any) => {
     if (result?.structuredContent && typeof result.structuredContent === "object") {
-      syncDraftsFromPayload(result.structuredContent as SuitePayload, true);
+      receivedInitialToolResult = true;
+      projectPinEpoch++;
+      syncDraftsFromPayload(result.structuredContent as SuitePayload, true, true);
       render();
     }
   };
@@ -2658,11 +2732,15 @@ async function boot(): Promise<void> {
     if (ctx?.theme) applyDocumentTheme(ctx.theme);
     if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
 
-    // If opened fresh without an initial tool result yet, fetch state cleanly
-    if (!uiState.payload && uiState.canServerTools) {
+    // Give the host's owning-thread `ontoolresult` a brief head start before falling back to `bs_get_state({})`
+    if (!receivedInitialToolResult && !uiState.payload && uiState.canServerTools) {
+      await new Promise((r) => setTimeout(r, 120));
+    }
+    if (!receivedInitialToolResult && !uiState.payload && uiState.canServerTools) {
+      const epoch = projectPinEpoch;
       const state = await callServer("bs_get_state", {});
-      if (state) {
-        syncDraftsFromPayload(state as SuitePayload, true);
+      if (state && !receivedInitialToolResult && epoch === projectPinEpoch) {
+        syncDraftsFromPayload(state as SuitePayload, true, true);
         render();
       }
     }

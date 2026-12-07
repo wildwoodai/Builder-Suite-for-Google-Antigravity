@@ -56,10 +56,15 @@ export function renderFeatureBuilderWorkspace(
   const wf = payload.workflow;
 
   if (!fb?.hasContract || !fb.ledger || !fb.evaluation) {
+    const actForFb = payload.activity?.active && payload.activity.tool === "feature-builder" ? payload.activity : null;
+    const doneForFb = payload.lastCompletedActivity?.tool === "feature-builder" ? payload.lastCompletedActivity : null;
     const alreadyLaunched =
-      (wf.confirmed && wf.tools.featureBuilder) ||
-      (payload.activity?.active && payload.activity.tool === "feature-builder");
+      (wf.confirmed && wf.tools.featureBuilder && wf.activeStage === "feature-builder") ||
+      Boolean(actForFb) ||
+      Boolean(doneForFb);
     if (alreadyLaunched) {
+      const refTs = Date.parse(actForFb?.updatedAt || actForFb?.startedAt || wf.confirmedAt || "");
+      const isStale = !actForFb && !doneForFb && !Number.isNaN(refTs) && Date.now() - refTs > 10 * 60 * 1000;
       return renderLaunchingCard({
         toolBadge: "1. Feature Builder",
         title: `Starting Feature Builder on ${payload.project.projectName || "your project"}…`,
@@ -68,12 +73,14 @@ export function renderFeatureBuilderWorkspace(
         scopeLabel: "6-Gate Adherence",
         detail:
           "Feature Builder is initializing your pre-change baseline and breaking requirements into atomic REQ items. The Kanban board will populate here automatically.",
-        elapsed: fmtElapsed(payload.activity?.startedAt || wf.confirmedAt),
+        elapsed: fmtElapsed(actForFb?.startedAt || doneForFb?.completedAt || wf.confirmedAt),
         canMessage,
         resendBtnId: "btn-fb-start-thread",
         copyBtnId: "btn-copy-launch-prompt",
         guard,
         lastSentNote,
+        stale: isStale,
+        completedBrief: doneForFb,
       });
     }
 

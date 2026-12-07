@@ -38543,6 +38543,8 @@ var BuilderSuiteManager = class {
     this.engines = engines;
     this.projectFile = path2.join(this.dataDir, "project.json");
     this.workflowFile = path2.join(this.dataDir, "workflow.json");
+    this.recentProjectsFile = path2.join(this.dataDir, "recent-projects.json");
+    this.projectsDir = path2.join(this.dataDir, "projects");
     this.activityFile = path2.join(this.dataDir, "activity.json");
     this.activitiesDir = path2.join(this.dataDir, "activities");
     this.agentNoteFile = path2.join(this.dataDir, "agent-note.json");
@@ -38556,13 +38558,40 @@ var BuilderSuiteManager = class {
     this.ecBuildIdCache = engines.ecState.createBuildIdCache();
     this.ecActiveTarget = null;
     this.ecLastRegistry = null;
+    this.ecLastRegistryByProject = /* @__PURE__ */ new Map();
     fs2.mkdirSync(this.dataDir, { recursive: true });
+    fs2.mkdirSync(this.projectsDir, { recursive: true });
   }
-  // ==========================================================================
-  // 1. PROJECT & PLATFORM STATE (Screen 1)
-  // ==========================================================================
-  readProjectState() {
-    const raw = readJson(this.projectFile, null);
+  projectDirForScope(projectPathOrName) {
+    return path2.join(this.projectsDir, this.projectScopeKey(projectPathOrName));
+  }
+  readRecentProjects() {
+    const raw = readJson(this.recentProjectsFile, null);
+    if (Array.isArray(raw)) return raw.slice(0, 10);
+    const legacy = readJson(this.projectFile, null);
+    return Array.isArray(legacy?.recentProjects) ? legacy.recentProjects.slice(0, 10) : [];
+  }
+  recordRecentProject(next) {
+    if (!next || !next.localPath && !next.githubUrl) return this.readRecentProjects();
+    const key = next.localPath || next.githubUrl;
+    const prev = this.readRecentProjects();
+    const updated = [
+      {
+        projectName: next.projectName || path2.basename(key),
+        sourceType: next.sourceType || (next.localPath ? "folder" : "github"),
+        localPath: next.localPath || "",
+        githubUrl: next.githubUrl || "",
+        githubSlug: next.githubSlug || "",
+        platform: VALID_PLATFORM_IDS.has(next.platform) ? next.platform : "web",
+        updatedAt: utcNow()
+      },
+      ...prev.filter((r2) => (r2.localPath || r2.githubUrl) !== key)
+    ].slice(0, 10);
+    writeJsonAtomic(this.recentProjectsFile, updated);
+    return updated;
+  }
+  _normalizeProjectRecord(raw, recentProjects = null) {
+    const recent = recentProjects || this.readRecentProjects();
     if (!raw) {
       return {
         detected: false,
@@ -38579,7 +38608,7 @@ var BuilderSuiteManager = class {
         frameworks: [],
         reasons: [],
         existingArtifacts: { hasErrorCheckerConfig: false, hasOptimizerDir: false },
-        recentProjects: [],
+        recentProjects: recent,
         confirmedAt: null,
         updatedAt: null
       };
@@ -38599,29 +38628,51 @@ var BuilderSuiteManager = class {
       frameworks: Array.isArray(raw.frameworks) ? raw.frameworks : [],
       reasons: Array.isArray(raw.reasons) ? raw.reasons : [],
       existingArtifacts: raw.existingArtifacts || { hasErrorCheckerConfig: false, hasOptimizerDir: false },
-      recentProjects: Array.isArray(raw.recentProjects) ? raw.recentProjects.slice(0, 10) : [],
+      recentProjects: recent.length > 0 ? recent : Array.isArray(raw.recentProjects) ? raw.recentProjects.slice(0, 10) : [],
       confirmedAt: raw.confirmedAt || null,
       updatedAt: raw.updatedAt || null
     };
   }
-  saveProjectState(next, { addToRecent = false } = {}) {
-    const prev = this.readProjectState();
-    let recent = Array.isArray(prev.recentProjects) ? [...prev.recentProjects] : [];
-    if (addToRecent && (next.localPath || next.githubUrl)) {
-      const key = next.localPath || next.githubUrl;
-      recent = [
-        {
-          projectName: next.projectName || path2.basename(key),
-          sourceType: next.sourceType,
-          localPath: next.localPath || "",
-          githubUrl: next.githubUrl || "",
-          githubSlug: next.githubSlug || "",
-          platform: next.platform,
-          updatedAt: utcNow()
-        },
-        ...recent.filter((r2) => (r2.localPath || r2.githubUrl) !== key)
-      ].slice(0, 10);
+  // ==========================================================================
+  // 1. PROJECT & PLATFORM STATE (Screen 1 — Scoped Per Project!)
+  // ==========================================================================
+  readProjectState(projectScope = null) {
+    const recent = this.readRecentProjects();
+    const cleanScope = projectScope && String(projectScope).trim() ? String(projectScope).trim() : "";
+    if (cleanScope) {
+      const key = this.projectScopeKey(cleanScope);
+      const scoped = readJson(path2.join(this.projectsDir, key, "project.json"), null);
+      if (scoped) return this._normalizeProjectRecord(scoped, recent);
+      const legacy = readJson(this.projectFile, null);
+      if (legacy) {
+        const legacyScope = legacy.localPath || legacy.githubSlug || legacy.githubUrl || legacy.projectName || "";
+        if (legacyScope && this.projectScopeKey(legacyScope) === key) {
+          return this._normalizeProjectRecord(legacy, recent);
+        }
+      }
+      if (isDir(cleanScope)) {
+        const info = inspectLocalFolder(cleanScope);
+        return this._normalizeProjectRecord({ ...info, confirmed: false, confirmedAt: null }, recent);
+      }
+      const fromRecent = recent.find((r2) => {
+        const rk = r2.localPath || r2.githubUrl || r2.githubSlug || "";
+        return rk && this.projectScopeKey(rk) === key;
+      });
+      if (fromRecent) {
+        return this._normalizeProjectRecord(
+          { ...fromRecent, detected: true, confirmed: false, confirmedAt: null },
+          recent
+        );
+      }
+      return this._normalizeProjectRecord(null, recent);
     }
+    const raw = readJson(this.projectFile, null);
+    return this._normalizeProjectRecord(raw, recent);
+  }
+  saveProjectState(next, { addToRecent = false, updateLastActive = true } = {}) {
+    const scopeId = next.localPath || next.githubSlug || next.githubUrl || next.projectName || "";
+    const prev = scopeId ? this.readProjectState(scopeId) : this.readProjectState();
+    const recent = addToRecent ? this.recordRecentProject({ ...prev, ...next }) : this.readRecentProjects();
     const merged = {
       ...prev,
       ...next,
@@ -38629,11 +38680,18 @@ var BuilderSuiteManager = class {
       recentProjects: recent,
       updatedAt: utcNow()
     };
-    writeJsonAtomic(this.projectFile, merged);
+    const finalScope = merged.localPath || merged.githubSlug || merged.githubUrl || merged.projectName || "";
+    if (finalScope) {
+      const scopedFile = path2.join(this.projectDirForScope(finalScope), "project.json");
+      writeJsonAtomic(scopedFile, merged);
+    }
+    if (updateLastActive) {
+      writeJsonAtomic(this.projectFile, merged);
+    }
     return merged;
   }
   /**
-   * Auto-detect project from explicit inputs OR attached MCP workspace roots.
+   * Auto-detect project from explicit inputs OR attached MCP workspace roots (isolated per-project!).
    */
   async detectProject({
     folderPath,
@@ -38642,53 +38700,59 @@ var BuilderSuiteManager = class {
     preserveConfirmed = true,
     autoConfirm = false
   } = {}) {
-    const existing = this.readProjectState();
     if (folderPath && String(folderPath).trim()) {
-      const info = inspectLocalFolder(folderPath);
-      const sameProject = Boolean(existing.localPath && path2.resolve(existing.localPath) === path2.resolve(info.localPath));
-      const nextConfirmed = Boolean(autoConfirm || sameProject && preserveConfirmed && existing.confirmed);
+      const resolvedFolder = path2.resolve(String(folderPath).trim());
+      const existing2 = this.readProjectState(resolvedFolder);
+      const info = inspectLocalFolder(resolvedFolder);
+      const sameProject = Boolean(existing2.localPath && path2.resolve(existing2.localPath) === path2.resolve(info.localPath));
+      const nextConfirmed = Boolean(autoConfirm || sameProject && preserveConfirmed && existing2.confirmed);
       return this.saveProjectState(
         {
           ...info,
           confirmed: nextConfirmed,
-          confirmedAt: nextConfirmed ? existing.confirmedAt || utcNow() : null
+          confirmedAt: nextConfirmed ? existing2.confirmedAt || utcNow() : null
         },
-        { addToRecent: true }
+        { addToRecent: true, updateLastActive: true }
       );
     }
     if (githubUrl && String(githubUrl).trim()) {
       const info = await inspectGitHubRepo(githubUrl, attachedRoots);
+      const existing2 = this.readProjectState(info.localPath || info.githubSlug || info.githubUrl);
       const sameProject = Boolean(
-        existing.githubSlug && info.githubSlug && existing.githubSlug.toLowerCase() === info.githubSlug.toLowerCase()
+        existing2.githubSlug && info.githubSlug && existing2.githubSlug.toLowerCase() === info.githubSlug.toLowerCase()
       );
-      const nextConfirmed = Boolean(autoConfirm || sameProject && preserveConfirmed && existing.confirmed);
+      const nextConfirmed = Boolean(autoConfirm || sameProject && preserveConfirmed && existing2.confirmed);
       return this.saveProjectState(
         {
           ...info,
           confirmed: nextConfirmed,
-          confirmedAt: nextConfirmed ? existing.confirmedAt || utcNow() : null
+          confirmedAt: nextConfirmed ? existing2.confirmedAt || utcNow() : null
         },
-        { addToRecent: true }
+        { addToRecent: true, updateLastActive: true }
       );
     }
     const validRoots = (attachedRoots || []).filter((r2) => isDir(r2));
     if (validRoots.length > 0) {
-      const primaryRoot = validRoots[0];
-      if (preserveConfirmed && existing.confirmed && (existing.localPath || existing.githubUrl)) {
-        return existing;
+      const primaryRoot = path2.resolve(validRoots[0]);
+      const existingForRoot = this.readProjectState(primaryRoot);
+      const sameProject = Boolean(
+        existingForRoot.localPath && path2.resolve(existingForRoot.localPath) === primaryRoot
+      );
+      if (preserveConfirmed && sameProject && existingForRoot.confirmed) {
+        return existingForRoot;
       }
       const info = inspectLocalFolder(primaryRoot);
-      const sameProject = Boolean(existing.localPath && path2.resolve(existing.localPath) === path2.resolve(info.localPath));
-      const nextConfirmed = Boolean(autoConfirm || sameProject && existing.confirmed);
+      const nextConfirmed = Boolean(autoConfirm || sameProject && existingForRoot.confirmed);
       return this.saveProjectState(
         {
           ...info,
           confirmed: nextConfirmed,
-          confirmedAt: nextConfirmed ? existing.confirmedAt || utcNow() : null
+          confirmedAt: nextConfirmed ? existingForRoot.confirmedAt || utcNow() : null
         },
-        { addToRecent: true }
+        { addToRecent: true, updateLastActive: true }
       );
     }
+    const existing = this.readProjectState();
     if (autoConfirm && existing.detected && !existing.confirmed && (existing.localPath || existing.githubUrl)) {
       return this.saveProjectState({
         ...existing,
@@ -38699,22 +38763,15 @@ var BuilderSuiteManager = class {
     return existing;
   }
   confirmProject({ projectName, sourceType, localPath, githubUrl, platform }) {
-    const prev = this.readProjectState();
-    const resolvedPlatform = VALID_PLATFORM_IDS.has(platform) ? platform : prev.platform || "web";
     const parsedGh = githubUrl ? parseGitHubUrl(githubUrl) : null;
     const cleanLocal = localPath && String(localPath).trim() ? path2.resolve(String(localPath).trim()) : "";
+    const targetScope = cleanLocal || (parsedGh ? parsedGh.slug || parsedGh.url : "") || "";
+    const prev = targetScope ? this.readProjectState(targetScope) : this.readProjectState();
+    const resolvedPlatform = VALID_PLATFORM_IDS.has(platform) ? platform : prev.platform || "web";
     const resolvedSource = sourceType || (cleanLocal ? "folder" : parsedGh ? "github" : prev.sourceType || "folder");
     const cleanName = String(projectName || "").trim() || prev.projectName || (parsedGh ? parsedGh.repo : cleanLocal ? path2.basename(cleanLocal) : "Untitled Project");
     if (!cleanLocal && !parsedGh && resolvedSource !== "demo") {
       throw new Error("Please select a local project folder or paste a GitHub repository URL before confirming.");
-    }
-    const prevKey = prev.localPath || prev.githubUrl;
-    const nextKey = cleanLocal || (parsedGh ? parsedGh.url : "");
-    if (prevKey && nextKey && prevKey !== nextKey) {
-      const wf = this.readWorkflowState();
-      if (wf.confirmed) {
-        this.saveWorkflowState({ ...wf, confirmed: false, confirmedAt: null });
-      }
     }
     return this.saveProjectState(
       {
@@ -38728,14 +38785,45 @@ var BuilderSuiteManager = class {
         githubSlug: parsedGh ? parsedGh.slug : prev.githubSlug || "",
         platform: resolvedPlatform
       },
-      { addToRecent: resolvedSource !== "demo" }
+      { addToRecent: resolvedSource !== "demo", updateLastActive: true }
     );
   }
   // ==========================================================================
-  // 2. WORKFLOW & TOOL SELECTION STATE (Screen 2)
+  // 2. WORKFLOW & TOOL SELECTION STATE (Screen 2 — Scoped Per Project!)
   // ==========================================================================
-  readWorkflowState() {
-    const raw = readJson(this.workflowFile, null);
+  _workflowFileForScope(projectScope = null) {
+    const scope = projectScope && String(projectScope).trim() ? String(projectScope).trim() : (() => {
+      const p2 = this.readProjectState();
+      return p2.localPath || p2.githubSlug || p2.githubUrl || p2.projectName || "";
+    })();
+    if (!scope) return this.workflowFile;
+    return path2.join(this.projectDirForScope(scope), "workflow.json");
+  }
+  readWorkflowState(projectScope = null) {
+    const cleanScope = projectScope && String(projectScope).trim() ? String(projectScope).trim() : "";
+    let raw = null;
+    if (cleanScope) {
+      const key = this.projectScopeKey(cleanScope);
+      raw = readJson(path2.join(this.projectDirForScope(cleanScope), "workflow.json"), null);
+      if (!raw) {
+        const legacyWf = readJson(this.workflowFile, null);
+        if (legacyWf) {
+          if (legacyWf.projectKey) {
+            if (legacyWf.projectKey === key) raw = legacyWf;
+          } else {
+            const legacyProj = readJson(this.projectFile, null);
+            const legacyScope = legacyProj?.localPath || legacyProj?.githubSlug || legacyProj?.githubUrl || legacyProj?.projectName || "";
+            if (legacyScope && this.projectScopeKey(legacyScope) === key) {
+              raw = legacyWf;
+            }
+          }
+        }
+      }
+    } else {
+      const p2 = this.readProjectState();
+      const scope = p2.localPath || p2.githubSlug || p2.githubUrl || p2.projectName || "";
+      raw = (scope ? readJson(path2.join(this.projectDirForScope(scope), "workflow.json"), null) : null) || readJson(this.workflowFile, null);
+    }
     const tools = {
       featureBuilder: raw?.tools?.featureBuilder !== void 0 ? Boolean(raw.tools.featureBuilder) : true,
       optimizer: raw?.tools?.optimizer !== void 0 ? Boolean(raw.tools.optimizer) : false,
@@ -38764,8 +38852,8 @@ var BuilderSuiteManager = class {
       updatedAt: raw?.updatedAt || null
     };
   }
-  saveWorkflowState(next) {
-    const prev = this.readWorkflowState();
+  saveWorkflowState(next, projectScope = null) {
+    const prev = this.readWorkflowState(projectScope);
     const tools = {
       featureBuilder: Boolean(next.tools?.featureBuilder ?? prev.tools.featureBuilder),
       optimizer: Boolean(next.tools?.optimizer ?? prev.tools.optimizer),
@@ -38775,9 +38863,14 @@ var BuilderSuiteManager = class {
     if (tools.featureBuilder) order.push("feature-builder");
     if (tools.optimizer) order.push("optimizer");
     if (tools.errorChecker) order.push("error-checker");
+    const effScope = projectScope && String(projectScope).trim() ? String(projectScope).trim() : (() => {
+      const p2 = this.readProjectState();
+      return p2.localPath || p2.githubSlug || p2.githubUrl || p2.projectName || "";
+    })();
     const merged = {
       ...prev,
       ...next,
+      projectKey: effScope ? this.projectScopeKey(effScope) : prev.projectKey || void 0,
       tools,
       order,
       optimizerScope: (next.optimizerScope || prev.optimizerScope) === "entire-app" ? "entire-app" : "task-area",
@@ -38785,7 +38878,11 @@ var BuilderSuiteManager = class {
       errorCheckerMode: ["loop", "check", "baseline"].includes(next.errorCheckerMode || prev.errorCheckerMode) ? next.errorCheckerMode || prev.errorCheckerMode : "loop",
       updatedAt: utcNow()
     };
-    writeJsonAtomic(this.workflowFile, merged);
+    const scopedFile = this._workflowFileForScope(projectScope);
+    writeJsonAtomic(scopedFile, merged);
+    if (scopedFile !== this.workflowFile) {
+      writeJsonAtomic(this.workflowFile, merged);
+    }
     return merged;
   }
   confirmWorkflow({
@@ -38796,7 +38893,8 @@ var BuilderSuiteManager = class {
     errorCheckerScope,
     errorCheckerMode,
     taskBrief,
-    customFocusArea
+    customFocusArea,
+    projectPath
   }) {
     const tools = {
       featureBuilder: Boolean(featureBuilder),
@@ -38812,28 +38910,33 @@ var BuilderSuiteManager = class {
     if (tools.errorChecker) order.push("error-checker");
     const effOptScope = optimizerScope === "entire-app" || optimizerScope === "task-area" ? optimizerScope : tools.featureBuilder ? "task-area" : "entire-app";
     const effEcScope = errorCheckerScope === "entire-app" || errorCheckerScope === "task-area" ? errorCheckerScope : tools.featureBuilder || tools.optimizer ? "task-area" : "entire-app";
-    const saved = this.saveWorkflowState({
-      confirmed: true,
-      confirmedAt: utcNow(),
-      tools,
-      order,
-      optimizerScope: effOptScope,
-      errorCheckerScope: effEcScope,
-      errorCheckerMode: errorCheckerMode || "loop",
-      taskBrief: String(taskBrief || "").trim(),
-      customFocusArea: String(customFocusArea || "").trim(),
-      activeStage: order[0],
-      stageStatus: {
-        "feature-builder": tools.featureBuilder ? "active" : "disabled",
-        optimizer: tools.optimizer ? order[0] === "optimizer" ? "active" : "queued" : "disabled",
-        "error-checker": tools.errorChecker ? order[0] === "error-checker" ? "active" : "queued" : "disabled"
-      }
-    });
+    const proj = this.readProjectState(projectPath || null);
+    const scopeTarget = projectPath || proj.localPath || proj.githubSlug || proj.projectName || null;
+    const saved = this.saveWorkflowState(
+      {
+        confirmed: true,
+        confirmedAt: utcNow(),
+        tools,
+        order,
+        optimizerScope: effOptScope,
+        errorCheckerScope: effEcScope,
+        errorCheckerMode: errorCheckerMode || "loop",
+        taskBrief: String(taskBrief || "").trim(),
+        customFocusArea: String(customFocusArea || "").trim(),
+        activeStage: order[0],
+        stageStatus: {
+          "feature-builder": tools.featureBuilder ? "active" : "disabled",
+          optimizer: tools.optimizer ? order[0] === "optimizer" ? "active" : "queued" : "disabled",
+          "error-checker": tools.errorChecker ? order[0] === "error-checker" ? "active" : "queued" : "disabled"
+        }
+      },
+      scopeTarget
+    );
     const firstTool = order[0];
     const firstLabel = firstTool === "feature-builder" ? "1. Feature Builder" : firstTool === "optimizer" ? "2. Optimizer" : "3. Error Checker";
-    const proj = this.readProjectState();
     const firstStepDetail = firstTool === "optimizer" ? `Platform: ${proj.platformLabel}. Starting Phase 00A full codebase survey \u2192 Phase 00B mandatory deep external research before proposing targets.` : `Platform: ${proj.platformLabel}. Live status, checks, and evidence will stream into this pane automatically once the agent begins.`;
     this.writeActivity({
+      projectPath: scopeTarget || void 0,
       tool: firstTool,
       kind: "launching",
       title: `Starting ${firstLabel} on ${proj.projectName || "your project"}\u2026`,
@@ -38999,10 +39102,15 @@ var BuilderSuiteManager = class {
       contracts: index.contracts || []
     });
   }
-  fbUpsertContract(filePath, { id, setActive = true } = {}) {
+  fbUpsertContract(filePath, { id, setActive = true, projectScope = null } = {}) {
     const resolved = path2.resolve(filePath);
     const ledger = this.engines.fbLedger.loadLedger(resolved);
     const idx = this.fbReadIndex();
+    const projScope = projectScope && String(projectScope).trim() ? String(projectScope).trim() : (() => {
+      const p2 = this.readProjectState();
+      return p2.localPath || p2.githubSlug || p2.projectName || "";
+    })();
+    const projKey = projScope ? this.projectScopeKey(projScope) : null;
     let entry = idx.contracts.find((c) => path2.resolve(c.filePath) === resolved);
     if (!entry) {
       const baseId = id || `${slugify2(ledger.title)}-${crypto.randomBytes(2).toString("hex")}`;
@@ -39011,23 +39119,37 @@ var BuilderSuiteManager = class {
         filePath: resolved,
         title: ledger.title,
         target: ledger.target,
+        projectKey: projKey,
+        projectPath: projScope || "",
         updatedAt: ledger.updatedAt
       };
       idx.contracts.unshift(entry);
     } else {
       entry.title = ledger.title;
       entry.target = ledger.target;
+      if (projKey) {
+        entry.projectKey = projKey;
+        entry.projectPath = projScope || entry.projectPath || "";
+      }
       entry.updatedAt = ledger.updatedAt;
       idx.contracts = [entry, ...idx.contracts.filter((c) => c.id !== entry.id)];
     }
-    if (setActive) idx.activeContractId = entry.id;
+    if (setActive) {
+      idx.activeContractId = entry.id;
+      if (projScope) {
+        writeJsonAtomic(path2.join(this.projectDirForScope(projScope), "feature-builder.json"), {
+          activeContractId: entry.id,
+          updatedAt: utcNow()
+        });
+      }
+    }
     this.fbWriteIndex(idx);
     return entry;
   }
-  fbResolveContract({ contractId, contractPath } = {}) {
+  fbResolveContract({ contractId, contractPath, projectScope = null } = {}) {
     if (contractPath && String(contractPath).trim()) {
       const resolved = path2.resolve(String(contractPath).trim());
-      if (isFile(resolved)) return this.fbUpsertContract(resolved, { setActive: true });
+      if (isFile(resolved)) return this.fbUpsertContract(resolved, { setActive: true, projectScope });
       throw new Error(`Feature Builder contract not found at ${resolved}`);
     }
     const idx = this.fbReadIndex();
@@ -39036,16 +39158,34 @@ var BuilderSuiteManager = class {
       if (!found) throw new Error(`Feature Builder contract "${contractId}" not found.`);
       return found;
     }
+    if (projectScope && String(projectScope).trim()) {
+      const scopeStr = String(projectScope).trim();
+      const key = this.projectScopeKey(scopeStr);
+      const scoped = readJson(path2.join(this.projectDirForScope(scopeStr), "feature-builder.json"), null);
+      if (scoped?.activeContractId) {
+        const hit = idx.contracts.find((c) => c.id === scoped.activeContractId);
+        if (hit) return hit;
+      }
+      const normRoot = isDir(scopeStr) ? path2.resolve(scopeStr).toLowerCase() : "";
+      const matching = idx.contracts.find(
+        (c) => c.projectKey && c.projectKey === key || normRoot && c.filePath && path2.resolve(c.filePath).toLowerCase().startsWith(normRoot)
+      );
+      return matching || null;
+    }
     if (idx.activeContractId) {
       const active = idx.contracts.find((c) => c.id === idx.activeContractId);
       if (active) return active;
     }
     return idx.contracts[0] || null;
   }
-  fbBuildState(activeEntry = null) {
-    const entry = activeEntry || this.fbResolveContract();
+  fbBuildState(activeEntry = null, projectScope = null) {
+    const entry = activeEntry || this.fbResolveContract({ projectScope });
     const idx = this.fbReadIndex();
-    const contracts = idx.contracts.map((c) => {
+    const scopeKey = projectScope && String(projectScope).trim() ? this.projectScopeKey(projectScope) : null;
+    const filteredList = scopeKey ? idx.contracts.filter(
+      (c) => c.id === entry?.id || c.projectKey && c.projectKey === scopeKey || isDir(projectScope) && c.filePath && path2.resolve(c.filePath).toLowerCase().startsWith(path2.resolve(projectScope).toLowerCase())
+    ) : idx.contracts;
+    const contracts = filteredList.map((c) => {
       try {
         const l = this.engines.fbLedger.loadLedger(c.filePath);
         const ev = this.engines.fbLedger.evaluateGates(l);
@@ -39155,34 +39295,127 @@ var BuilderSuiteManager = class {
     };
   }
   // ==========================================================================
-  // 5. OPTIMIZER ENGINE (formerly Teamwork RL Optimization Suite)
+  // 5. OPTIMIZER ENGINE (Scoped Per-Project + Auto-Discovery + Alias Safe)
   // ==========================================================================
-  optReadRegistry() {
-    const reg = readJson(this.optRegistryFile, { activeCampaignDir: "", recentCampaigns: [] });
-    const recent = Array.isArray(reg?.recentCampaigns) ? reg.recentCampaigns : [];
+  optReadRegistry(projectScope = null) {
+    const globalReg = readJson(this.optRegistryFile, { activeCampaignDir: "", recentCampaigns: [] });
+    const globalRecent = (Array.isArray(globalReg?.recentCampaigns) ? globalReg.recentCampaigns : []).filter(
+      (c) => c && c.dir && isDir(c.dir)
+    );
+    if (projectScope && String(projectScope).trim()) {
+      const scopeStr = String(projectScope).trim();
+      const key = this.projectScopeKey(scopeStr);
+      const scoped = readJson(path2.join(this.projectDirForScope(scopeStr), "optimizer.json"), null);
+      const scopedRecent = (Array.isArray(scoped?.recentCampaigns) ? scoped.recentCampaigns : []).filter(
+        (c) => c && c.dir && isDir(c.dir)
+      );
+      const matchingGlobal = globalRecent.filter((c) => c.projectKey === key);
+      const mergedMap = /* @__PURE__ */ new Map();
+      for (const c of [...scopedRecent, ...matchingGlobal]) {
+        const rd = path2.resolve(c.dir);
+        if (!mergedMap.has(rd)) mergedMap.set(rd, c);
+      }
+      const mergedRecent = [...mergedMap.values()];
+      const active = scoped?.activeCampaignDir && isDir(scoped.activeCampaignDir) ? path2.resolve(scoped.activeCampaignDir) : mergedRecent[0]?.dir || "";
+      return {
+        activeCampaignDir: active,
+        recentCampaigns: mergedRecent
+      };
+    }
     return {
-      activeCampaignDir: String(reg?.activeCampaignDir || ""),
-      recentCampaigns: recent.filter((c) => c && c.dir && isDir(c.dir))
+      activeCampaignDir: String(globalReg?.activeCampaignDir || ""),
+      recentCampaigns: globalRecent
     };
   }
-  optSetActiveCampaign(campaignDir, label = "") {
-    const resolved = path2.resolve(campaignDir);
+  _inferCampaignProjectPath(campaignDir, explicitProjectPath = "") {
+    if (explicitProjectPath && String(explicitProjectPath).trim()) {
+      return path2.resolve(String(explicitProjectPath).trim());
+    }
+    const contract = readJson(path2.join(campaignDir, "contract.json"), null);
+    if (contract?.repo_root && isDir(contract.repo_root)) return path2.resolve(contract.repo_root);
+    const discovery = readJson(path2.join(campaignDir, "discovery_catalog.json"), null);
+    if (discovery?.repo_root && isDir(discovery.repo_root)) return path2.resolve(discovery.repo_root);
+    if (discovery?.project_path && isDir(discovery.project_path)) return path2.resolve(discovery.project_path);
+    const proj = this.readProjectState();
+    return proj.localPath || proj.githubSlug || proj.projectName || "";
+  }
+  optSetActiveCampaign(campaignDir, labelOrOpts = "") {
+    const opts = typeof labelOrOpts === "string" ? { label: labelOrOpts, setActive: true } : labelOrOpts && typeof labelOrOpts === "object" ? labelOrOpts : {};
+    const resolved = path2.resolve(String(campaignDir));
     fs2.mkdirSync(resolved, { recursive: true });
+    const inferredProject = this._inferCampaignProjectPath(resolved, opts.projectPath || "");
+    const projectKey = inferredProject ? this.projectScopeKey(inferredProject) : "";
+    const title = opts.label || path2.basename(resolved);
+    const entry = {
+      dir: resolved,
+      label: title,
+      projectKey,
+      projectPath: inferredProject,
+      updatedAt: utcNow()
+    };
     const reg = this.optReadRegistry();
     const existing = reg.recentCampaigns.filter((c) => path2.resolve(c.dir) !== resolved);
-    const title = label || path2.basename(resolved);
-    const updated = {
-      activeCampaignDir: resolved,
-      recentCampaigns: [{ dir: resolved, label: title, updatedAt: utcNow() }, ...existing].slice(0, 12)
+    const updatedGlobal = {
+      activeCampaignDir: opts.setActive === false ? reg.activeCampaignDir || resolved : resolved,
+      recentCampaigns: [entry, ...existing].slice(0, 16)
     };
-    writeJsonAtomic(this.optRegistryFile, updated);
-    return updated;
+    writeJsonAtomic(this.optRegistryFile, updatedGlobal);
+    if (inferredProject) {
+      const scopedFile = path2.join(this.projectDirForScope(inferredProject), "optimizer.json");
+      const prevScoped = readJson(scopedFile, { activeCampaignDir: "", recentCampaigns: [] });
+      const prevList = (Array.isArray(prevScoped?.recentCampaigns) ? prevScoped.recentCampaigns : []).filter(
+        (c) => c && c.dir && path2.resolve(c.dir) !== resolved && isDir(c.dir)
+      );
+      const updatedScoped = {
+        activeCampaignDir: opts.setActive === false ? prevScoped?.activeCampaignDir || resolved : resolved,
+        recentCampaigns: [entry, ...prevList].slice(0, 12)
+      };
+      writeJsonAtomic(scopedFile, updatedScoped);
+    }
+    return updatedGlobal;
   }
-  optResolveCampaignDir(explicitDir) {
+  /**
+   * Alias used by open_builder_suite and external callers to register/focus an Optimizer campaign directory.
+   */
+  optRegisterCampaign(campaignDir, opts = {}) {
+    return this.optSetActiveCampaign(campaignDir, opts);
+  }
+  optDiscoverCampaignForProject(projectScope) {
+    if (!projectScope || !isDir(projectScope)) return "";
+    const root = path2.resolve(projectScope);
+    const candidates = [
+      path2.join(root, ".dd-opt"),
+      path2.join(root, ".teamwork-rl-optimize"),
+      path2.join(root, ".builder-suite", "optimizer")
+    ];
+    for (const dir of candidates) {
+      if (!isDir(dir)) continue;
+      if (isFile(path2.join(dir, "discovery_catalog.json")) || isFile(path2.join(dir, "research_dossier.json")) || isFile(path2.join(dir, "contract.json"))) {
+        return dir;
+      }
+    }
+    return "";
+  }
+  optResolveCampaignDir(explicitDir, projectScope = null) {
     if (explicitDir && String(explicitDir).trim()) {
       const resolved = path2.resolve(String(explicitDir).trim());
-      this.optSetActiveCampaign(resolved);
+      this.optSetActiveCampaign(resolved, { projectPath: projectScope || "", setActive: true });
       return resolved;
+    }
+    if (projectScope && String(projectScope).trim()) {
+      const scopedReg = this.optReadRegistry(projectScope);
+      if (scopedReg.activeCampaignDir && isDir(scopedReg.activeCampaignDir)) {
+        return scopedReg.activeCampaignDir;
+      }
+      if (scopedReg.recentCampaigns.length > 0) {
+        return scopedReg.recentCampaigns[0].dir;
+      }
+      const discovered = this.optDiscoverCampaignForProject(projectScope);
+      if (discovered) {
+        this.optSetActiveCampaign(discovered, { projectPath: projectScope, setActive: true });
+        return discovered;
+      }
+      return "";
     }
     const reg = this.optReadRegistry();
     if (reg.activeCampaignDir && isDir(reg.activeCampaignDir)) return reg.activeCampaignDir;
@@ -39208,15 +39441,15 @@ var BuilderSuiteManager = class {
     writeJsonAtomic(p2, list.slice(-80));
     return entry;
   }
-  optBuildState(explicitDir = "") {
-    const campaignDir = this.optResolveCampaignDir(explicitDir);
-    const reg = this.optReadRegistry();
+  optBuildState(explicitDir = "", projectScope = null) {
+    const campaignDir = this.optResolveCampaignDir(explicitDir, projectScope);
+    const reg = this.optReadRegistry(projectScope);
     if (!campaignDir || !isDir(campaignDir)) {
       return {
         updated_at: utcNow(),
         campaign_dir: "",
         has_campaign: false,
-        platform: this.readProjectState().platform || "core",
+        platform: this.readProjectState(projectScope).platform || "core",
         required_model: REQUIRED_OPTIMIZER_MODEL,
         workflow_stage: "empty",
         has_baselines_and_roi: false,
@@ -39274,11 +39507,12 @@ var BuilderSuiteManager = class {
         updated_at: utcNow(),
         campaign_dir: campaignDir,
         has_campaign: true,
-        platform: discovery?.platform || this.readProjectState().platform || "core",
+        platform: discovery?.platform || this.readProjectState(projectScope).platform || "core",
         required_model: REQUIRED_OPTIMIZER_MODEL,
         workflow_stage: "select_scope",
         has_baselines_and_roi: false,
         discovery,
+        research_dossier: readJson(path2.join(campaignDir, "research_dossier.json"), null),
         benchmark_scope: readJson(path2.join(campaignDir, "benchmark_scope.json"), null),
         baseline_progress: readJson(path2.join(campaignDir, "baseline_progress.json"), null),
         selection: readJson(path2.join(campaignDir, "user_selection.json"), null),
@@ -39301,14 +39535,23 @@ var BuilderSuiteManager = class {
     }
   }
   // ==========================================================================
-  // 6. ERROR CHECKER ENGINE (formerly Master QA Loop)
+  // 6. ERROR CHECKER ENGINE (Scoped Per-Project!)
   // ==========================================================================
-  ecReadRegistry() {
+  ecReadRegistry(projectScope = null) {
+    if (projectScope && String(projectScope).trim()) {
+      const scoped = readJson(path2.join(this.projectDirForScope(projectScope), "error-checker.json"), null);
+      if (scoped) {
+        return {
+          activeTargetId: scoped.activeTargetId || null,
+          targets: Array.isArray(scoped.targets) ? scoped.targets : []
+        };
+      }
+    }
     const raw = readJson(this.ecRegistryFile, { activeTargetId: null, targets: [] });
     const targets = Array.isArray(raw?.targets) ? raw.targets : [];
     return { activeTargetId: raw?.activeTargetId || null, targets };
   }
-  ecRememberTarget(target) {
+  ecRememberTarget(target, projectScope = null) {
     if (!target || !target.id) return;
     this.ecActiveTarget = target;
     const reg = this.ecReadRegistry();
@@ -39317,6 +39560,16 @@ var BuilderSuiteManager = class {
       activeTargetId: target.id,
       targets: [target, ...rest].slice(0, 12)
     });
+    const scope = projectScope || target.project || "";
+    if (scope && String(scope).trim()) {
+      const scopedFile = path2.join(this.projectDirForScope(scope), "error-checker.json");
+      const prevScoped = readJson(scopedFile, { activeTargetId: null, targets: [] });
+      const prevTargets = (Array.isArray(prevScoped?.targets) ? prevScoped.targets : []).filter((t) => t.id !== target.id);
+      writeJsonAtomic(scopedFile, {
+        activeTargetId: target.id,
+        targets: [target, ...prevTargets].slice(0, 10)
+      });
+    }
   }
   ecDiscoverSessionsForProject(projectRoot) {
     const out = [];
@@ -39358,8 +39611,31 @@ var BuilderSuiteManager = class {
     }
     return out.sort((a, b) => b.mtime - a.mtime);
   }
-  ecListSessions({ rootPaths = [] } = {}) {
+  ecListSessions({ rootPaths = [], projectScope = null } = {}) {
     const seen = /* @__PURE__ */ new Map();
+    const cleanScope = projectScope && String(projectScope).trim() ? String(projectScope).trim() : "";
+    const resolvedScopeDir = cleanScope && isDir(cleanScope) ? path2.resolve(cleanScope) : "";
+    const isDemoScope = Boolean(resolvedScopeDir && resolvedScopeDir.startsWith(this.ecDemoRoot));
+    if (resolvedScopeDir) {
+      for (const s of this.ecDiscoverSessionsForProject(resolvedScopeDir)) {
+        seen.set(s.id, s);
+      }
+      const scopedReg = this.ecReadRegistry(resolvedScopeDir);
+      for (const t of scopedReg.targets) {
+        if (!t?.id || seen.has(t.id)) continue;
+        if (t.project && path2.resolve(t.project) === resolvedScopeDir && isDir(t.project) && (t.session && isDir(t.session) || t.run && isDir(t.run))) {
+          seen.set(t.id, t);
+        }
+      }
+      if (isDemoScope && isDir(this.ecDemoRoot)) {
+        for (const s of this.ecDiscoverSessionsForProject(this.ecDemoRoot)) {
+          s.isDemo = true;
+          s.label = "Kestrel Studio (Demo) \xB7 QA Loop";
+          seen.set(s.id, s);
+        }
+      }
+      return [...seen.values()];
+    }
     const projectState = this.readProjectState();
     const candidates = /* @__PURE__ */ new Set([
       ...projectState.localPath ? [projectState.localPath] : [],
@@ -39386,7 +39662,8 @@ var BuilderSuiteManager = class {
     }
     return [...seen.values()];
   }
-  ecResolveTarget(opts = {}, rootPaths = []) {
+  ecResolveTarget(opts = {}, rootPaths = [], projectScope = null) {
+    const effScope = opts.project || projectScope || null;
     if (opts.project && (opts.session || opts.run)) {
       const proj = path2.resolve(opts.project);
       const sess = opts.session ? path2.resolve(opts.session) : null;
@@ -39403,25 +39680,25 @@ var BuilderSuiteManager = class {
         against: opts.against ? path2.resolve(opts.against) : null,
         hasActiveMarker: isFile(path2.join(proj, this.engines.ecProject.QA_DIR, ".active-run"))
       };
-      this.ecRememberTarget(target);
-      return { target, sessions: this.ecListSessions({ rootPaths }) };
+      this.ecRememberTarget(target, proj);
+      return { target, sessions: this.ecListSessions({ rootPaths, projectScope: proj }) };
     }
-    const sessions = this.ecListSessions({ rootPaths });
+    const sessions = this.ecListSessions({ rootPaths, projectScope: effScope });
     if (opts.targetId) {
       const found = sessions.find((s) => s.id === opts.targetId);
       if (found) {
-        this.ecRememberTarget(found);
+        this.ecRememberTarget(found, effScope);
         return { target: found, sessions };
       }
     }
-    const reg = this.ecReadRegistry();
-    const activeId = this.ecActiveTarget?.id || reg.activeTargetId;
+    const reg = this.ecReadRegistry(effScope);
+    const activeId = effScope ? reg.activeTargetId : this.ecActiveTarget?.id || reg.activeTargetId;
     if (activeId) {
       const found = sessions.find((s) => s.id === activeId);
       if (found) return { target: found, sessions };
     }
     const realFirst = sessions.find((s) => !s.isDemo) || sessions[0] || null;
-    if (realFirst) this.ecActiveTarget = realFirst;
+    if (realFirst && !effScope) this.ecActiveTarget = realFirst;
     return { target: realFirst, sessions };
   }
   ecSynthesizeHumanSummary(target, rawState) {
@@ -40098,10 +40375,9 @@ var BuilderSuiteManager = class {
       combinedPatchPath: latestCombinedPatch || latestFallbackPatch
     };
   }
-  ecBuildState(opts = {}, rootPaths = []) {
-    const { target, sessions } = this.ecResolveTarget(opts, rootPaths);
+  ecBuildState(opts = {}, rootPaths = [], projectScope = null) {
+    const { target, sessions } = this.ecResolveTarget(opts, rootPaths, projectScope);
     if (!target) {
-      this.ecLastRegistry = null;
       return {
         hasSession: false,
         activeTarget: null,
@@ -40119,6 +40395,7 @@ var BuilderSuiteManager = class {
       buildIdCache: this.ecBuildIdCache
     });
     this.ecLastRegistry = built.registry;
+    this.ecLastRegistryByProject.set(this.projectScopeKey(target.project), built.registry);
     const humanSummary = this.ecSynthesizeHumanSummary(target, built.state);
     return {
       hasSession: true,
@@ -40129,11 +40406,23 @@ var BuilderSuiteManager = class {
       humanSummary
     };
   }
-  ecReadMedia({ token, targetId, offset = 0, chunkBytes = 512 * 1024, preview = false }, rootPaths = []) {
-    if (!this.ecLastRegistry || targetId) {
-      this.ecBuildState({ targetId }, rootPaths);
+  ecReadMedia({ token, targetId, projectPath, offset = 0, chunkBytes = 512 * 1024, preview = false }, rootPaths = []) {
+    const scope = projectPath || rootPaths && rootPaths[0] || null;
+    let reg = scope ? this.ecLastRegistryByProject.get(this.projectScopeKey(scope)) : this.ecLastRegistry;
+    if (!reg || targetId) {
+      this.ecBuildState({ targetId, project: projectPath || void 0 }, rootPaths, scope);
+      reg = (scope ? this.ecLastRegistryByProject.get(this.projectScopeKey(scope)) : null) || this.ecLastRegistry;
     }
-    const entry = this.ecLastRegistry?.resolve(token);
+    let entry = reg?.resolve(token);
+    if (!entry) {
+      for (const r2 of this.ecLastRegistryByProject.values()) {
+        const hit = r2?.resolve(token);
+        if (hit) {
+          entry = hit;
+          break;
+        }
+      }
+    }
     if (!entry) throw new Error(`Error Checker media token not found: ${token}`);
     const totalBytes = entry.size;
     const isText = entry.mime.startsWith("text/") || entry.mime.startsWith("application/json");
@@ -40313,7 +40602,7 @@ var BuilderSuiteManager = class {
       status: "PASS",
       evidence: "Exercised Cmd+K search and timeline scrub interactively; identical responsiveness to baseline."
     });
-    this.fbUpsertContract(fbPath, { id: "kestrel-studio-demo", setActive: true });
+    this.fbUpsertContract(fbPath, { id: "kestrel-studio-demo", setActive: true, projectScope: this.ecDemoRoot });
     const optDemoDir = path2.join(this.dataDir, "demo", "kestrel-studio-opt");
     if (isDir(optDemoDir)) fs2.rmSync(optDemoDir, { recursive: true, force: true });
     fs2.mkdirSync(optDemoDir, { recursive: true });
@@ -40759,7 +41048,7 @@ var BuilderSuiteManager = class {
         "Crossed the Ambitious Goal (86.1 fps, +94.8% lossless) on the Task-Area scope with 0 regressions. Ready to hand off to 3. Error Checker.",
         "status"
       );
-      this.optSetActiveCampaign(optDemoDir, "Kestrel Studio (Demo)");
+      this.optSetActiveCampaign(optDemoDir, { label: "Kestrel Studio (Demo)", projectPath: this.ecDemoRoot, setActive: true });
     } catch {
     }
     if (isDir(this.ecDemoRoot)) fs2.rmSync(this.ecDemoRoot, { recursive: true, force: true });
@@ -40803,23 +41092,44 @@ var BuilderSuiteManager = class {
       errorCheckerScope: "entire-app",
       errorCheckerMode: "loop",
       taskBrief: "Polish timeline toolbar geometry, maximize canvas layout, and export sheet responsiveness.",
-      customFocusArea: "Sources/UI/TimelineToolbarView.swift, Sources/UI/ExportSheetView.swift"
+      customFocusArea: "Sources/UI/TimelineToolbarView.swift, Sources/UI/ExportSheetView.swift",
+      projectPath: ecDemo.root
     });
-    this.clearActivity();
+    this.clearActivity(ecDemo.root);
   }
   // ==========================================================================
-  // 8. UNIFIED SUITE PAYLOAD (for open_builder_suite & bs_get_state)
+  // 8. UNIFIED SUITE PAYLOAD (for open_builder_suite & bs_get_state — Strictly Scoped!)
   // ==========================================================================
-  buildUnifiedPayload({ attachedRoots = [], focusScreen = null, focusSubview = null, focusId = null, ecOpts = {} } = {}) {
-    const project = this.readProjectState();
-    const workflow = this.readWorkflowState();
-    const projectScope = project.localPath || project.githubSlug || project.projectName || null;
-    let activity = this.readActivity(projectScope);
-    const lastCompletedActivity = this.readLastCompletedActivity(projectScope);
-    const agentNote = this.readAgentNote(projectScope);
-    const featureBuilder = this.fbBuildState();
-    const optimizer = this.optBuildState();
-    const errorChecker = this.ecBuildState(ecOpts || {}, attachedRoots);
+  buildUnifiedPayload({
+    attachedRoots = [],
+    projectScope = null,
+    focusScreen = null,
+    focusSubview = null,
+    focusId = null,
+    optOpts = {},
+    ecOpts = {}
+  } = {}) {
+    const validRoots = (attachedRoots || []).filter((r2) => isDir(r2));
+    const effectiveScope = (projectScope && String(projectScope).trim() ? String(projectScope).trim() : "") || validRoots[0] || null;
+    const project = this.readProjectState(effectiveScope);
+    const resolvedScope = project.localPath || project.githubSlug || project.githubUrl || project.projectName || effectiveScope || null;
+    const workflow = this.readWorkflowState(resolvedScope);
+    let activity = this.readActivity(resolvedScope);
+    const lastCompletedActivity = this.readLastCompletedActivity(resolvedScope);
+    const agentNote = this.readAgentNote(resolvedScope);
+    const featureBuilder = this.fbBuildState(null, resolvedScope);
+    const optimizer = this.optBuildState(optOpts?.campaignDir || "", resolvedScope);
+    const errorChecker = this.ecBuildState(
+      { ...ecOpts || {}, project: ecOpts?.project || project.localPath || void 0 },
+      validRoots,
+      resolvedScope
+    );
+    if (activity?.active && activity.tool === "optimizer" && activity.kind === "launching" && optimizer?.has_campaign) {
+      activity = null;
+    }
+    if (activity?.active && activity.tool === "feature-builder" && activity.kind === "launching" && featureBuilder?.hasContract) {
+      activity = null;
+    }
     if (activity?.active && activity.tool === "error-checker" && errorChecker?.humanSummary?.truthfulStatus?.isDone && errorChecker.humanSummary.loopExit?.ts) {
       const actTs = Date.parse(activity.updatedAt || activity.startedAt || "");
       const exitTs = Date.parse(errorChecker.humanSummary.loopExit.ts);
@@ -40987,6 +41297,34 @@ async function main() {
       };
     }
   );
+  const sessionProjectMap = /* @__PURE__ */ new Map();
+  const extractSessionKey = (extra) => {
+    const sid = extra?.sessionId || extra?._meta?.conversationId || extra?._meta?.threadId || extra?._meta?.["com.google.antigravity/conversationId"] || "";
+    return sid ? String(sid).trim() : "";
+  };
+  const rememberSessionProject = (extra, projectScope) => {
+    const sk = extractSessionKey(extra);
+    if (sk && projectScope && String(projectScope).trim()) {
+      sessionProjectMap.set(sk, String(projectScope).trim());
+    }
+  };
+  const resolveEffectiveScope = (extra, explicitScope, attachedRoots = []) => {
+    if (explicitScope && String(explicitScope).trim()) {
+      const clean = String(explicitScope).trim();
+      rememberSessionProject(extra, clean);
+      return clean;
+    }
+    const validRoots = (attachedRoots || []).filter((r2) => typeof r2 === "string" && r2.trim());
+    if (validRoots.length > 0) {
+      rememberSessionProject(extra, validRoots[0]);
+      return validRoots[0];
+    }
+    const sk = extractSessionKey(extra);
+    if (sk && sessionProjectMap.has(sk)) {
+      return sessionProjectMap.get(sk);
+    }
+    return null;
+  };
   K3(
     server,
     "open_builder_suite",
@@ -41014,27 +41352,34 @@ async function main() {
         }
       }
     },
-    async ({ screen, subview, projectPath, project, session, campaignDir, githubUrl, focusId, note } = {}) => {
+    async ({ screen, subview, projectPath, project, session, campaignDir, githubUrl, focusId, note } = {}, extra) => {
       try {
         const attachedRoots = await listAttachedRoots(server);
-        const resolvedFolder = projectPath || project;
+        const resolvedFolder = projectPath || project || "";
         const isToolScreen = screen === "feature-builder" || screen === "optimizer" || screen === "error-checker";
-        await manager.detectProject({
-          folderPath: resolvedFolder,
-          githubUrl,
+        const priorSessionScope = !resolvedFolder && !githubUrl && !attachedRoots.length ? resolveEffectiveScope(extra, "", []) : "";
+        const detectedProject = await manager.detectProject({
+          folderPath: resolvedFolder || (priorSessionScope && fs3.existsSync(priorSessionScope) ? priorSessionScope : ""),
+          githubUrl: githubUrl || (!resolvedFolder && priorSessionScope && priorSessionScope.startsWith("http") ? priorSessionScope : ""),
           attachedRoots,
           preserveConfirmed: true,
           autoConfirm: Boolean(isToolScreen && (resolvedFolder || githubUrl || session || campaignDir))
         });
+        const projectScope = resolveEffectiveScope(
+          extra,
+          detectedProject?.localPath || detectedProject?.githubUrl || resolvedFolder || githubUrl || "",
+          attachedRoots
+        ) || "";
         if (campaignDir) {
           try {
-            manager.optRegisterCampaign(campaignDir, { setActive: true });
-          } catch {
+            manager.optSetActiveCampaign(campaignDir, { projectPath: projectScope, setActive: true });
+          } catch (optErr) {
+            console.error("[builder-suite_suite] optSetActiveCampaign warning:", optErr?.message || optErr);
           }
         }
-        if (session || resolvedFolder) {
+        if (session || projectScope) {
           try {
-            manager.ecResolveTarget({ project: resolvedFolder, session }, attachedRoots);
+            manager.ecResolveTarget({ project: projectScope || resolvedFolder || void 0, session }, attachedRoots, projectScope || null);
           } catch {
           }
         }
@@ -41042,16 +41387,18 @@ async function main() {
           manager.saveAgentNote({
             note: String(note).trim(),
             tool: screen || void 0,
-            projectPath: resolvedFolder || attachedRoots[0] || void 0
+            projectPath: projectScope || attachedRoots[0] || void 0
           });
         }
         const payload = boundPayloadForTrajectory(
           manager.buildUnifiedPayload({
             attachedRoots,
+            projectScope: projectScope || null,
             focusScreen: screen || null,
             focusSubview: subview || null,
             focusId: focusId || null,
-            ecOpts: { project: resolvedFolder || void 0, session: session || void 0 }
+            optOpts: { campaignDir: campaignDir || void 0 },
+            ecOpts: { project: projectScope || resolvedFolder || void 0, session: session || void 0 }
           })
         );
         return {
@@ -41074,17 +41421,22 @@ async function main() {
       },
       _meta: { ui: { visibility: ["model", "app"] } }
     },
-    async ({ folderPath, githubUrl } = {}) => {
+    async ({ folderPath, githubUrl } = {}, extra) => {
       try {
         const attachedRoots = await listAttachedRoots(server);
-        await manager.detectProject({
+        const detected = await manager.detectProject({
           folderPath,
           githubUrl,
           attachedRoots,
           preserveConfirmed: false
         });
+        const projectScope = resolveEffectiveScope(
+          extra,
+          detected?.localPath || detected?.githubUrl || folderPath || githubUrl || "",
+          attachedRoots
+        );
         const payload = boundPayloadForTrajectory(
-          manager.buildUnifiedPayload({ attachedRoots, focusScreen: "setup-project" })
+          manager.buildUnifiedPayload({ attachedRoots, projectScope, focusScreen: "setup-project" })
         );
         return {
           content: [{ type: "text", text: summarizeSuite(payload, "Detected project & platform.") }],
@@ -41109,12 +41461,17 @@ async function main() {
       },
       _meta: { ui: { visibility: ["model", "app"] } }
     },
-    async (args) => {
+    async (args, extra) => {
       try {
         const attachedRoots = await listAttachedRoots(server);
-        manager.confirmProject(args);
+        const confirmed = manager.confirmProject(args);
+        const projectScope = resolveEffectiveScope(
+          extra,
+          confirmed?.localPath || confirmed?.githubUrl || args.localPath || args.githubUrl || "",
+          attachedRoots
+        );
         const payload = boundPayloadForTrajectory(
-          manager.buildUnifiedPayload({ attachedRoots, focusScreen: "setup-tools" })
+          manager.buildUnifiedPayload({ attachedRoots, projectScope, focusScreen: "setup-tools" })
         );
         return {
           content: [{ type: "text", text: summarizeSuite(payload, "Confirmed project & platform.") }],
@@ -41138,16 +41495,18 @@ async function main() {
         errorCheckerScope: external_exports.enum(["task-area", "entire-app"]).optional(),
         errorCheckerMode: external_exports.enum(["loop", "check", "baseline"]).optional(),
         taskBrief: external_exports.string().optional(),
-        customFocusArea: external_exports.string().optional()
+        customFocusArea: external_exports.string().optional(),
+        projectPath: external_exports.string().optional()
       },
       _meta: { ui: { visibility: ["model", "app"] } }
     },
-    async (args) => {
+    async (args, extra) => {
       try {
         const attachedRoots = await listAttachedRoots(server);
-        const wf = manager.confirmWorkflow(args);
+        const projectScope = resolveEffectiveScope(extra, args.projectPath || "", attachedRoots);
+        const wf = manager.confirmWorkflow({ ...args, projectPath: projectScope || args.projectPath });
         const payload = boundPayloadForTrajectory(
-          manager.buildUnifiedPayload({ attachedRoots, focusScreen: wf.order[0] })
+          manager.buildUnifiedPayload({ attachedRoots, projectScope, focusScreen: wf.order[0] })
         );
         return {
           content: [{ type: "text", text: summarizeSuite(payload, "Confirmed Builder Suite workflow.") }],
@@ -41188,14 +41547,22 @@ async function main() {
         nextSteps: external_exports.array(external_exports.string()).optional().describe("Numbered plain-English next steps for the user."),
         steps: external_exports.array(external_exports.object({ label: external_exports.string(), status: external_exports.enum(["pending", "active", "done"]) })).optional(),
         projectPath: external_exports.string().optional(),
+        campaignDir: external_exports.string().optional(),
         done: external_exports.boolean().optional()
       },
       _meta: { ui: { visibility: ["model", "app"] } }
     },
-    async (args) => {
+    async (args, extra) => {
       try {
         const attachedRoots = await listAttachedRoots(server);
-        const resolvedProjectPath = args.projectPath || attachedRoots[0] || void 0;
+        const resolvedProjectPath = resolveEffectiveScope(extra, args.projectPath || "", attachedRoots) || void 0;
+        if (args.campaignDir) {
+          try {
+            manager.optSetActiveCampaign(args.campaignDir, { projectPath: resolvedProjectPath || "", setActive: true });
+          } catch (optErr) {
+            console.error("[builder-suite_suite] optSetActiveCampaign warning:", optErr?.message || optErr);
+          }
+        }
         const normalized = {
           projectPath: resolvedProjectPath,
           tool: args.tool || args.stage || "suite",
@@ -41219,7 +41586,13 @@ async function main() {
         } else {
           manager.writeActivity(normalized);
         }
-        const payload = boundPayloadForTrajectory(manager.buildUnifiedPayload({ attachedRoots }));
+        const payload = boundPayloadForTrajectory(
+          manager.buildUnifiedPayload({
+            attachedRoots,
+            projectScope: resolvedProjectPath || null,
+            optOpts: { campaignDir: args.campaignDir || void 0 }
+          })
+        );
         return {
           content: [
             {
@@ -41240,14 +41613,24 @@ async function main() {
       title: "Get Unified Builder Suite State",
       description: "App-only fast state refresh for the Builder Suite MCP App.",
       inputSchema: {
-        focusScreen: external_exports.enum(["setup-project", "setup-tools", "feature-builder", "optimizer", "error-checker"]).optional()
+        focusScreen: external_exports.enum(["setup-project", "setup-tools", "feature-builder", "optimizer", "error-checker"]).optional(),
+        projectPath: external_exports.string().optional(),
+        campaignDir: external_exports.string().optional(),
+        session: external_exports.string().optional()
       },
       _meta: { ui: { visibility: ["app"] } }
     },
-    async ({ focusScreen } = {}) => {
+    async ({ focusScreen, projectPath, campaignDir, session } = {}, extra) => {
       try {
         const attachedRoots = await listAttachedRoots(server);
-        const payload = manager.buildUnifiedPayload({ attachedRoots, focusScreen: focusScreen || null });
+        const projectScope = resolveEffectiveScope(extra, projectPath || "", attachedRoots);
+        const payload = manager.buildUnifiedPayload({
+          attachedRoots,
+          projectScope,
+          focusScreen: focusScreen || null,
+          optOpts: { campaignDir: campaignDir || void 0 },
+          ecOpts: { project: projectScope || void 0, session: session || void 0 }
+        });
         return {
           content: [{ type: "text", text: summarizeSuite(payload) }],
           structuredContent: payload
@@ -41265,7 +41648,7 @@ async function main() {
       inputSchema: {},
       _meta: { ui: { visibility: ["app"] } }
     },
-    async () => {
+    async (_args, extra) => {
       try {
         const picked = await pickFolderNative();
         if (picked.cancelled) {
@@ -41282,7 +41665,8 @@ async function main() {
         }
         const attachedRoots = await listAttachedRoots(server);
         await manager.detectProject({ folderPath: picked.path, attachedRoots, preserveConfirmed: false });
-        const payload = manager.buildUnifiedPayload({ attachedRoots, focusScreen: "setup-project" });
+        const projectScope = resolveEffectiveScope(extra, picked.path, attachedRoots);
+        const payload = manager.buildUnifiedPayload({ attachedRoots, projectScope, focusScreen: "setup-project" });
         return {
           content: [{ type: "text", text: `Picked folder: ${picked.path}` }],
           structuredContent: { pickedPath: picked.path, ...payload }
@@ -41300,12 +41684,14 @@ async function main() {
       inputSchema: {},
       _meta: { ui: { visibility: ["app"] } }
     },
-    async () => {
+    async (_args, extra) => {
       try {
         const attachedRoots = await listAttachedRoots(server);
         manager.seedFullSuiteDemo();
+        const projectScope = resolveEffectiveScope(extra, manager.ecDemoRoot, attachedRoots);
         const payload = manager.buildUnifiedPayload({
           attachedRoots,
+          projectScope,
           focusScreen: "feature-builder"
         });
         return {
@@ -41325,19 +41711,21 @@ async function main() {
       inputSchema: {
         title: external_exports.string().min(1),
         target: external_exports.string().min(1),
-        contractPath: external_exports.string().optional()
+        contractPath: external_exports.string().optional(),
+        projectPath: external_exports.string().optional()
       },
       _meta: { ui: { visibility: ["model", "app"] } }
     },
-    async ({ title, target, contractPath }) => {
+    async ({ title, target, contractPath, projectPath }, extra) => {
       try {
+        const attachedRoots = await listAttachedRoots(server);
+        const projectScope = resolveEffectiveScope(extra, projectPath || "", attachedRoots);
         const id = `${slugify3(title)}-${crypto2.randomBytes(2).toString("hex")}`;
         const filePath = contractPath?.trim() ? path3.resolve(contractPath.trim()) : path3.join(manager.fbContractsDir, `${id}.json`);
         engines.fbLedger.initLedger(filePath, { title, target });
-        const entry = manager.fbUpsertContract(filePath, { id, setActive: true });
-        const attachedRoots = await listAttachedRoots(server);
+        const entry = manager.fbUpsertContract(filePath, { id, setActive: true, projectScope });
         const payload = boundPayloadForTrajectory(
-          manager.buildUnifiedPayload({ attachedRoots, focusScreen: "feature-builder" })
+          manager.buildUnifiedPayload({ attachedRoots, projectScope, focusScreen: "feature-builder" })
         );
         return {
           content: [{ type: "text", text: `Initialized Feature Builder contract "${title}" (contractId: ${entry.id}).` }],
@@ -41707,18 +42095,22 @@ async function main() {
     {
       title: "Feature Builder: Switch Active Contract",
       description: "App-only switcher between Feature Builder contracts.",
-      inputSchema: { contractId: external_exports.string().min(1) },
+      inputSchema: { contractId: external_exports.string().min(1), projectPath: external_exports.string().optional() },
       _meta: { ui: { visibility: ["app"] } }
     },
-    async ({ contractId }) => {
+    async ({ contractId, projectPath }, extra) => {
       try {
+        const attachedRoots = await listAttachedRoots(server);
+        const projectScope = resolveEffectiveScope(extra, projectPath || "", attachedRoots);
         const idx = manager.fbReadIndex();
         const found = idx.contracts.find((c) => c.id === contractId);
         if (!found) throw new Error(`Contract "${contractId}" not found.`);
         idx.activeContractId = found.id;
         manager.fbWriteIndex(idx);
-        const attachedRoots = await listAttachedRoots(server);
-        const payload = manager.buildUnifiedPayload({ attachedRoots, focusScreen: "feature-builder" });
+        if (projectScope) {
+          manager.fbUpsertContract(found.filePath, { id: found.id, setActive: true, projectScope });
+        }
+        const payload = manager.buildUnifiedPayload({ attachedRoots, projectScope, focusScreen: "feature-builder" });
         return {
           content: [{ type: "text", text: `Switched Feature Builder to "${found.title}".` }],
           structuredContent: payload
@@ -41735,14 +42127,17 @@ async function main() {
       description: "Locks the user's Modest, Ambitious, or Custom optimization goal in goals.json.",
       inputSchema: {
         campaignDir: external_exports.string().optional(),
+        projectPath: external_exports.string().optional(),
         choice: external_exports.enum(["modest", "ambitious", "custom"]),
         custom_target: external_exports.number().optional()
       },
       _meta: { ui: { visibility: ["model", "app"] } }
     },
-    async ({ campaignDir, choice, custom_target }) => {
+    async ({ campaignDir, projectPath, choice, custom_target }, extra) => {
       try {
-        const resolved = manager.optResolveCampaignDir(campaignDir);
+        const attachedRoots = await listAttachedRoots(server);
+        const projectScope = resolveEffectiveScope(extra, projectPath || "", attachedRoots);
+        const resolved = manager.optResolveCampaignDir(campaignDir, projectScope);
         if (!resolved) throw new Error("No active Optimizer campaign directory.");
         const goalsPath = path3.join(resolved, "goals.json");
         if (!fs3.existsSync(goalsPath)) throw new Error("No goals.json recorded yet.");
@@ -41767,9 +42162,13 @@ async function main() {
         fs3.writeFileSync(goalsPath, JSON.stringify(goals, null, 2) + "\n", "utf8");
         fs3.writeFileSync(path3.join(resolved, "goal_selected.flag"), `${choice}
 `, "utf8");
-        const attachedRoots = await listAttachedRoots(server);
         const payload = boundPayloadForTrajectory(
-          manager.buildUnifiedPayload({ attachedRoots, focusScreen: "optimizer" })
+          manager.buildUnifiedPayload({
+            attachedRoots,
+            projectScope,
+            focusScreen: "optimizer",
+            optOpts: { campaignDir: resolved }
+          })
         );
         return {
           content: [{ type: "text", text: `Locked Optimizer goal: ${choice}` }],
@@ -41787,14 +42186,17 @@ async function main() {
       description: "Appends a user steering note or agent update into MEMORY.md and the Optimizer thread feed.",
       inputSchema: {
         campaignDir: external_exports.string().optional(),
+        projectPath: external_exports.string().optional(),
         author: external_exports.enum(["user", "agent"]).default("agent"),
         note: external_exports.string().min(1)
       },
       _meta: { ui: { visibility: ["model", "app"] } }
     },
-    async ({ campaignDir, author, note }) => {
+    async ({ campaignDir, projectPath, author, note }, extra) => {
       try {
-        const resolved = manager.optResolveCampaignDir(campaignDir);
+        const attachedRoots = await listAttachedRoots(server);
+        const projectScope = resolveEffectiveScope(extra, projectPath || "", attachedRoots);
+        const resolved = manager.optResolveCampaignDir(campaignDir, projectScope);
         if (!resolved) throw new Error("No active Optimizer campaign directory.");
         const memPath = path3.join(resolved, "MEMORY.md");
         const existing = fs3.existsSync(memPath) ? fs3.readFileSync(memPath, "utf8") : "# MEMORY\n\n## User Steering Notes\n";
@@ -41807,9 +42209,13 @@ ${line}` : `${existing.trimEnd()}
 ${line}`;
         fs3.writeFileSync(memPath, next, "utf8");
         manager.optAppendThreadMessage(resolved, author, note.trim(), "steering");
-        const attachedRoots = await listAttachedRoots(server);
         const payload = boundPayloadForTrajectory(
-          manager.buildUnifiedPayload({ attachedRoots, focusScreen: "optimizer" })
+          manager.buildUnifiedPayload({
+            attachedRoots,
+            projectScope,
+            focusScreen: "optimizer",
+            optOpts: { campaignDir: resolved }
+          })
         );
         return {
           content: [{ type: "text", text: `Logged ${author} steering note to MEMORY.md.` }],
@@ -41851,6 +42257,7 @@ ${line}`;
       description: "App-only persistence of Stage 1 selected targets into benchmark_scope.json (no RL budget committed yet).",
       inputSchema: {
         campaignDir: external_exports.string().optional(),
+        projectPath: external_exports.string().optional(),
         preset_id: external_exports.string().default("custom"),
         optimize_everything: external_exports.boolean().default(false),
         selected_projects: external_exports.array(
@@ -41864,9 +42271,11 @@ ${line}`;
       },
       _meta: { ui: { visibility: ["app"] } }
     },
-    async (args) => {
+    async (args, extra) => {
       try {
-        const resolved = manager.optResolveCampaignDir(args.campaignDir);
+        const attachedRoots = await listAttachedRoots(server);
+        const projectScope = resolveEffectiveScope(extra, args.projectPath || "", attachedRoots);
+        const resolved = manager.optResolveCampaignDir(args.campaignDir, projectScope);
         if (!resolved) throw new Error("No active Optimizer campaign directory.");
         if (!args.selected_projects.length) throw new Error("Select at least one optimization target first.");
         const scopeRecord = {
@@ -41904,8 +42313,13 @@ ${line}`;
           `Selected ${args.selected_projects.length} target(s) for untouched baseline benchmarking: ${args.selected_projects.map((p2) => p2.title || p2.id).join(", ")}.`,
           "scope"
         );
-        const attachedRoots = await listAttachedRoots(server);
-        const payload = manager.buildUnifiedPayload({ attachedRoots, focusScreen: "optimizer", focusSubview: "roi" });
+        const payload = manager.buildUnifiedPayload({
+          attachedRoots,
+          projectScope,
+          focusScreen: "optimizer",
+          focusSubview: "roi",
+          optOpts: { campaignDir: resolved }
+        });
         return {
           content: [{ type: "text", text: `Saved benchmark_scope.json (${args.selected_projects.length} targets).` }],
           structuredContent: payload
@@ -41922,6 +42336,7 @@ ${line}`;
       description: "App-only persistence of confirmed per-target hours, Neon workers, lossless policy, assembly opt-in, and hard caps.",
       inputSchema: {
         campaignDir: external_exports.string().optional(),
+        projectPath: external_exports.string().optional(),
         preset_id: external_exports.string().default("custom"),
         optimize_everything: external_exports.boolean().default(false),
         selected_goal: external_exports.string().nullable().optional(),
@@ -41941,9 +42356,11 @@ ${line}`;
       },
       _meta: { ui: { visibility: ["app"] } }
     },
-    async (args) => {
+    async (args, extra) => {
       try {
-        const resolved = manager.optResolveCampaignDir(args.campaignDir);
+        const attachedRoots = await listAttachedRoots(server);
+        const projectScope = resolveEffectiveScope(extra, args.projectPath || "", attachedRoots);
+        const resolved = manager.optResolveCampaignDir(args.campaignDir, projectScope);
         if (!resolved) throw new Error("No active Optimizer campaign directory.");
         if (!args.selected_projects.length) throw new Error("Select at least one target before launching.");
         const totals = estimateSelectionTotals(args.selected_projects, args.assembly_addon);
@@ -41966,11 +42383,12 @@ ${line}`;
           `Confirmed RL launch plan (${args.selected_projects.length} targets \xB7 ${totals.total_wall_hours}h \xB7 ~${totals.ultra_5x_weekly_pct.nominal}% U5x / ~${totals.ultra_20x_weekly_pct.nominal}% U20x \xB7 goal=${args.selected_goal || "default"}).`,
           "launch"
         );
-        const attachedRoots = await listAttachedRoots(server);
         const payload = manager.buildUnifiedPayload({
           attachedRoots,
+          projectScope,
           focusScreen: "optimizer",
-          focusSubview: "benchmarks"
+          focusSubview: "benchmarks",
+          optOpts: { campaignDir: resolved }
         });
         return {
           content: [{ type: "text", text: `Saved user_selection.json (${totals.total_wall_hours}h).` }],
@@ -41986,14 +42404,20 @@ ${line}`;
     {
       title: "Optimizer: Switch Active Campaign",
       description: "App-only switcher between Optimizer campaign directories.",
-      inputSchema: { campaignDir: external_exports.string().min(1) },
+      inputSchema: { campaignDir: external_exports.string().min(1), projectPath: external_exports.string().optional() },
       _meta: { ui: { visibility: ["app"] } }
     },
-    async ({ campaignDir }) => {
+    async ({ campaignDir, projectPath }, extra) => {
       try {
-        manager.optResolveCampaignDir(campaignDir);
         const attachedRoots = await listAttachedRoots(server);
-        const payload = manager.buildUnifiedPayload({ attachedRoots, focusScreen: "optimizer" });
+        const projectScope = resolveEffectiveScope(extra, projectPath || "", attachedRoots);
+        const resolved = manager.optResolveCampaignDir(campaignDir, projectScope);
+        const payload = manager.buildUnifiedPayload({
+          attachedRoots,
+          projectScope,
+          focusScreen: "optimizer",
+          optOpts: { campaignDir: resolved }
+        });
         return {
           content: [{ type: "text", text: `Switched Optimizer campaign to ${campaignDir}.` }],
           structuredContent: payload
@@ -42017,10 +42441,11 @@ ${line}`;
       },
       _meta: { ui: { visibility: ["app"] } }
     },
-    async (args = {}) => {
+    async (args = {}, extra) => {
       try {
         const attachedRoots = await listAttachedRoots(server);
-        const ec = manager.ecBuildState(args, attachedRoots);
+        const projectScope = resolveEffectiveScope(extra, args.project || "", attachedRoots);
+        const ec = manager.ecBuildState(args, attachedRoots, projectScope);
         if (args.lastStateHash && args.lastStateHash === ec.stateHash) {
           return {
             content: [{ type: "text", text: `Unchanged (${ec.stateHash})` }],
@@ -42044,16 +42469,18 @@ ${line}`;
       inputSchema: {
         token: external_exports.string().regex(/^[0-9a-f]{16}$/),
         targetId: external_exports.string().optional(),
+        projectPath: external_exports.string().optional(),
         offset: external_exports.number().int().min(0).optional(),
         chunkBytes: external_exports.number().int().min(1024).max(2 * 1024 * 1024).optional(),
         preview: external_exports.boolean().optional()
       },
       _meta: { ui: { visibility: ["app"] } }
     },
-    async (args) => {
+    async (args, extra) => {
       try {
         const attachedRoots = await listAttachedRoots(server);
-        const res = manager.ecReadMedia(args, attachedRoots);
+        const projectScope = resolveEffectiveScope(extra, args.projectPath || "", attachedRoots);
+        const res = manager.ecReadMedia({ ...args, projectPath: projectScope || args.projectPath }, attachedRoots);
         return {
           content: [{ type: "text", text: `Loaded Error Checker media ${args.token} (${res.kind})` }],
           structuredContent: res

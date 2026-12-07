@@ -50,11 +50,16 @@ export function renderErrorCheckerWorkspace(
           : "Focused Area QA";
 
   if (!ec?.hasSession || !ec.state) {
+    const actForEc = payload.activity?.active && payload.activity.tool === "error-checker" ? payload.activity : null;
+    const doneForEc = payload.lastCompletedActivity?.tool === "error-checker" ? payload.lastCompletedActivity : null;
     const alreadyLaunched =
       (wf.confirmed && wf.tools.errorChecker && wf.activeStage === "error-checker") ||
-      (payload.activity?.active && payload.activity.tool === "error-checker");
+      Boolean(actForEc) ||
+      Boolean(doneForEc);
 
     if (alreadyLaunched) {
+      const refTs = Date.parse(actForEc?.updatedAt || actForEc?.startedAt || wf.confirmedAt || "");
+      const isStale = !actForEc && !doneForEc && !Number.isNaN(refTs) && Date.now() - refTs > 10 * 60 * 1000;
       return renderLaunchingCard({
         toolBadge: "3. Error Checker",
         title: `Starting ${payload.project.platformLabel || platform} Error Checker on ${payload.project.projectName || "your project"}…`,
@@ -62,12 +67,14 @@ export function renderErrorCheckerWorkspace(
         platformLabel: payload.project.platformLabel || platform,
         scopeLabel: `${scopeLabel} · ${wf.errorCheckerMode}`,
         detail: copy.ecEmptyDesc,
-        elapsed: fmtElapsed(payload.activity?.startedAt || wf.confirmedAt),
+        elapsed: fmtElapsed(actForEc?.startedAt || doneForEc?.completedAt || wf.confirmedAt),
         canMessage,
         resendBtnId: "btn-ec-start-qa",
         copyBtnId: "btn-copy-launch-prompt",
         guard,
         lastSentNote,
+        stale: isStale,
+        completedBrief: doneForEc,
       });
     }
 

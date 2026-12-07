@@ -245,62 +245,130 @@ export function renderLaunchingCard(opts: {
   copyBtnId: string;
   guard: ActionGuardState;
   lastSentNote: string;
+  stale?: boolean;
+  completedBrief?: {
+    title?: string;
+    step?: string;
+    detail?: string;
+    steps?: Array<{ label: string; status: string }>;
+  } | null;
 }): string {
   const refreshBtn = guardedBtn("refresh-launch", opts.guard, `${ICONS.refresh} Refresh Now`, {
     busyText: "Refreshing…",
     sentText: "Refreshed",
   });
-  const resendBtn = guardedBtn(opts.resendBtnId, opts.guard, "Re-send Prompt to Thread", {
-    busyText: "Sending…",
-    sentText: "Sent to Thread",
-    sendsPrompt: true,
-  });
+  const resendBtn = guardedBtn(
+    opts.resendBtnId,
+    opts.guard,
+    opts.completedBrief ? "Ask Gemini to Reload Results" : "Re-send Prompt to Thread",
+    {
+      busyText: "Sending…",
+      sentText: "Sent to Thread",
+      sendsPrompt: true,
+    }
+  );
+  const hasDoneBrief = Boolean(opts.completedBrief);
+  const isIdleStale = Boolean(opts.stale && !hasDoneBrief);
+  const isActivelyRunning = !hasDoneBrief && !isIdleStale;
+
+  const statusPillHtml = hasDoneBrief
+    ? `<span class="mf-status-pill mf-pill-warning">Agent Finished · Sync Needed</span>`
+    : isIdleStale
+      ? `<span class="mf-status-pill mf-pill-warning">Waiting · No live update (${esc(opts.elapsed)})</span>`
+      : `<span class="mf-status-pill mf-pill-success" data-live-elapsed="true">Running · ${esc(opts.elapsed)}</span>`;
+
+  const headline = hasDoneBrief
+    ? opts.completedBrief?.title || `${opts.toolBadge} Finished on ${opts.projectName}`
+    : isIdleStale
+      ? `${opts.toolBadge} hasn't reported new results yet (${opts.projectName})`
+      : opts.title;
+
+  const subDetail = hasDoneBrief
+    ? opts.completedBrief?.detail || opts.completedBrief?.step || opts.detail
+    : isIdleStale
+      ? "No recent live status update has arrived from your chat thread. Gemini may have finished, paused for your reply in chat, or restarted — check your thread, click Refresh Now, or re-send the prompt."
+      : opts.detail;
+
+  const actionTone =
+    !opts.canMessage || hasDoneBrief || isIdleStale ? "mf-action-now-box--warning" : "mf-action-now-box--royal";
+  const actionTitle = !opts.canMessage
+    ? "Copy & paste the launch prompt into a chat thread"
+    : hasDoneBrief
+      ? "Gemini reported finishing — click Refresh Now to load saved results"
+      : isIdleStale
+        ? "Check your chat thread or click Refresh Now"
+        : "Nothing needed from you right now — Gemini is working";
+  const actionText = !opts.canMessage
+    ? "Builder Suite was opened from the global sidebar without an attached chat thread. Click 'Copy Launch Prompt for Chat' below and paste it into any Antigravity thread."
+    : hasDoneBrief
+      ? "Gemini already completed this phase, but the saved workspace artifact hasn't loaded into this pane yet. Click 'Refresh Now' above — or click 'Ask Gemini to Reload Results' below to re-attach it automatically."
+      : isIdleStale
+        ? "Auto-polling paused after inactivity so this screen doesn't falsely look busy forever. Click 'Refresh Now' to pull the latest state, or click 'Re-send Prompt to Thread' to resume."
+        : "Your confirmed workflow is already running in your chat thread. Sit tight — this panel auto-refreshes every few seconds and will alert you if your input is needed.";
+
+  const completedSteps = Array.isArray(opts.completedBrief?.steps) ? opts.completedBrief!.steps! : [];
+
   return `
     <div class="mf-launch-card">
       <div class="mf-section-head">
         <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
-          <span class="mf-pulse-dot" aria-hidden="true"></span>
+          ${isActivelyRunning ? `<span class="mf-pulse-dot" aria-hidden="true"></span>` : ""}
           <span class="mf-status-pill mf-pill-royal">${esc(opts.toolBadge)}</span>
           <span class="mf-status-pill">${esc(opts.scopeLabel)}</span>
-          <span class="mf-status-pill mf-pill-success">Running · ${esc(opts.elapsed)}</span>
+          ${statusPillHtml}
         </div>
-        <button type="button" class="mf-btn mf-btn-frosted ${refreshBtn.extraCls}" id="btn-launch-refresh" ${refreshBtn.attrs}>
+        <button type="button" class="mf-btn ${hasDoneBrief || isIdleStale ? "mf-btn-primary" : "mf-btn-frosted"} ${refreshBtn.extraCls}" id="btn-launch-refresh" ${refreshBtn.attrs}>
           ${refreshBtn.html}
         </button>
       </div>
 
       <div>
-        <h3 class="mf-section-title" style="font-size:16.5px;">${esc(opts.title)}</h3>
-        <p class="mf-section-sub">${esc(opts.detail)}</p>
+        <h3 class="mf-section-title" style="font-size:16.5px;">${esc(headline)}</h3>
+        <p class="mf-section-sub">${esc(subDetail)}</p>
       </div>
 
-      <div class="mf-action-now-box ${opts.canMessage ? "mf-action-now-box--royal" : "mf-action-now-box--warning"}">
+      <div class="mf-action-now-box ${actionTone}">
         <div class="mf-action-now-label">What You Should Do Right Now</div>
-        <div class="mf-action-now-title">${opts.canMessage ? "Nothing needed from you right now — Gemini is working" : "Copy & paste the launch prompt into a chat thread"}</div>
-        <div class="mf-action-now-text">${
-          opts.canMessage
-            ? "Your confirmed workflow is already running in your chat thread. Sit tight — this panel auto-refreshes every few seconds and will alert you if your input is needed."
-            : "Builder Suite was opened from the global sidebar without an attached chat thread. Click 'Copy Launch Prompt for Chat' below and paste it into any Antigravity thread."
-        }</div>
+        <div class="mf-action-now-title">${actionTitle}</div>
+        <div class="mf-action-now-text">${actionText}</div>
       </div>
 
       <div class="mf-launch-checklist">
-        <div class="mf-launch-row">
-          <span class="mf-check-glyph mf-check-glyph-fixed" style="width:20px;height:20px;font-size:11px;">✓</span>
-          <span>Confirmed <strong>${esc(opts.projectName)}</strong> (${esc(opts.platformLabel)}) and tool scope</span>
-        </div>
-        <div class="mf-launch-row">
-          <span class="mf-check-glyph ${opts.canMessage ? "mf-check-glyph-fixed" : "mf-check-glyph-parked"}" style="width:20px;height:20px;font-size:11px;">${opts.canMessage ? "✓" : "!"}</span>
-          <span>${
-            opts.canMessage
-              ? esc(opts.lastSentNote || "Launch directive sent to your active Antigravity thread — no second confirmation needed")
-              : "Opened in Global Sidebar (no active chat thread attached) — copy the prompt below into any conversation thread"
-          }</span>
-        </div>
-        <div class="mf-launch-row">
-          <span class="mf-spinner" style="color:var(--mf-royal-500);margin:3px;"></span>
-          <span>Auto-polling live — results, checks, and evidence will appear here automatically as the agent runs</span>
-        </div>
+        ${
+          completedSteps.length > 0
+            ? completedSteps
+                .map((st) => {
+                  const isDone = st.status === "done";
+                  return `
+                    <div class="mf-launch-row">
+                      <span class="mf-check-glyph ${isDone ? "mf-check-glyph-fixed" : "mf-check-glyph-parked"}" style="width:20px;height:20px;font-size:11px;">${isDone ? "✓" : "•"}</span>
+                      <span>${esc(st.label)}</span>
+                    </div>
+                  `;
+                })
+                .join("")
+            : `
+              <div class="mf-launch-row">
+                <span class="mf-check-glyph mf-check-glyph-fixed" style="width:20px;height:20px;font-size:11px;">✓</span>
+                <span>Confirmed <strong>${esc(opts.projectName)}</strong> (${esc(opts.platformLabel)}) and tool scope</span>
+              </div>
+              <div class="mf-launch-row">
+                <span class="mf-check-glyph ${opts.canMessage ? "mf-check-glyph-fixed" : "mf-check-glyph-parked"}" style="width:20px;height:20px;font-size:11px;">${opts.canMessage ? "✓" : "!"}</span>
+                <span>${
+                  opts.canMessage
+                    ? esc(opts.lastSentNote || "Launch directive sent to your active Antigravity thread — no second confirmation needed")
+                    : "Opened in Global Sidebar (no active chat thread attached) — copy the prompt below into any conversation thread"
+                }</span>
+              </div>
+              <div class="mf-launch-row">
+                ${
+                  isActivelyRunning
+                    ? `<span class="mf-spinner" style="color:var(--mf-royal-500);margin:3px;"></span><span>Auto-polling live — results, checks, and evidence will appear here automatically as the agent runs</span>`
+                    : `<span class="mf-check-glyph mf-check-glyph-parked" style="width:20px;height:20px;font-size:11px;">!</span><span>Auto-polling paused after inactivity — click <strong>Refresh Now</strong> or check your Antigravity thread</span>`
+                }
+              </div>
+            `
+        }
       </div>
 
       <div class="mf-card-footer">

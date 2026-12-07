@@ -71,10 +71,15 @@ export function renderOptimizerWorkspace(
         : "Focused Module Scope";
 
   if (!opt?.has_campaign) {
+    const actForOpt = payload.activity?.active && payload.activity.tool === "optimizer" ? payload.activity : null;
+    const doneForOpt = payload.lastCompletedActivity?.tool === "optimizer" ? payload.lastCompletedActivity : null;
     const alreadyLaunched =
       (wf.confirmed && wf.tools.optimizer && wf.activeStage === "optimizer") ||
-      (payload.activity?.active && payload.activity.tool === "optimizer");
+      Boolean(actForOpt) ||
+      Boolean(doneForOpt);
     if (alreadyLaunched) {
+      const refTs = Date.parse(actForOpt?.updatedAt || actForOpt?.startedAt || wf.confirmedAt || "");
+      const isStale = !actForOpt && !doneForOpt && !Number.isNaN(refTs) && Date.now() - refTs > 10 * 60 * 1000;
       return renderLaunchingCard({
         toolBadge: "2. Optimizer",
         title: `Studying Codebase & Researching Optimizations for ${payload.project.projectName || "your project"}…`,
@@ -83,12 +88,14 @@ export function renderOptimizerWorkspace(
         scopeLabel,
         detail:
           "Phase 00A: Auditing your full scoped codebase → Phase 00B: Mandatory deep external research on SOTA lossless optimizations (no files edited, no RL budget committed yet). Your Research Dossier & benchmarkable targets will appear here automatically.",
-        elapsed: fmtElapsed(payload.activity?.startedAt || wf.confirmedAt),
+        elapsed: fmtElapsed(actForOpt?.startedAt || doneForOpt?.completedAt || wf.confirmedAt),
         canMessage,
         resendBtnId: "btn-opt-start-discovery",
         copyBtnId: "btn-copy-launch-prompt",
         guard,
         lastSentNote,
+        stale: isStale,
+        completedBrief: doneForOpt,
       });
     }
 

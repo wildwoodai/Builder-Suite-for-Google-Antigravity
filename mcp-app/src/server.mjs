@@ -192,6 +192,40 @@ async function main() {
   // ==========================================================================
   // 1. PRIMARY ENTRYPOINT & UNIFIED SUITE SETUP TOOLS
   // ==========================================================================
+  const sessionProjectMap = new Map();
+  const extractSessionKey = (extra) => {
+    const sid =
+      extra?.sessionId ||
+      extra?._meta?.conversationId ||
+      extra?._meta?.threadId ||
+      extra?._meta?.["com.google.antigravity/conversationId"] ||
+      "";
+    return sid ? String(sid).trim() : "";
+  };
+  const rememberSessionProject = (extra, projectScope) => {
+    const sk = extractSessionKey(extra);
+    if (sk && projectScope && String(projectScope).trim()) {
+      sessionProjectMap.set(sk, String(projectScope).trim());
+    }
+  };
+  const resolveEffectiveScope = (extra, explicitScope, attachedRoots = []) => {
+    if (explicitScope && String(explicitScope).trim()) {
+      const clean = String(explicitScope).trim();
+      rememberSessionProject(extra, clean);
+      return clean;
+    }
+    const validRoots = (attachedRoots || []).filter((r) => typeof r === "string" && r.trim());
+    if (validRoots.length > 0) {
+      rememberSessionProject(extra, validRoots[0]);
+      return validRoots[0];
+    }
+    const sk = extractSessionKey(extra);
+    if (sk && sessionProjectMap.has(sk)) {
+      return sessionProjectMap.get(sk);
+    }
+    return null;
+  };
+
   registerAppTool(
     server,
     "open_builder_suite",
@@ -247,28 +281,35 @@ async function main() {
         },
       },
     },
-    async ({ screen, subview, projectPath, project, session, campaignDir, githubUrl, focusId, note } = {}) => {
+    async ({ screen, subview, projectPath, project, session, campaignDir, githubUrl, focusId, note } = {}, extra) => {
       try {
         const attachedRoots = await listAttachedRoots(server);
-        const resolvedFolder = projectPath || project;
+        const resolvedFolder = projectPath || project || "";
         const isToolScreen = screen === "feature-builder" || screen === "optimizer" || screen === "error-checker";
-        await manager.detectProject({
-          folderPath: resolvedFolder,
-          githubUrl,
+        const priorSessionScope = !resolvedFolder && !githubUrl && !attachedRoots.length ? resolveEffectiveScope(extra, "", []) : "";
+        const detectedProject = await manager.detectProject({
+          folderPath: resolvedFolder || (priorSessionScope && fs.existsSync(priorSessionScope) ? priorSessionScope : ""),
+          githubUrl: githubUrl || (!resolvedFolder && priorSessionScope && priorSessionScope.startsWith("http") ? priorSessionScope : ""),
           attachedRoots,
           preserveConfirmed: true,
           autoConfirm: Boolean(isToolScreen && (resolvedFolder || githubUrl || session || campaignDir)),
         });
+        const projectScope =
+          resolveEffectiveScope(
+            extra,
+            detectedProject?.localPath || detectedProject?.githubUrl || resolvedFolder || githubUrl || "",
+            attachedRoots
+          ) || "";
         if (campaignDir) {
           try {
-            manager.optRegisterCampaign(campaignDir, { setActive: true });
-          } catch {
-            // non-fatal if directory not initialized yet
+            manager.optSetActiveCampaign(campaignDir, { projectPath: projectScope, setActive: true });
+          } catch (optErr) {
+            console.error("[builder-suite_suite] optSetActiveCampaign warning:", optErr?.message || optErr);
           }
         }
-        if (session || resolvedFolder) {
+        if (session || projectScope) {
           try {
-            manager.ecResolveTarget({ project: resolvedFolder, session }, attachedRoots);
+            manager.ecResolveTarget({ project: projectScope || resolvedFolder || undefined, session }, attachedRoots, projectScope || null);
           } catch {
             // non-fatal
           }
@@ -277,16 +318,18 @@ async function main() {
           manager.saveAgentNote({
             note: String(note).trim(),
             tool: screen || undefined,
-            projectPath: resolvedFolder || attachedRoots[0] || undefined,
+            projectPath: projectScope || attachedRoots[0] || undefined,
           });
         }
         const payload = boundPayloadForTrajectory(
           manager.buildUnifiedPayload({
             attachedRoots,
+            projectScope: projectScope || null,
             focusScreen: screen || null,
             focusSubview: subview || null,
             focusId: focusId || null,
-            ecOpts: { project: resolvedFolder || undefined, session: session || undefined },
+            optOpts: { campaignDir: campaignDir || undefined },
+            ecOpts: { project: projectScope || resolvedFolder || undefined, session: session || undefined },
           })
         );
         return {
@@ -311,17 +354,22 @@ async function main() {
       },
       _meta: { ui: { visibility: ["model", "app"] } },
     },
-    async ({ folderPath, githubUrl } = {}) => {
+    async ({ folderPath, githubUrl } = {}, extra) => {
       try {
         const attachedRoots = await listAttachedRoots(server);
-        await manager.detectProject({
+        const detected = await manager.detectProject({
           folderPath,
           githubUrl,
           attachedRoots,
           preserveConfirmed: false,
         });
+        const projectScope = resolveEffectiveScope(
+          extra,
+          detected?.localPath || detected?.githubUrl || folderPath || githubUrl || "",
+          attachedRoots
+        );
         const payload = boundPayloadForTrajectory(
-          manager.buildUnifiedPayload({ attachedRoots, focusScreen: "setup-project" })
+          manager.buildUnifiedPayload({ attachedRoots, projectScope, focusScreen: "setup-project" })
         );
         return {
           content: [{ type: "text", text: summarizeSuite(payload, "Detected project & platform.") }],
@@ -348,12 +396,17 @@ async function main() {
       },
       _meta: { ui: { visibility: ["model", "app"] } },
     },
-    async (args) => {
+    async (args, extra) => {
       try {
         const attachedRoots = await listAttachedRoots(server);
-        manager.confirmProject(args);
+        const confirmed = manager.confirmProject(args);
+        const projectScope = resolveEffectiveScope(
+          extra,
+          confirmed?.localPath || confirmed?.githubUrl || args.localPath || args.githubUrl || "",
+          attachedRoots
+        );
         const payload = boundPayloadForTrajectory(
-          manager.buildUnifiedPayload({ attachedRoots, focusScreen: "setup-tools" })
+          manager.buildUnifiedPayload({ attachedRoots, projectScope, focusScreen: "setup-tools" })
         );
         return {
           content: [{ type: "text", text: summarizeSuite(payload, "Confirmed project & platform.") }],
@@ -380,15 +433,17 @@ async function main() {
         errorCheckerMode: z.enum(["loop", "check", "baseline"]).optional(),
         taskBrief: z.string().optional(),
         customFocusArea: z.string().optional(),
+        projectPath: z.string().optional(),
       },
       _meta: { ui: { visibility: ["model", "app"] } },
     },
-    async (args) => {
+    async (args, extra) => {
       try {
         const attachedRoots = await listAttachedRoots(server);
-        const wf = manager.confirmWorkflow(args);
+        const projectScope = resolveEffectiveScope(extra, args.projectPath || "", attachedRoots);
+        const wf = manager.confirmWorkflow({ ...args, projectPath: projectScope || args.projectPath });
         const payload = boundPayloadForTrajectory(
-          manager.buildUnifiedPayload({ attachedRoots, focusScreen: wf.order[0] })
+          manager.buildUnifiedPayload({ attachedRoots, projectScope, focusScreen: wf.order[0] })
         );
         return {
           content: [{ type: "text", text: summarizeSuite(payload, "Confirmed Builder Suite workflow.") }],
@@ -436,14 +491,22 @@ async function main() {
           .array(z.object({ label: z.string(), status: z.enum(["pending", "active", "done"]) }))
           .optional(),
         projectPath: z.string().optional(),
+        campaignDir: z.string().optional(),
         done: z.boolean().optional(),
       },
       _meta: { ui: { visibility: ["model", "app"] } },
     },
-    async (args) => {
+    async (args, extra) => {
       try {
         const attachedRoots = await listAttachedRoots(server);
-        const resolvedProjectPath = args.projectPath || attachedRoots[0] || undefined;
+        const resolvedProjectPath = resolveEffectiveScope(extra, args.projectPath || "", attachedRoots) || undefined;
+        if (args.campaignDir) {
+          try {
+            manager.optSetActiveCampaign(args.campaignDir, { projectPath: resolvedProjectPath || "", setActive: true });
+          } catch (optErr) {
+            console.error("[builder-suite_suite] optSetActiveCampaign warning:", optErr?.message || optErr);
+          }
+        }
         const normalized = {
           projectPath: resolvedProjectPath,
           tool: args.tool || args.stage || "suite",
@@ -467,7 +530,13 @@ async function main() {
         } else {
           manager.writeActivity(normalized);
         }
-        const payload = boundPayloadForTrajectory(manager.buildUnifiedPayload({ attachedRoots }));
+        const payload = boundPayloadForTrajectory(
+          manager.buildUnifiedPayload({
+            attachedRoots,
+            projectScope: resolvedProjectPath || null,
+            optOpts: { campaignDir: args.campaignDir || undefined },
+          })
+        );
         return {
           content: [
             {
@@ -494,13 +563,23 @@ async function main() {
         focusScreen: z
           .enum(["setup-project", "setup-tools", "feature-builder", "optimizer", "error-checker"])
           .optional(),
+        projectPath: z.string().optional(),
+        campaignDir: z.string().optional(),
+        session: z.string().optional(),
       },
       _meta: { ui: { visibility: ["app"] } },
     },
-    async ({ focusScreen } = {}) => {
+    async ({ focusScreen, projectPath, campaignDir, session } = {}, extra) => {
       try {
         const attachedRoots = await listAttachedRoots(server);
-        const payload = manager.buildUnifiedPayload({ attachedRoots, focusScreen: focusScreen || null });
+        const projectScope = resolveEffectiveScope(extra, projectPath || "", attachedRoots);
+        const payload = manager.buildUnifiedPayload({
+          attachedRoots,
+          projectScope,
+          focusScreen: focusScreen || null,
+          optOpts: { campaignDir: campaignDir || undefined },
+          ecOpts: { project: projectScope || undefined, session: session || undefined },
+        });
         return {
           content: [{ type: "text", text: summarizeSuite(payload) }],
           structuredContent: payload,
@@ -519,7 +598,7 @@ async function main() {
       inputSchema: {},
       _meta: { ui: { visibility: ["app"] } },
     },
-    async () => {
+    async (_args, extra) => {
       try {
         const picked = await pickFolderNative();
         if (picked.cancelled) {
@@ -536,7 +615,8 @@ async function main() {
         }
         const attachedRoots = await listAttachedRoots(server);
         await manager.detectProject({ folderPath: picked.path, attachedRoots, preserveConfirmed: false });
-        const payload = manager.buildUnifiedPayload({ attachedRoots, focusScreen: "setup-project" });
+        const projectScope = resolveEffectiveScope(extra, picked.path, attachedRoots);
+        const payload = manager.buildUnifiedPayload({ attachedRoots, projectScope, focusScreen: "setup-project" });
         return {
           content: [{ type: "text", text: `Picked folder: ${picked.path}` }],
           structuredContent: { pickedPath: picked.path, ...payload },
@@ -556,12 +636,14 @@ async function main() {
       inputSchema: {},
       _meta: { ui: { visibility: ["app"] } },
     },
-    async () => {
+    async (_args, extra) => {
       try {
         const attachedRoots = await listAttachedRoots(server);
         manager.seedFullSuiteDemo();
+        const projectScope = resolveEffectiveScope(extra, manager.ecDemoRoot, attachedRoots);
         const payload = manager.buildUnifiedPayload({
           attachedRoots,
+          projectScope,
           focusScreen: "feature-builder",
         });
         return {
@@ -586,20 +668,22 @@ async function main() {
         title: z.string().min(1),
         target: z.string().min(1),
         contractPath: z.string().optional(),
+        projectPath: z.string().optional(),
       },
       _meta: { ui: { visibility: ["model", "app"] } },
     },
-    async ({ title, target, contractPath }) => {
+    async ({ title, target, contractPath, projectPath }, extra) => {
       try {
+        const attachedRoots = await listAttachedRoots(server);
+        const projectScope = resolveEffectiveScope(extra, projectPath || "", attachedRoots);
         const id = `${slugify(title)}-${crypto.randomBytes(2).toString("hex")}`;
         const filePath = contractPath?.trim()
           ? path.resolve(contractPath.trim())
           : path.join(manager.fbContractsDir, `${id}.json`);
         engines.fbLedger.initLedger(filePath, { title, target });
-        const entry = manager.fbUpsertContract(filePath, { id, setActive: true });
-        const attachedRoots = await listAttachedRoots(server);
+        const entry = manager.fbUpsertContract(filePath, { id, setActive: true, projectScope });
         const payload = boundPayloadForTrajectory(
-          manager.buildUnifiedPayload({ attachedRoots, focusScreen: "feature-builder" })
+          manager.buildUnifiedPayload({ attachedRoots, projectScope, focusScreen: "feature-builder" })
         );
         return {
           content: [{ type: "text", text: `Initialized Feature Builder contract "${title}" (contractId: ${entry.id}).` }],
@@ -986,18 +1070,22 @@ async function main() {
     {
       title: "Feature Builder: Switch Active Contract",
       description: "App-only switcher between Feature Builder contracts.",
-      inputSchema: { contractId: z.string().min(1) },
+      inputSchema: { contractId: z.string().min(1), projectPath: z.string().optional() },
       _meta: { ui: { visibility: ["app"] } },
     },
-    async ({ contractId }) => {
+    async ({ contractId, projectPath }, extra) => {
       try {
+        const attachedRoots = await listAttachedRoots(server);
+        const projectScope = resolveEffectiveScope(extra, projectPath || "", attachedRoots);
         const idx = manager.fbReadIndex();
         const found = idx.contracts.find((c) => c.id === contractId);
         if (!found) throw new Error(`Contract "${contractId}" not found.`);
         idx.activeContractId = found.id;
         manager.fbWriteIndex(idx);
-        const attachedRoots = await listAttachedRoots(server);
-        const payload = manager.buildUnifiedPayload({ attachedRoots, focusScreen: "feature-builder" });
+        if (projectScope) {
+          manager.fbUpsertContract(found.filePath, { id: found.id, setActive: true, projectScope });
+        }
+        const payload = manager.buildUnifiedPayload({ attachedRoots, projectScope, focusScreen: "feature-builder" });
         return {
           content: [{ type: "text", text: `Switched Feature Builder to "${found.title}".` }],
           structuredContent: payload,
@@ -1018,14 +1106,17 @@ async function main() {
       description: "Locks the user's Modest, Ambitious, or Custom optimization goal in goals.json.",
       inputSchema: {
         campaignDir: z.string().optional(),
+        projectPath: z.string().optional(),
         choice: z.enum(["modest", "ambitious", "custom"]),
         custom_target: z.number().optional(),
       },
       _meta: { ui: { visibility: ["model", "app"] } },
     },
-    async ({ campaignDir, choice, custom_target }) => {
+    async ({ campaignDir, projectPath, choice, custom_target }, extra) => {
       try {
-        const resolved = manager.optResolveCampaignDir(campaignDir);
+        const attachedRoots = await listAttachedRoots(server);
+        const projectScope = resolveEffectiveScope(extra, projectPath || "", attachedRoots);
+        const resolved = manager.optResolveCampaignDir(campaignDir, projectScope);
         if (!resolved) throw new Error("No active Optimizer campaign directory.");
         const goalsPath = path.join(resolved, "goals.json");
         if (!fs.existsSync(goalsPath)) throw new Error("No goals.json recorded yet.");
@@ -1049,9 +1140,13 @@ async function main() {
         goals.selected_at = utcNow();
         fs.writeFileSync(goalsPath, JSON.stringify(goals, null, 2) + "\n", "utf8");
         fs.writeFileSync(path.join(resolved, "goal_selected.flag"), `${choice}\n`, "utf8");
-        const attachedRoots = await listAttachedRoots(server);
         const payload = boundPayloadForTrajectory(
-          manager.buildUnifiedPayload({ attachedRoots, focusScreen: "optimizer" })
+          manager.buildUnifiedPayload({
+            attachedRoots,
+            projectScope,
+            focusScreen: "optimizer",
+            optOpts: { campaignDir: resolved },
+          })
         );
         return {
           content: [{ type: "text", text: `Locked Optimizer goal: ${choice}` }],
@@ -1070,14 +1165,17 @@ async function main() {
       description: "Appends a user steering note or agent update into MEMORY.md and the Optimizer thread feed.",
       inputSchema: {
         campaignDir: z.string().optional(),
+        projectPath: z.string().optional(),
         author: z.enum(["user", "agent"]).default("agent"),
         note: z.string().min(1),
       },
       _meta: { ui: { visibility: ["model", "app"] } },
     },
-    async ({ campaignDir, author, note }) => {
+    async ({ campaignDir, projectPath, author, note }, extra) => {
       try {
-        const resolved = manager.optResolveCampaignDir(campaignDir);
+        const attachedRoots = await listAttachedRoots(server);
+        const projectScope = resolveEffectiveScope(extra, projectPath || "", attachedRoots);
+        const resolved = manager.optResolveCampaignDir(campaignDir, projectScope);
         if (!resolved) throw new Error("No active Optimizer campaign directory.");
         const memPath = path.join(resolved, "MEMORY.md");
         const existing = fs.existsSync(memPath)
@@ -1089,9 +1187,13 @@ async function main() {
           : `${existing.trimEnd()}\n\n## User Steering Notes\n${line}`;
         fs.writeFileSync(memPath, next, "utf8");
         manager.optAppendThreadMessage(resolved, author, note.trim(), "steering");
-        const attachedRoots = await listAttachedRoots(server);
         const payload = boundPayloadForTrajectory(
-          manager.buildUnifiedPayload({ attachedRoots, focusScreen: "optimizer" })
+          manager.buildUnifiedPayload({
+            attachedRoots,
+            projectScope,
+            focusScreen: "optimizer",
+            optOpts: { campaignDir: resolved },
+          })
         );
         return {
           content: [{ type: "text", text: `Logged ${author} steering note to MEMORY.md.` }],
@@ -1137,6 +1239,7 @@ async function main() {
       description: "App-only persistence of Stage 1 selected targets into benchmark_scope.json (no RL budget committed yet).",
       inputSchema: {
         campaignDir: z.string().optional(),
+        projectPath: z.string().optional(),
         preset_id: z.string().default("custom"),
         optimize_everything: z.boolean().default(false),
         selected_projects: z.array(
@@ -1150,9 +1253,11 @@ async function main() {
       },
       _meta: { ui: { visibility: ["app"] } },
     },
-    async (args) => {
+    async (args, extra) => {
       try {
-        const resolved = manager.optResolveCampaignDir(args.campaignDir);
+        const attachedRoots = await listAttachedRoots(server);
+        const projectScope = resolveEffectiveScope(extra, args.projectPath || "", attachedRoots);
+        const resolved = manager.optResolveCampaignDir(args.campaignDir, projectScope);
         if (!resolved) throw new Error("No active Optimizer campaign directory.");
         if (!args.selected_projects.length) throw new Error("Select at least one optimization target first.");
         const scopeRecord = {
@@ -1190,8 +1295,13 @@ async function main() {
           `Selected ${args.selected_projects.length} target(s) for untouched baseline benchmarking: ${args.selected_projects.map((p) => p.title || p.id).join(", ")}.`,
           "scope"
         );
-        const attachedRoots = await listAttachedRoots(server);
-        const payload = manager.buildUnifiedPayload({ attachedRoots, focusScreen: "optimizer", focusSubview: "roi" });
+        const payload = manager.buildUnifiedPayload({
+          attachedRoots,
+          projectScope,
+          focusScreen: "optimizer",
+          focusSubview: "roi",
+          optOpts: { campaignDir: resolved },
+        });
         return {
           content: [{ type: "text", text: `Saved benchmark_scope.json (${args.selected_projects.length} targets).` }],
           structuredContent: payload,
@@ -1209,6 +1319,7 @@ async function main() {
       description: "App-only persistence of confirmed per-target hours, Neon workers, lossless policy, assembly opt-in, and hard caps.",
       inputSchema: {
         campaignDir: z.string().optional(),
+        projectPath: z.string().optional(),
         preset_id: z.string().default("custom"),
         optimize_everything: z.boolean().default(false),
         selected_goal: z.string().nullable().optional(),
@@ -1230,9 +1341,11 @@ async function main() {
       },
       _meta: { ui: { visibility: ["app"] } },
     },
-    async (args) => {
+    async (args, extra) => {
       try {
-        const resolved = manager.optResolveCampaignDir(args.campaignDir);
+        const attachedRoots = await listAttachedRoots(server);
+        const projectScope = resolveEffectiveScope(extra, args.projectPath || "", attachedRoots);
+        const resolved = manager.optResolveCampaignDir(args.campaignDir, projectScope);
         if (!resolved) throw new Error("No active Optimizer campaign directory.");
         if (!args.selected_projects.length) throw new Error("Select at least one target before launching.");
         const totals = estimateSelectionTotals(args.selected_projects, args.assembly_addon);
@@ -1255,11 +1368,12 @@ async function main() {
           `Confirmed RL launch plan (${args.selected_projects.length} targets · ${totals.total_wall_hours}h · ~${totals.ultra_5x_weekly_pct.nominal}% U5x / ~${totals.ultra_20x_weekly_pct.nominal}% U20x · goal=${args.selected_goal || "default"}).`,
           "launch"
         );
-        const attachedRoots = await listAttachedRoots(server);
         const payload = manager.buildUnifiedPayload({
           attachedRoots,
+          projectScope,
           focusScreen: "optimizer",
           focusSubview: "benchmarks",
+          optOpts: { campaignDir: resolved },
         });
         return {
           content: [{ type: "text", text: `Saved user_selection.json (${totals.total_wall_hours}h).` }],
@@ -1276,14 +1390,20 @@ async function main() {
     {
       title: "Optimizer: Switch Active Campaign",
       description: "App-only switcher between Optimizer campaign directories.",
-      inputSchema: { campaignDir: z.string().min(1) },
+      inputSchema: { campaignDir: z.string().min(1), projectPath: z.string().optional() },
       _meta: { ui: { visibility: ["app"] } },
     },
-    async ({ campaignDir }) => {
+    async ({ campaignDir, projectPath }, extra) => {
       try {
-        manager.optResolveCampaignDir(campaignDir);
         const attachedRoots = await listAttachedRoots(server);
-        const payload = manager.buildUnifiedPayload({ attachedRoots, focusScreen: "optimizer" });
+        const projectScope = resolveEffectiveScope(extra, projectPath || "", attachedRoots);
+        const resolved = manager.optResolveCampaignDir(campaignDir, projectScope);
+        const payload = manager.buildUnifiedPayload({
+          attachedRoots,
+          projectScope,
+          focusScreen: "optimizer",
+          optOpts: { campaignDir: resolved },
+        });
         return {
           content: [{ type: "text", text: `Switched Optimizer campaign to ${campaignDir}.` }],
           structuredContent: payload,
@@ -1311,10 +1431,11 @@ async function main() {
       },
       _meta: { ui: { visibility: ["app"] } },
     },
-    async (args = {}) => {
+    async (args = {}, extra) => {
       try {
         const attachedRoots = await listAttachedRoots(server);
-        const ec = manager.ecBuildState(args, attachedRoots);
+        const projectScope = resolveEffectiveScope(extra, args.project || "", attachedRoots);
+        const ec = manager.ecBuildState(args, attachedRoots, projectScope);
         if (args.lastStateHash && args.lastStateHash === ec.stateHash) {
           return {
             content: [{ type: "text", text: `Unchanged (${ec.stateHash})` }],
@@ -1340,16 +1461,18 @@ async function main() {
       inputSchema: {
         token: z.string().regex(/^[0-9a-f]{16}$/),
         targetId: z.string().optional(),
+        projectPath: z.string().optional(),
         offset: z.number().int().min(0).optional(),
         chunkBytes: z.number().int().min(1024).max(2 * 1024 * 1024).optional(),
         preview: z.boolean().optional(),
       },
       _meta: { ui: { visibility: ["app"] } },
     },
-    async (args) => {
+    async (args, extra) => {
       try {
         const attachedRoots = await listAttachedRoots(server);
-        const res = manager.ecReadMedia(args, attachedRoots);
+        const projectScope = resolveEffectiveScope(extra, args.projectPath || "", attachedRoots);
+        const res = manager.ecReadMedia({ ...args, projectPath: projectScope || args.projectPath }, attachedRoots);
         return {
           content: [{ type: "text", text: `Loaded Error Checker media ${args.token} (${res.kind})` }],
           structuredContent: res,
