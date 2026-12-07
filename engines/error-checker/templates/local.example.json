@@ -1,13 +1,6 @@
 {
-  "media": {
-    "motion-5994": "/path/to/media/frame-numbered-5994.mp4",
-    "sony-4k5994-slog3": "/path/to/media/sony-clip.mp4",
-    "canon-4k50-clog3": "/path/to/media/canon-clip.mp4",
-    "phone-hdr-vertical": "/path/to/media/phone-clip.mov",
-    "sdr-2398": "/path/to/media/sdr-clip.mp4"
-  },
-  "fixtures": {
-    "ESC-001": "/path/to/fixtures/ESC-001-flicker-on-first-playback.mov"
-  },
-  "ffmpeg": "/path/to/ffmpeg"
+  "note": "Machine-local paths only — keep git-ignored (never commit local.json). Populate media/fixtures only if your project uses opt-in 60fps real-world video auditing.",
+  "media": {},
+  "fixtures": {},
+  "ffmpeg": null
 }

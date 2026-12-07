@@ -10,12 +10,12 @@ Unifies Plan 1B's mathematical contract engine (`scripts/gate/ui/*`) with the st
    - Loads `schema_version` 1 & 2 contracts, W3C DTCG 2025.10 `.tokens.json` (with alias resolution & cycle detection), and built-in presets via `"extends": "midnight-frosted-ui"` (`templates/presets/midnight-frosted-ui.json`, plus `disabled_rules`).
    - Flags duplicate/near-duplicate colors ($\Delta E_{00} \le 5$), unresolved aliases, unused tokens, and invalid tolerances/bounds.
 2. **Layer 2 — Multi-Language Source Lint (`mqa ui-lint`):**
-   - Run `node "$HOME/.gemini/config/plugins/master-qa-loop/scripts/mqa.mjs" ui-lint --project <dir> [--run <runDir>] --json`.
+   - Run `node "$HOME/.gemini/config/plugins/builder-suite/engines/error-checker/scripts/mqa.mjs" ui-lint --project <dir> [--run <runDir>] --json`.
    - Scans Swift/SwiftUI, CSS/SCSS (incl. CSS Color 4), Tailwind/HTML/TSX/JSX/Vue/Svelte, and XAML/WinUI (alpha-first `#AARRGGBB`) for hard-coded colors, spacings, radii, font sizes, and border widths (strip comments, ignore Swift string literals like `"DEADBEEF"`).
    - **Incremental Fix Loop Rule:** Fixers run `ui-lint` immediately after every UI file edit to catch token drift before rebuilding.
 3. **Layer 3 — Live Runtime Measurement (`mqa record-ui`):**
    - Platform drivers emit pure `Measurement` JSON (`screen`, `variant`, `elements[{id, role, component, parent, frame, props}]`, `signals`, `evidence`) — never derived properties or pre-computed verdicts!
-   - Record via `node "$HOME/.gemini/config/plugins/master-qa-loop/scripts/mqa.mjs" record-ui --project <dir> --run <runDir> --measurement <file> --screenshot <file> --context <ctx> --json`.
+   - Record via `node "$HOME/.gemini/config/plugins/builder-suite/engines/error-checker/scripts/mqa.mjs" record-ui --project <dir> --run <runDir> --measurement <file> --screenshot <file> --context <ctx> --json`.
    - **3-Tier Extraction Fallback (Native Apps):** (1) Native AX / UIA3 / DOM tree → (2) Opt-in `#if DEBUG` loopback view-inspector hook → (3) Color-managed pixel sampling (trust tolerance widened to $\Delta E_{00} \le 5$).
 4. **Layer 4 — Mandatory `2x` `1:1` Zoomed Component Inspection (`mqa ui-note`):**
    - Never rely solely on shrunk full-page screenshots. Drivers export `2x` Retina `1:1` crops for every violation and key spotlight component (headers, pills, toolbars, modals, docks, mobile hero).
@@ -51,4 +51,4 @@ Evaluated deterministically from measured elements & geometry by `scripts/gate/u
 
 ## 4. Rest-of-App Rule Inference & Owner Rulings
 
-Run `node "$HOME/.gemini/config/plugins/master-qa-loop/scripts/mqa.mjs" ui-infer --project <dir> --run <runDir> --json` to propose candidate rules where `>= 5` elements share a value with `>= 80%` agreement (`<= 64px` spacing cap). Inferred rules hold a run at `INCOMPLETE` until the owner rules via `mqa decide --project <dir> --rule <id> --ruling <confirmed|spot-check-only|removed> --reason "<why>"` (a `removed` ruling suppresses re-proposal permanently; baseline regressions still FAIL regardless of class).
+Run `node "$HOME/.gemini/config/plugins/builder-suite/engines/error-checker/scripts/mqa.mjs" ui-infer --project <dir> --run <runDir> --json` to propose candidate rules where `>= 5` elements share a value with `>= 80%` agreement (`<= 64px` spacing cap). Inferred rules hold a run at `INCOMPLETE` until the owner rules via `mqa decide --project <dir> --rule <id> --ruling <confirmed|spot-check-only|removed> --reason "<why>"` (a `removed` ruling suppresses re-proposal permanently; baseline regressions still FAIL regardless of class).

@@ -1,15 +1,30 @@
 ---
 name: error-checker
 description: >-
-  Stage 3 of Builder Suite: anti-self-grading 4-pillar QA (Features, 60fps
-  Real-World Video, UI Adherence, Formal State/PBT) and guarded patch fix loop
-  across macOS, Web, iOS, and Windows apps with blind independent verifiers and
-  SHA-256 hash-chained evidence inside Builder Suite's Side Pane.
+  Stage 3 of Builder Suite: app-type-adaptive, anti-self-grading 4-pillar QA
+  (Features/Contracts, Real-World End-to-End Verification, UI Adherence, Formal
+  State/PBT) and guarded patch fix loop across macOS, Web, iOS, Windows, and
+  Backend/API/CLI projects with blind independent verifiers and SHA-256
+  hash-chained evidence inside Builder Suite's Side Pane.
 ---
 
 # 3. Error Checker (`error-checker`)
 
-Run an anti-self-grading, swarm-optimized 4-pillar QA and guarded repair loop where **the agent building or fixing the app never decides whether it passed**. A deterministic gate (`$HOME/.gemini/config/plugins/builder-suite/engines/error-checker/scripts/mqa.mjs`) writes all evidence to a SHA-256 hash-chained ledger, **Builder Suite → 3. Error Checker** renders live issue check-offs and evidence in Antigravity's Side Pane, and fresh-context read-only blind verifiers (`ec-checker`, `ec-patch-reviewer`, `ec-state-auditor`) audit every result.
+Run an **app-type-adaptive**, anti-self-grading 4-pillar QA and guarded repair loop where **the agent building or fixing the app never decides whether it passed**. A deterministic gate (`$HOME/.gemini/config/plugins/builder-suite/engines/error-checker/scripts/mqa.mjs`) writes all evidence to a SHA-256 hash-chained ledger, **Builder Suite → 3. Error Checker** renders plain-English status, decisions, and evidence in Antigravity's Side Pane, and fresh-context read-only blind verifiers (`ec-checker`, `ec-patch-reviewer`, `ec-state-auditor`) audit every result.
+
+---
+
+## App-Type-Adaptive 4-Pillar Matrix (Works on ALL App Types)
+
+Error Checker automatically adapts its 4 pillars to what your project actually is — **never forcing video-player checks onto web apps, productivity apps, or backend services**:
+
+| App Type | Pillar 1 · Features / Contracts | Pillar 2 · Real-World Verification | Pillar 3 · UI Adherence | Pillar 4 · Formal State & PBT |
+|---|---|---|---|---|
+| **Web Apps / SPAs / PWAs** (`platform-web.md`) | Live Chrome/Playwright interactive flows (`feature-map.json`), zero `console.error` / `pageerror` / HTTP `4xx–5xx` | Browser rAF smoothness, `CLS < 0.05`, LoAF stalls (`real-world.json` keeps `cases: []` unless testing `<video>`/Canvas/WebGL) | Computed-DOM audit across Desktop/Narrow/Mobile + Light/Dark + `2x` `1:1` crops (`design-contract.json`) | Multi-tab, `fetch`/`AbortController`, storage/reload & auth invariants (`everystate` + Node/Playwright PBT) |
+| **Desktop UI Apps (macOS / Windows)** (`platform-macos.md` / `platform-windows.md`) | Real AX / UIA3 clicks, shortcuts, menus, dialogs, resize & clean relaunch persistence (`feature-map.json`) | Interactive sessions & OS crash/hang/modal signals (`real-world.json` keeps `cases: []` unless testing video/canvas/3D) | Display-P3 / Per-Monitor-V2 DPI, `ui-lint`, `2x` `1:1` crops (`design-contract.json`) | Multi-window, undo, file-lock/sandbox, sheet re-entrancy & crash recovery (`everystate` + SwiftPM/`.NET`/Rust PBT) |
+| **Mobile Apps (iOS / iPadOS)** (`platform-ios.md`) | XCUITest tap/swipe/deep-link/cold-kill restoration (`feature-map.json`) | Simulator interactive sessions (plus `recordVideo` VFR audit if testing video or heavy animations) | `>= 44pt` touch floor, `AX5` Dynamic Type, Safe Area / Dynamic Island, Display-P3 (`design-contract.json`) | Multi-touch races, `@MainActor` re-entrancy, Jetsam kill & offline sync (`everystate` + SwiftPM/XCUITest) |
+| **Video / Media / Canvas / 3D / Game Apps** *(Opt-in on any GUI platform)* | All platform feature & shortcut checks | **Opt-in 60fps continuous temporal video audit** (`templates/presets/media-video-real-world.json` + `temporal-video-audit.py` + `known_bad`/`known_good` fixtures) | Full platform UI & viewport/ROI adherence | Seek/playback/render-surface epoch & frame-lifecycle invariants |
+| **Backend Services / APIs / CLIs / Workers / Libraries** (`platform-backend.md`) | Live HTTP API & CLI invocations with `data`/`log` assertions (`feature-map.json`) | Realistic end-to-end workloads, latency/error/leak checks (`real-world.json` keeps `cases: []`; zero GUI/video) | Optional / skipped (`design-contract.json` keeps `rules: []`) — or verify JSON/CLI output schemas | Exhaustive TLA+/PBT concurrency, idempotency, DB/file crash safety & security invariants (`everystate` + Ephyra/Hypothesis/`fast-check`) |
 
 ---
 
@@ -20,6 +35,7 @@ Read the matching platform reference for the confirmed project platform:
 - **Web App / SPA / PWA:** [references/platform-web.md](./references/platform-web.md)
 - **iOS / iPadOS Simulator:** [references/platform-ios.md](./references/platform-ios.md)
 - **Windows Desktop:** [references/platform-windows.md](./references/platform-windows.md)
+- **Backend / API / CLI / Library:** [references/platform-backend.md](./references/platform-backend.md)
 
 ---
 
@@ -28,10 +44,10 @@ Read the matching platform reference for the confirmed project platform:
 Check the confirmed `workflow.errorCheckerScope` and `workflow.errorCheckerMode`:
 - **`task-area` (Feature / Changed Area Only):**
   - Collect all `touchedFiles` from **1. Feature Builder** and/or `files_changed` from **2. Optimizer** (or `customFocusArea`).
-  - Run `mqa impact-map --project "<dir>" --files "<csv>" --json` to compute the exact impacted feature rows, UI design rules, real-world video workflows, and state specs — plus impacted protected neighbors.
-  - Execute the 4-pillar checks, guarded fix loop, and blind `ec-checker` verification scoped cleanly to that impacted set (zero wasted cycles on unrelated subsystems!).
+  - Run `mqa impact-map --project "<dir>" --files "<csv>" --json` to compute the exact impacted feature rows, UI design rules, real-world workflows (if enabled), and state specs — plus impacted protected neighbors.
+  - Execute the applicable checks, guarded fix loop, and blind `ec-checker` verification scoped cleanly to that impacted set.
 - **`entire-app` (Entire App):**
-  - Execute full-app 4-pillar QA across every feature row, real-world workflow, UI design rule, and state/PBT invariant.
+  - Execute full-app verification across all pillars applicable to this project type.
 - **Modes:** `loop` (Full QA + Guarded Fix Loop), `check` (Check-only sweep, zero edits), `baseline` (Map & lock Round 0 baseline for owner approval).
 
 ---
@@ -53,17 +69,17 @@ MANIFEST="$HOME/.gemini/config/plugins/builder-suite/engines/error-checker/MANIF
 ```
 
 1. **Preflight & Open Side Pane:**
-   - Run `node "$MQA" manifest --verify --file "$MANIFEST" --json` and `node "$MQA" driver-preflight --platform <macos|web|ios|windows> --json`.
-   - Initialize Round 0 (`mqa init --project "<dir>" --run "<sessionDir>/round-0"`).
-   - Call `open_builder_suite({ screen: "error-checker", subview: "checklist" })`.
-2. **Round 0 Baseline & 4-Pillar Evidence Capture:**
-   - Execute Features (`record-feature` + blind `record-reading`), Real-World 60fps Video (`record-realworld`), UI Adherence (`record-ui`, `ui-lint`, `ui-infer`, `ui-note`), and State/PBT (`record-state`).
+   - Run `node "$MQA" manifest --verify --file "$MANIFEST" --json` and `node "$MQA" driver-preflight --platform <macos|web|ios|windows|backend> --json`.
+   - Initialize Round 0 (`mqa init --project "<dir>" --run "<sessionDir>/round-0"` — add `--build-id "<git-sha>"` for URL artifacts).
+   - Call `open_builder_suite({ screen: "error-checker", subview: "overview" })` and stream live progress via `bs_update_progress(tool="error-checker", ...)`.
+2. **Round 0 Baseline & Applicable-Pillar Evidence Capture:**
+   - Execute Features/Contracts (`record-feature` + blind `record-reading`), applicable UI Adherence (`record-ui`, `ui-lint`, `ui-infer`, `ui-note` — skipped for headless backend/CLI), applicable State/PBT (`record-state`), and opt-in Real-World 60fps Video (`record-realworld` — ONLY when `real-world.json` defines media/video cases).
    - Run fresh non-forked `ec-checker` → lock Round 0 working items via `mqa baseline` → run `mqa triage`.
 3. **Guarded Fix Loop (if mode is `loop`):**
    - Load [references/FIX-LOOP-AND-OSCILLATION.md](./references/FIX-LOOP-AND-OSCILLATION.md) and [references/SWARM-TOPOLOGY.md](./references/SWARM-TOPOLOGY.md).
    - Record `fix-plan` & `record-f2p-proof`, produce isolated `.patch` files audited by Layer-A `mqa patch-audit` + Layer-B `ec-patch-reviewer`, apply serially via `git apply` (reversing on any protected regression), and query `mqa loop-status` after each attempt.
 4. **Final Verification & Honest Report:**
-   - Run `mqa verify-ledger`, `mqa check`, `mqa report`, and refresh `open_builder_suite({ screen: "error-checker" })`.
+   - Run `mqa verify-ledger`, `mqa check`, `mqa report`, clear live activity with `bs_update_progress(tool="error-checker", done=true, ...)`, and refresh `open_builder_suite({ screen: "error-checker", note: "<clear plain-English summary and next step>" })`.
 
 ### References & Blind Verifier Agents (Load On Demand)
 - [references/CHECKER-BRIEF.md](./references/CHECKER-BRIEF.md)

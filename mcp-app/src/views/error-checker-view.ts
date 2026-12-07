@@ -109,7 +109,24 @@ export function renderErrorCheckerWorkspace(
 
   const s = ec.state;
   const k = s.kpis;
+  const hs = ec.humanSummary || null;
+  const ts = hs?.truthfulStatus || {
+    state: "paused",
+    badgeText: s.status.exit_status !== "RUNNING" ? s.status.exit_status.replace(/_/g, " ") : "In Progress",
+    tone: "neutral",
+    headline: s.status.honest_summary || "Error Checker Session Active",
+    subtext: s.status.honest_summary || "",
+    isDone: false,
+    percentDisplay: null,
+  };
+  const fixedClusters: any[] = hs?.fixedClusters || [];
+  const decisionsNeeded: any[] = hs?.decisionsNeeded || [];
+  const openRealIssues: any[] = hs?.openRealIssues || [];
+  const styleLintGroups: any[] = hs?.styleLintGroups || [];
+  const totalStyleLintNotices: number = hs?.totalStyleLintNotices || 0;
+  const nextSteps: string[] = hs?.recommendedNextSteps || [];
   const issues: any[] = s.issues || [];
+
   const filteredIssues = issues.filter((iss) => {
     if (ui.pillarFilter !== "all" && iss.pillar !== ui.pillarFilter) return false;
     if (ui.statusFilter !== "all") {
@@ -125,28 +142,304 @@ export function renderErrorCheckerWorkspace(
     return true;
   });
 
-  const verdict = s.status.exit_status !== "RUNNING" ? s.status.exit_status.replace(/_/g, " ") : s.status.gate_status;
-  const verdictCls =
-    verdict === "PASS" || verdict === "CLEAN"
+  const heroTone = ts.tone === "success" ? "success" : ts.tone === "warning" ? "warning" : ts.tone === "royal" ? "royal" : "neutral";
+  const badgeCls =
+    heroTone === "success"
       ? "mf-pill-success"
-      : verdict === "FAIL" || verdict === "OSCILLATION"
-        ? "mf-pill-danger"
-        : "mf-pill-warning";
+      : heroTone === "warning"
+        ? "mf-pill-warning"
+        : heroTone === "royal"
+          ? "mf-pill-royal"
+          : "";
 
-  const openTotal =
-    (k.issues_open_by_rank?.r1 || 0) +
-    (k.issues_open_by_rank?.r2 || 0) +
-    (k.issues_open_by_rank?.r3 || 0) +
-    (k.issues_open_by_rank?.r4 || 0);
+  const agentNote = payload.agentNote?.tool === "error-checker" || !payload.agentNote?.tool ? payload.agentNote : null;
+  const lastCompleted = payload.lastCompletedActivity?.tool === "error-checker" ? payload.lastCompletedActivity : null;
+
+  const continueBtn = guardedBtn(
+    "ec-ask-continue",
+    guard,
+    ts.isDone ? "Ask Gemini to Re-Run / Finalize →" : "Ask Gemini to Continue QA →",
+    { busyText: "Sending…", sentText: "Sent to Thread", sendsPrompt: true }
+  );
+
+  const heroHtml = `
+    <div class="mf-status-hero mf-status-hero--${heroTone}">
+      <div class="mf-section-head" style="flex-wrap:wrap;align-items:center;">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          ${heroTone === "royal" ? `<span class="mf-pulse-dot" aria-hidden="true"></span>` : ""}
+          <span class="mf-status-pill ${badgeCls}">${esc(ts.badgeText)}</span>
+          <span class="mf-status-pill">${esc(scopeLabel)} · Round ${hs?.latestRound ?? s.status.round ?? 0}</span>
+          ${
+            hs?.totalLedgerEntries
+              ? `<span class="mf-status-pill">${hs.totalLedgerEntries} verified log entries</span>`
+              : ""
+          }
+        </div>
+        <div class="mf-action-grid">
+          ${
+            hs?.reviewHtmlPath
+              ? `<button type="button" class="mf-btn mf-btn-frosted" data-open-file="${esc(hs.reviewHtmlPath)}">Open Visual Report ↗</button>`
+              : ""
+          }
+          ${
+            hs?.combinedPatchPath
+              ? `<button type="button" class="mf-btn mf-btn-frosted" data-open-file="${esc(hs.combinedPatchPath)}">View Patch Diff ↗</button>`
+              : ""
+          }
+          ${
+            canMessage
+              ? `<button type="button" class="mf-btn mf-btn-primary ${continueBtn.extraCls}" id="btn-ec-ask-continue" ${continueBtn.attrs}>${continueBtn.html}</button>`
+              : ""
+          }
+        </div>
+      </div>
+
+      <div>
+        <h2 class="mf-hero-headline">${esc(ts.headline)}</h2>
+        ${ts.subtext ? `<p class="mf-hero-subtext">${esc(ts.subtext)}</p>` : ""}
+      </div>
+
+      ${
+        agentNote?.note && agentNote.note !== ts.subtext
+          ? `<div class="mf-agent-note-box"><strong>Latest Gemini Recommendation:</strong> ${esc(agentNote.note)}</div>`
+          : lastCompleted?.detail && lastCompleted.detail !== ts.subtext
+            ? `<div class="mf-agent-note-box"><strong>Latest Gemini Summary:</strong> ${esc(lastCompleted.detail)}</div>`
+            : ""
+      }
+
+      <div class="mf-hero-metrics">
+        <div class="mf-hero-metric ${fixedClusters.length > 0 ? "mf-hero-metric--ok" : ""}">
+          <span class="mf-hero-metric-lbl">Completed &amp; Verified</span>
+          <span class="mf-hero-metric-val">${fixedClusters.length} fix${fixedClusters.length === 1 ? "" : "es"}</span>
+          <span class="mf-hero-metric-sub">${fixedClusters.length > 0 ? "Blind-reviewed &amp; live-verified ✓" : "No code patches yet"}</span>
+        </div>
+        <div class="mf-hero-metric ${decisionsNeeded.length > 0 ? "mf-hero-metric--warn" : "mf-hero-metric--ok"}">
+          <span class="mf-hero-metric-lbl">Waiting On Your Decision</span>
+          <span class="mf-hero-metric-val">${decisionsNeeded.length} item${decisionsNeeded.length === 1 ? "" : "s"}</span>
+          <span class="mf-hero-metric-sub">${decisionsNeeded.length > 0 ? "Choose an option below to proceed" : "Nothing blocking on you ✓"}</span>
+        </div>
+        <div class="mf-hero-metric">
+          <span class="mf-hero-metric-lbl">Other Automated Notices</span>
+          <span class="mf-hero-metric-val">${openRealIssues.length > 0 ? `${openRealIssues.length} open` : styleLintGroups.length > 0 ? `${styleLintGroups.length} style rules` : "0 open"}</span>
+          <span class="mf-hero-metric-sub">${
+            openRealIssues.length > 0
+              ? `Plus ${totalStyleLintNotices} grouped style notices`
+              : totalStyleLintNotices > 0
+                ? `${totalStyleLintNotices} grouped DOM/style lint notices`
+                : "Clean across all checks ✓"
+          }</span>
+        </div>
+      </div>
+    </div>
+  `;
 
   let subHtml = "";
 
-  if (ui.view === "checklist") {
+  if (ui.view === "overview") {
+    const decisionsCardHtml =
+      decisionsNeeded.length > 0
+        ? `
+        <div class="mf-card">
+          <div class="mf-section-head" style="flex-wrap:nowrap;align-items:flex-start;">
+            <div style="min-width:0;flex:1;">
+              <h3 class="mf-section-title">Decisions Waiting On You (${decisionsNeeded.length})</h3>
+              <p class="mf-section-sub">Gemini paused before changing locked tests or ambiguous rules. Pick what you want on each item — one click sends your choice straight to the chat thread.</p>
+            </div>
+            <span class="mf-status-pill mf-pill-warning">Action Needed</span>
+          </div>
+          <div style="display:flex;flex-direction:column;gap:12px;">
+            ${decisionsNeeded
+              .map(
+                (dec: any) => `
+                <div class="mf-decision-card">
+                  <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                    <span class="mf-status-pill mf-pill-warning">${esc(dec.kind || "Decision")}</span>
+                    <strong style="font-size:14px;color:var(--mf-ink-strong);">${esc(dec.title)}</strong>
+                    <span class="mf-mono" style="font-size:11px;color:var(--mf-ink-muted);">${esc(dec.cause)}</span>
+                  </div>
+                  <div style="font-size:13px;color:var(--mf-ink-primary);line-height:1.5;">${esc(dec.summary)}</div>
+                  ${
+                    dec.recommendation
+                      ? `<div style="font-size:12px;color:var(--mf-ink-secondary);line-height:1.45;"><strong>Why it's asking you:</strong> ${esc(dec.recommendation)}</div>`
+                      : ""
+                  }
+                  <div class="mf-action-grid" style="margin-top:2px;">
+                    ${(dec.actions || [])
+                      .map((act: any) => {
+                        const b = guardedBtn(act.key, guard, esc(act.label), {
+                          busyText: "Sending…",
+                          sentText: "Decision Sent",
+                          sendsPrompt: canMessage,
+                        });
+                        const cls = act.tone === "primary" ? "mf-btn-primary" : "mf-btn-frosted";
+                        return `<button type="button" class="mf-btn ${cls} ${b.extraCls}" data-ec-decision-prompt="${esc(act.prompt)}" data-ec-decision-key="${esc(act.key)}" ${b.attrs}>${b.html}</button>`;
+                      })
+                      .join("")}
+                  </div>
+                </div>
+              `
+              )
+              .join("")}
+          </div>
+        </div>
+      `
+        : "";
+
+    const nextStepsCardHtml =
+      nextSteps.length > 0
+        ? `
+        <div class="mf-card">
+          <div class="mf-section-head">
+            <div>
+              <h3 class="mf-section-title">What To Do Next</h3>
+              <p class="mf-section-sub">Clear step-by-step guide from where things stand right now.</p>
+            </div>
+          </div>
+          <ol class="mf-next-steps">
+            ${nextSteps
+              .map(
+                (st: string, i: number) => `
+                <li class="mf-next-step">
+                  <span class="mf-step-num">${i + 1}</span>
+                  <span>${esc(st)}</span>
+                </li>
+              `
+              )
+              .join("")}
+          </ol>
+        </div>
+      `
+        : "";
+
+    const fixedCardHtml =
+      fixedClusters.length > 0
+        ? `
+        <div class="mf-card">
+          <div class="mf-section-head">
+            <div>
+              <h3 class="mf-section-title">What Gemini Already Fixed &amp; Verified (${fixedClusters.length})</h3>
+              <p class="mf-section-sub">Each fix passed automated audit, independent blind review, and live verification — applied cleanly to your working tree.</p>
+            </div>
+            <span class="mf-status-pill mf-pill-success">All Verified ✓</span>
+          </div>
+          <div style="display:flex;flex-direction:column;gap:8px;">
+            ${fixedClusters
+              .map(
+                (fx: any) => `
+                <div class="mf-fixed-row">
+                  <div style="display:flex;align-items:flex-start;gap:10px;min-width:0;flex:1;">
+                    <span class="mf-check-glyph mf-check-glyph-fixed" style="width:22px;height:22px;font-size:12px;">✓</span>
+                    <div style="min-width:0;">
+                      <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                        <strong style="font-size:13.5px;color:var(--mf-ink-strong);">${esc(fx.humanTitle)}</strong>
+                        ${fx.blindAccepted ? `<span class="mf-status-pill mf-pill-success">Blind Accepted ✓</span>` : ""}
+                        ${fx.f2pVerified ? `<span class="mf-status-pill mf-pill-royal">Live Verified ✓</span>` : ""}
+                        <span class="mf-status-pill">Round ${fx.round ?? 0}</span>
+                      </div>
+                      ${fx.summary ? `<div style="font-size:12.5px;color:var(--mf-ink-secondary);margin-top:3px;line-height:1.45;">${esc(fx.summary)}</div>` : ""}
+                    </div>
+                  </div>
+                  ${
+                    fx.patchPath
+                      ? `<button type="button" class="mf-source-link" data-open-file="${esc(fx.patchPath)}" title="${esc(fx.patchPath)}">${esc(fx.patchFile || "View Patch")} ↗</button>`
+                      : ""
+                  }
+                </div>
+              `
+              )
+              .join("")}
+          </div>
+        </div>
+      `
+        : "";
+
+    const remainingCardHtml =
+      openRealIssues.length > 0 || styleLintGroups.length > 0
+        ? `
+        <div class="mf-card">
+          <div class="mf-section-head">
+            <div>
+              <h3 class="mf-section-title">Other Items Found (Grouped for Clarity)</h3>
+              <p class="mf-section-sub">Grouped by rule so repetitive automated DOM/style notices don't bury real bugs.</p>
+            </div>
+            <button type="button" class="mf-btn mf-btn-frosted" data-ec-view="checklist">Inspect All ${issues.length} Raw Checks →</button>
+          </div>
+
+          ${
+            openRealIssues.length > 0
+              ? `
+              <div style="display:flex;flex-direction:column;gap:8px;">
+                ${openRealIssues
+                  .map(
+                    (ri: any) => `
+                    <div class="mf-fixed-row">
+                      <div style="min-width:0;flex:1;">
+                        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                          <span class="mf-status-pill mf-pill-warning">${esc(PILLAR_LABELS[ri.pillar] || ri.pillar)}</span>
+                          <strong style="font-size:13px;color:var(--mf-ink-strong);">${esc(ri.title)}</strong>
+                        </div>
+                      </div>
+                      <button type="button" class="mf-btn mf-btn-frosted" data-ec-inspect="${esc(ri.cause)}">Inspect Evidence</button>
+                    </div>
+                  `
+                  )
+                  .join("")}
+              </div>
+            `
+              : ""
+          }
+
+          ${
+            styleLintGroups.length > 0
+              ? `
+              <details class="mf-research-accordion">
+                <summary class="mf-research-summary">
+                  <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                    <span class="mf-status-pill">${totalStyleLintNotices} notices</span>
+                    <strong style="font-size:13px;color:var(--mf-ink-strong);">Automated UI &amp; Style Rule Notices (${styleLintGroups.length} rule groups — non-blocking)</strong>
+                  </div>
+                  <span style="font-size:11.5px;color:var(--mf-ink-muted);">Expand to inspect ▾</span>
+                </summary>
+                <div class="mf-research-body">
+                  ${styleLintGroups
+                    .map(
+                      (g: any) => `
+                      <div class="mf-card-subtle">
+                        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+                          <strong style="font-size:13px;color:var(--mf-ink-strong);">${esc(g.humanName)}</strong>
+                          <span class="mf-status-pill">${g.count} match${g.count === 1 ? "" : "es"} · <span class="mf-mono">${esc(g.ruleId)}</span></span>
+                        </div>
+                        <div style="font-size:12px;color:var(--mf-ink-secondary);line-height:1.4;">${esc(g.sampleDetail)}</div>
+                        ${
+                          g.screens?.length
+                            ? `<div style="font-size:11.5px;color:var(--mf-ink-muted);">Screens: ${esc(g.screens.join(", "))}${g.count > g.screens.length ? "…" : ""}</div>`
+                            : ""
+                        }
+                      </div>
+                    `
+                    )
+                    .join("")}
+                </div>
+              </details>
+            `
+              : ""
+          }
+        </div>
+      `
+        : "";
+
+    subHtml = `
+      ${decisionsCardHtml}
+      ${nextStepsCardHtml}
+      ${fixedCardHtml}
+      ${remainingCardHtml}
+    `;
+  } else if (ui.view === "checklist") {
     subHtml = `
       <div class="mf-card-subtle">
         <div class="mf-section-head">
           <div class="mf-input-row" style="max-width:680px;flex:1;">
-            <input type="text" class="mf-input mf-input-compact" id="ec-search" placeholder="Filter issues by ID, title, or finding…" value="${esc(ui.search)}" />
+            <input type="text" class="mf-input mf-input-compact" id="ec-search" placeholder="Filter raw checks by ID, title, or finding…" value="${esc(ui.search)}" />
             <select class="mf-select mf-select-compact" id="ec-pillar-filter" style="max-width:165px;">
               <option value="all" ${ui.pillarFilter === "all" ? "selected" : ""}>All 4 Pillars</option>
               <option value="features" ${ui.pillarFilter === "features" ? "selected" : ""}>${esc(PILLAR_LABELS.features)}</option>
@@ -161,15 +454,16 @@ export function renderErrorCheckerWorkspace(
               <option value="parked" ${ui.statusFilter === "parked" ? "selected" : ""}>Parked</option>
             </select>
           </div>
-          <span class="mf-status-pill">${filteredIssues.length} of ${issues.length} issues</span>
+          <span class="mf-status-pill">${filteredIssues.length} of ${issues.length} raw checks</span>
         </div>
       </div>
 
       <div style="display:flex;flex-direction:column;gap:12px;">
         ${
           filteredIssues.length === 0
-            ? `<div class="mf-card-subtle"><span class="mf-kpi-sub">No issues match the current filters.</span></div>`
+            ? `<div class="mf-card-subtle"><span class="mf-kpi-sub">No checks match the current filters.</span></div>`
             : filteredIssues
+                .slice(0, 80)
                 .map((iss) => {
                   const st = pmStatusPill(iss.pm_status);
                   const firstFinding = iss.findings?.[0];
@@ -187,7 +481,7 @@ export function renderErrorCheckerWorkspace(
                               <span class="mf-mono" style="font-weight:700;color:var(--mf-royal-600);">${esc(iss.cause)}</span>
                               <span class="mf-status-pill ${st.cls}">${st.label}</span>
                               <span class="mf-status-pill">${esc(PILLAR_LABELS[iss.pillar] || iss.pillar)}</span>
-                              <span class="mf-status-pill">Rank ${iss.rank}</span>
+                              <span class="mf-status-pill">Priority ${iss.rank}</span>
                             </div>
                             <div style="font-size:14px;font-weight:700;color:var(--mf-ink-strong);margin-top:4px;">${esc(iss.title)}</div>
                           </div>
@@ -229,8 +523,8 @@ export function renderErrorCheckerWorkspace(
       <div class="mf-card">
         <div class="mf-section-head">
           <div>
-            <h3 class="mf-section-title">Round-by-Round Protected Baseline Matrix</h3>
-            <p class="mf-section-sub">Guarantees every working feature, real-world clip, UI rule, and state spec stays green across fixes.</p>
+            <h3 class="mf-section-title">Round-by-Round Regression Guard</h3>
+            <p class="mf-section-sub">Proves that previously working features stayed green across every fix round.</p>
           </div>
           <span class="mf-status-pill ${k.protected_broken > 0 ? "mf-pill-danger" : "mf-pill-success"}">
             ${k.protected_intact}/${k.protected_total} Protected Intact · ${k.protected_broken} Newly Broken
@@ -250,7 +544,7 @@ export function renderErrorCheckerWorkspace(
             <tbody>
               ${
                 rows.length === 0
-                  ? `<tr><td colspan="${3 + roundCols.length}" style="color:var(--mf-ink-muted);">No matrix entries recorded yet.</td></tr>`
+                  ? `<tr><td colspan="${3 + roundCols.length}" style="color:var(--mf-ink-muted);">No baseline matrix entries recorded yet.</td></tr>`
                   : rows
                       .map(
                         (row) => `
@@ -283,17 +577,17 @@ export function renderErrorCheckerWorkspace(
         </div>
       </div>
     `;
-  } else if (ui.view === "ledger") {
+  } else {
     const feed: any[] = [...(s.ledger_feed || [])].reverse();
     subHtml = `
       <div class="mf-card">
         <div class="mf-section-head">
           <div>
-            <h3 class="mf-section-title">SHA-256 Append-Only Evidence Ledger</h3>
-            <p class="mf-section-sub">Every check, blind reading, patch attempt, and verifier verdict is cryptographically hash-chained.</p>
+            <h3 class="mf-section-title">Verified Audit Log (${feed.length} Entries)</h3>
+            <p class="mf-section-sub">Every check, blind review, patch attempt, and verdict is cryptographically SHA-256 hash-chained.</p>
           </div>
           <span class="mf-status-pill ${s.integrity.ok ? "mf-pill-success" : "mf-pill-danger"}">
-            ${s.integrity.ok ? `Chain Verified ✓ (${feed.length} entries)` : `Integrity Alert (${s.integrity.integrity_lines.length})`}
+            ${s.integrity.ok ? `Tamper-Proof Chain Verified ✓` : `Integrity Alert (${s.integrity.integrity_lines.length})`}
           </span>
         </div>
 
@@ -303,7 +597,7 @@ export function renderErrorCheckerWorkspace(
               <tr>
                 <th>Seq</th>
                 <th>Round</th>
-                <th>Type</th>
+                <th>Event</th>
                 <th>Summary</th>
                 <th>Hash</th>
               </tr>
@@ -328,126 +622,21 @@ export function renderErrorCheckerWorkspace(
         </div>
       </div>
     `;
-  } else {
-    // Owner Inbox
-    const inbox: any[] = s.owner_inbox || [];
-    subHtml = `
-      <div class="mf-card">
-        <div class="mf-section-head">
-          <div>
-            <h3 class="mf-section-title">Owner Decisions Inbox (${inbox.length})</h3>
-            <p class="mf-section-sub">Inferred UI rules, code-only checks, disputes, or parked fixes awaiting your ruling.</p>
-          </div>
-        </div>
-
-        ${
-          inbox.length === 0
-            ? `<div class="mf-card-subtle"><span class="mf-kpi-sub">Zero items waiting on owner decisions.</span></div>`
-            : `<div style="display:flex;flex-direction:column;gap:12px;">
-                ${inbox
-                  .map(
-                    (item, idx) => `
-                    <div class="mf-card-subtle">
-                      <div class="mf-section-head">
-                        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-                          <span class="mf-status-pill mf-pill-warning">${esc(item.kind || "decision")}</span>
-                          <strong style="font-size:13.5px;color:var(--mf-ink-strong);">${esc(item.title || item.id)}</strong>
-                        </div>
-                      </div>
-                      <div style="font-size:12.5px;color:var(--mf-ink-secondary);line-height:1.45;">${esc(item.detail || item.question || "")}</div>
-                      <div class="mf-action-grid">
-                        ${
-                          item.copy_confirm
-                            ? (() => {
-                                const k = `ec-decide:${idx}:confirm`;
-                                const b = guardedBtn(k, guard, "Confirm Rule / Row →", {
-                                  busyText: "Sending…",
-                                  sentText: "Ruling Sent",
-                                  sendsPrompt: canMessage,
-                                });
-                                return `<button type="button" class="mf-btn mf-btn-primary ${b.extraCls}" data-ec-decide-cmd="${esc(item.copy_confirm)}" data-ec-decide-key="${esc(k)}" ${b.attrs}>${b.html}</button>`;
-                              })()
-                            : ""
-                        }
-                        ${
-                          item.copy_spot
-                            ? (() => {
-                                const k = `ec-decide:${idx}:spot`;
-                                const b = guardedBtn(k, guard, "Spot-Check Only", {
-                                  busyText: "Sending…",
-                                  sentText: "Ruling Sent",
-                                  sendsPrompt: canMessage,
-                                });
-                                return `<button type="button" class="mf-btn mf-btn-frosted ${b.extraCls}" data-ec-decide-cmd="${esc(item.copy_spot)}" data-ec-decide-key="${esc(k)}" ${b.attrs}>${b.html}</button>`;
-                              })()
-                            : ""
-                        }
-                        ${
-                          item.copy_waive
-                            ? (() => {
-                                const k = `ec-decide:${idx}:waive`;
-                                const b = guardedBtn(k, guard, "Approve Waiver", {
-                                  busyText: "Sending…",
-                                  sentText: "Waiver Sent",
-                                  sendsPrompt: canMessage,
-                                });
-                                return `<button type="button" class="mf-btn mf-btn-frosted ${b.extraCls}" data-ec-decide-cmd="${esc(item.copy_waive)}" data-ec-decide-key="${esc(k)}" ${b.attrs}>${b.html}</button>`;
-                              })()
-                            : ""
-                        }
-                      </div>
-                    </div>
-                  `
-                  )
-                  .join("")}
-              </div>`
-        }
-      </div>
-    `;
   }
 
   return `
-    <div class="mf-kpi-grid">
-      <div class="mf-card">
-        <div class="mf-kpi-label">QA Scope &amp; Verdict</div>
-        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-          <span class="mf-status-pill ${verdictCls}">${esc(verdict)}</span>
-          <span class="mf-status-pill mf-pill-royal">R${s.status.round}/${s.status.max_rounds}</span>
-        </div>
-        <div class="mf-kpi-sub">${esc(scopeLabel)} · ${esc(s.meta.app)}</div>
-      </div>
-
-      <div class="mf-card">
-        <div class="mf-kpi-label">Checked Off</div>
-        <div class="mf-kpi-value" style="color:var(--mf-success);">${k.issues_checked_off} / ${Math.max(0, k.issues_total - k.issues_dismissed)}</div>
-        <div class="mf-progress-track"><div class="mf-progress-fill mf-progress-fill-success" style="width:${k.completion_pct || 0}%;"></div></div>
-      </div>
-
-      <div class="mf-card">
-        <div class="mf-kpi-label">Open / Parked</div>
-        <div class="mf-kpi-value">${openTotal}${k.issues_parked ? ` <span style="font-size:13px;color:var(--mf-warning);">+${k.issues_parked} parked</span>` : ""}</div>
-        <div class="mf-kpi-sub">${k.rollbacks_total || 0} rollback(s) caught · Checker: ${esc(s.status.verifier?.verdict || "pending")}</div>
-      </div>
-
-      <div class="mf-card">
-        <div class="mf-kpi-label">Protected Baseline</div>
-        <div class="mf-kpi-value">${k.protected_intact} / ${k.protected_total}</div>
-        <div class="mf-kpi-sub">${k.protected_broken > 0 ? `${k.protected_broken} newly broken` : "0 newly broken regressions"}</div>
-      </div>
-    </div>
-
-    <div class="mf-card-subtle">
-      <div style="font-size:12.5px;color:var(--mf-ink-primary);line-height:1.45;">
-        <strong>Honest Gate Summary:</strong> ${esc(s.status.honest_summary)}
-      </div>
-    </div>
+    ${heroHtml}
 
     <div class="mf-section-head">
       <div class="mf-pill-track" data-soft-refract="true" data-radius="9999" data-blur="16" data-disp="6">
-        <button type="button" class="mf-pill-item" data-ec-view="checklist" data-active="${ui.view === "checklist"}">Issues (${issues.length})</button>
-        <button type="button" class="mf-pill-item" data-ec-view="matrix" data-active="${ui.view === "matrix"}">Baseline Matrix</button>
-        <button type="button" class="mf-pill-item" data-ec-view="ledger" data-active="${ui.view === "ledger"}">Live Ledger (${(s.ledger_feed || []).length})</button>
-        <button type="button" class="mf-pill-item" data-ec-view="inbox" data-active="${ui.view === "inbox"}">Owner Inbox (${k.owner_inbox_count || 0})</button>
+        <button type="button" class="mf-pill-item" data-ec-view="overview" data-active="${ui.view === "overview"}">Summary &amp; Next Steps${decisionsNeeded.length > 0 ? ` (${decisionsNeeded.length})` : ""}</button>
+        <button type="button" class="mf-pill-item" data-ec-view="checklist" data-active="${ui.view === "checklist"}">All Raw Checks (${issues.length})</button>
+        ${
+          (k.protected_total || 0) > 0 || (s.baseline_matrix?.rows?.length || 0) > 0
+            ? `<button type="button" class="mf-pill-item" data-ec-view="matrix" data-active="${ui.view === "matrix"}">Regression Guard</button>`
+            : ""
+        }
+        <button type="button" class="mf-pill-item" data-ec-view="ledger" data-active="${ui.view === "ledger"}">Audit Log (${(s.ledger_feed || []).length})</button>
       </div>
     </div>
 

@@ -13,7 +13,7 @@ export type RefractMode = "low" | "off";
 
 export type FbView = "board" | "table" | "gates" | "verified";
 export type OptView = "targets" | "roi" | "tuning" | "benchmarks" | "wins";
-export type EcView = "checklist" | "matrix" | "ledger" | "inbox";
+export type EcView = "overview" | "checklist" | "matrix" | "ledger";
 
 export interface PlatformInfo {
   id: PlatformId;
@@ -81,6 +81,7 @@ export interface HandoffSummary {
 
 export interface ActivityState {
   active: boolean;
+  done?: boolean;
   tool: string;
   kind: string;
   title?: string;
@@ -88,9 +89,21 @@ export interface ActivityState {
   detail?: string;
   etaText?: string;
   percent?: number;
+  verdict?: string;
+  completedItems?: string[];
+  recommendations?: Array<{ title: string; detail: string; actionPrompt?: string; kind?: string }>;
+  nextSteps?: string[];
   steps?: Array<{ label: string; status: "pending" | "active" | "done" }>;
   startedAt?: string;
   updatedAt?: string;
+  completedAt?: string;
+}
+
+export interface AgentNoteState {
+  note: string;
+  tool?: string;
+  projectName?: string;
+  updatedAt: string;
 }
 
 export interface SuitePayload {
@@ -102,6 +115,8 @@ export interface SuitePayload {
   workflow: WorkflowState;
   handoff: HandoffSummary;
   activity: ActivityState | null;
+  lastCompletedActivity: ActivityState | null;
+  agentNote: AgentNoteState | null;
   focusScreen: TopScreen;
   focusSubview: string | null;
   focusId: string | null;

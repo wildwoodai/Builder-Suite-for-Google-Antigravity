@@ -212,6 +212,18 @@ async function main() {
           .string()
           .optional()
           .describe("Optional local project folder path attached to the conversation."),
+        project: z
+          .string()
+          .optional()
+          .describe("Alias for projectPath."),
+        session: z
+          .string()
+          .optional()
+          .describe("Optional Error Checker session directory to focus."),
+        campaignDir: z
+          .string()
+          .optional()
+          .describe("Optional Optimizer campaign directory to focus."),
         githubUrl: z
           .string()
           .optional()
@@ -223,7 +235,7 @@ async function main() {
         note: z
           .string()
           .optional()
-          .describe("Optional concise agent progress update."),
+          .describe("Optional plain-English update or recommendation shown directly to the user in the Builder Suite UI."),
       },
       _meta: {
         ui: { resourceUri: APP_URI },
@@ -235,15 +247,37 @@ async function main() {
         },
       },
     },
-    async ({ screen, subview, projectPath, githubUrl, focusId, note } = {}) => {
+    async ({ screen, subview, projectPath, project, session, campaignDir, githubUrl, focusId, note } = {}) => {
       try {
         const attachedRoots = await listAttachedRoots(server);
+        const resolvedFolder = projectPath || project;
         await manager.detectProject({
-          folderPath: projectPath,
+          folderPath: resolvedFolder,
           githubUrl,
           attachedRoots,
-          preserveConfirmed: !projectPath && !githubUrl,
+          preserveConfirmed: !resolvedFolder && !githubUrl,
         });
+        if (campaignDir) {
+          try {
+            manager.optRegisterCampaign(campaignDir, { setActive: true });
+          } catch {
+            // non-fatal if directory not initialized yet
+          }
+        }
+        if (session && resolvedFolder) {
+          try {
+            manager.ecResolveTarget({ project: resolvedFolder, session }, attachedRoots);
+          } catch {
+            // non-fatal
+          }
+        }
+        if (note && String(note).trim()) {
+          manager.saveAgentNote({
+            note: String(note).trim(),
+            tool: screen || undefined,
+            projectPath: resolvedFolder || attachedRoots[0] || undefined,
+          });
+        }
         const payload = boundPayloadForTrajectory(
           manager.buildUnifiedPayload({
             attachedRoots,
@@ -368,33 +402,76 @@ async function main() {
     {
       title: "Stream Live Progress in Builder Suite UI",
       description:
-        "Streams real-time plain-English progress (active tool, step, detail, percentage, ETA, checklist) to the open Builder Suite Side Pane so the user always sees live progress while scanning, building, optimizing, or auditing.",
+        "Streams truthful plain-English progress (active tool, step/phase, detail/message, percentage, ETA, checklist) to the open Builder Suite Side Pane. When done=true, persists the completion summary, verdict, completed items, and recommended next steps so the user immediately sees what finished and what to do next.",
       inputSchema: {
-        tool: z.enum(["suite", "feature-builder", "optimizer", "error-checker"]).default("suite"),
-        kind: z.string().default("working"),
+        tool: z.enum(["suite", "feature-builder", "optimizer", "error-checker"]).optional(),
+        stage: z.enum(["suite", "feature-builder", "optimizer", "error-checker"]).optional().describe("Alias for tool."),
+        kind: z.string().optional(),
         title: z.string().optional(),
-        step: z.string().default("Working…"),
+        phase: z.string().optional().describe("Alias for title/current phase."),
+        step: z.string().optional(),
+        message: z.string().optional().describe("Plain-English status update or completion summary."),
         detail: z.string().optional(),
+        summary: z.string().optional().describe("Alias for detail."),
         etaText: z.string().optional(),
         percent: z.number().min(0).max(100).optional(),
+        verdict: z.string().optional().describe("Optional completion verdict (e.g. completed, needs_user, blocked)."),
+        completedItems: z.array(z.string()).optional().describe("Plain-English list of completed items."),
+        recommendations: z
+          .array(
+            z.object({
+              title: z.string(),
+              detail: z.string(),
+              actionPrompt: z.string().optional(),
+              kind: z.string().optional(),
+            })
+          )
+          .optional()
+          .describe("Recommended next steps for the user."),
+        nextSteps: z.array(z.string()).optional().describe("Numbered plain-English next steps for the user."),
         steps: z
           .array(z.object({ label: z.string(), status: z.enum(["pending", "active", "done"]) }))
           .optional(),
+        projectPath: z.string().optional(),
         done: z.boolean().optional(),
       },
       _meta: { ui: { visibility: ["model", "app"] } },
     },
-    async ({ done, ...rest }) => {
+    async (args) => {
       try {
         const attachedRoots = await listAttachedRoots(server);
-        if (done) manager.clearActivity();
-        else manager.writeActivity(rest);
+        const resolvedProjectPath = args.projectPath || attachedRoots[0] || undefined;
+        const normalized = {
+          projectPath: resolvedProjectPath,
+          tool: args.tool || args.stage || "suite",
+          kind: args.kind || (args.done ? "completed" : "working"),
+          title: args.title || args.phase || undefined,
+          step: args.step || args.phase || (args.done ? "Completed" : "Working…"),
+          detail: args.detail || args.message || args.summary || "",
+          etaText: args.etaText || "",
+          percent: args.percent,
+          verdict: args.verdict || undefined,
+          completedItems: args.completedItems,
+          recommendations: args.recommendations,
+          nextSteps: args.nextSteps,
+          steps: args.steps,
+        };
+        if (args.done) {
+          manager.completeActivity(normalized);
+          if (normalized.detail) {
+            manager.saveAgentNote({ note: normalized.detail, tool: normalized.tool, projectPath: resolvedProjectPath });
+          }
+        } else {
+          manager.writeActivity(normalized);
+        }
         const payload = boundPayloadForTrajectory(manager.buildUnifiedPayload({ attachedRoots }));
         return {
           content: [
             {
               type: "text",
-              text: done ? "Cleared live progress banner." : `Updated Builder Suite progress: ${rest.step}`,
+              text: args.done
+                ? `Saved completion brief in Builder Suite: ${normalized.title || normalized.step}`
+                : `Updated Builder Suite progress (${normalized.percent ?? ""}%): ${normalized.title || normalized.step}`,
             },
           ],
           structuredContent: payload,

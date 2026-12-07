@@ -257,7 +257,7 @@ const uiState = {
   } as OptUiState,
 
   ec: {
-    view: "checklist" as EcView,
+    view: "overview" as EcView,
     pillarFilter: "all",
     statusFilter: "all",
     search: "",
@@ -323,8 +323,12 @@ function syncDraftsFromPayload(payload: SuitePayload, forceScreen = false): void
     if (uiState.screen === "optimizer" && ["targets", "roi", "tuning", "benchmarks", "wins"].includes(payload.focusSubview)) {
       uiState.opt.view = payload.focusSubview as OptView;
     }
-    if (uiState.screen === "error-checker" && ["checklist", "matrix", "ledger", "inbox"].includes(payload.focusSubview)) {
-      uiState.ec.view = payload.focusSubview as EcView;
+    if (uiState.screen === "error-checker") {
+      if (payload.focusSubview === "overview" || payload.focusSubview === "inbox") {
+        uiState.ec.view = "overview";
+      } else if (["checklist", "matrix", "ledger"].includes(payload.focusSubview)) {
+        uiState.ec.view = payload.focusSubview as EcView;
+      }
     }
   }
   if (payload.focusId) {
@@ -536,6 +540,14 @@ function toolNavBadge(id: "feature-builder" | "optimizer" | "error-checker"): { 
     return { text: "2", cls: "" };
   }
   if (!wf.tools.errorChecker && wf.confirmed) return { text: "Off", cls: "mf-nav-badge-off" };
+  const hs = p.errorChecker?.humanSummary;
+  if (hs) {
+    const decCount = (hs.decisionsNeeded || []).length;
+    const fixCount = (hs.fixedClusters || []).length;
+    if (decCount > 0) return { text: `${decCount}`, cls: "mf-nav-badge-warn" };
+    if (hs.truthfulStatus?.state === "completed_clean") return { text: fixCount > 0 ? `${fixCount}✓` : "✓", cls: "mf-nav-badge-ok" };
+    if (fixCount > 0) return { text: `${fixCount}✓`, cls: "mf-nav-badge-ok" };
+  }
   const k = p.errorChecker?.state?.kpis;
   if (k) {
     const total = Math.max(0, (k.issues_total || 0) - (k.issues_dismissed || 0));
@@ -730,17 +742,39 @@ function renderActivityStrip(): string {
   if (isShowingDedicatedLaunchCard()) return "";
   const act = uiState.payload?.activity;
   if (!act || !act.active) return "";
+  // Avoid duplicating status when Error Checker's own hero is already showing the live running state
+  if (uiState.screen === "error-checker" && uiState.payload?.errorChecker?.hasSession && uiState.payload.errorChecker.humanSummary?.truthfulStatus?.state === "running") {
+    return "";
+  }
+  const ageMin = act.updatedAt ? Math.floor(Math.max(0, Date.now() - Date.parse(act.updatedAt)) / 60000) : 0;
+  const freshness = ageMin >= 5 ? `Last update ${ageMin}m ago — check chat or click Refresh` : ageMin >= 1 ? `Updated ${ageMin}m ago` : "Live now";
+  const stepsHtml =
+    Array.isArray(act.steps) && act.steps.length > 0
+      ? `<div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:4px;">
+          ${act.steps
+            .map(
+              (s) =>
+                `<span class="mf-status-pill ${s.status === "done" ? "mf-pill-success" : s.status === "active" ? "mf-pill-royal" : ""}">${s.status === "done" ? "✓" : s.status === "active" ? "●" : "○"} ${esc(s.label)}</span>`
+            )
+            .join("")}
+        </div>`
+      : "";
   return `
     <div class="mf-activity-banner">
       <div class="mf-section-head">
-        <strong style="font-size:13px;color:var(--mf-royal-600);">${esc(act.title || "Builder Suite is running…")}</strong>
-        <div style="display:flex;gap:6px;align-items:center;">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          <span class="mf-pulse-dot" aria-hidden="true"></span>
+          <strong style="font-size:13px;color:var(--mf-royal-600);">${esc(act.title || "Builder Suite is working…")}</strong>
+        </div>
+        <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+          <span class="mf-status-pill ${ageMin >= 5 ? "mf-pill-warning" : ""}">${esc(freshness)}</span>
           ${act.etaText ? `<span class="mf-status-pill">${esc(act.etaText)}</span>` : ""}
           <span class="mf-status-pill mf-pill-royal">${act.percent ?? 15}%</span>
         </div>
       </div>
       <div style="font-size:12.5px;color:var(--mf-ink-strong);font-weight:600;">${esc(act.step || "")}</div>
       ${act.detail ? `<div style="font-size:12px;color:var(--mf-ink-secondary);">${esc(act.detail)}</div>` : ""}
+      ${stepsHtml}
       <div class="mf-progress-track"><div class="mf-progress-fill" style="width:${act.percent ?? 15}%;"></div></div>
     </div>
   `;
@@ -1972,6 +2006,78 @@ function bindEvents(): void {
     uiState.ec.pixelZoom = !uiState.ec.pixelZoom;
     render();
   });
+  document.querySelectorAll<HTMLElement>("[data-open-file]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const filePath = btn.dataset.openFile || "";
+      if (!filePath) return;
+      const fileUri = filePath.startsWith("file://") ? filePath : `file://${encodeURI(filePath)}`;
+      try {
+        const res = (await (app as any).request(
+          {
+            method: "com.google.antigravity/toggle-aux-pane",
+            params: { tabType: "fileView", uri: fileUri },
+          },
+          { parse: (v: any) => v }
+        )) as any;
+        if (!res?.isError) {
+          showToast("Opened file in Antigravity pane ✓", "success");
+          return;
+        }
+      } catch {
+        // fallback to clipboard
+      }
+      try {
+        await navigator.clipboard.writeText(filePath);
+        showToast("Copied file path to clipboard ✓", "success");
+      } catch {
+        showToast(filePath, "default");
+      }
+    });
+  });
+
+  document.getElementById("btn-ec-ask-continue")?.addEventListener("click", () =>
+    runGuardedAction(
+      "ec-ask-continue",
+      async () => {
+        const p = uiState.payload!;
+        const hs = p.errorChecker?.humanSummary;
+        const prompt = hs?.truthfulStatus?.isDone
+          ? `Review the current **3. Error Checker** status on **${p.project.projectName}**, summarize any remaining decisions or commit steps, or run a fresh verification check if ready.`
+          : `Continue **3. Error Checker** on **${p.project.projectName}** (${p.project.platformLabel}) and update Builder Suite live with plain-English progress and next steps.`;
+        const outcome = await sendThreadMessage(prompt);
+        if (outcome === "sent") showToast("Sent request to Antigravity thread ✓", "success");
+        return outcome === "sent" || outcome === "deduped";
+      },
+      { cooldownMs: 15_000, sendsPrompt: true }
+    )
+  );
+
+  document.querySelectorAll<HTMLElement>("[data-ec-decision-prompt]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const prompt = btn.dataset.ecDecisionPrompt || "";
+      const key = btn.dataset.ecDecisionKey || `ec-dec:${prompt.slice(0, 40)}`;
+      if (!prompt) return;
+      return runGuardedAction(
+        key,
+        async () => {
+          if (uiState.canMessage) {
+            const outcome = await sendThreadMessage(prompt);
+            if (outcome === "sent") showToast("Sent your decision to Antigravity thread ✓", "success");
+            return outcome === "sent" || outcome === "deduped";
+          }
+          try {
+            await navigator.clipboard.writeText(prompt);
+            showToast("Copied your decision — paste into chat thread ✓", "success");
+          } catch {
+            showToast(prompt, "default");
+          }
+          return true;
+        },
+        { cooldownMs: uiState.canMessage ? 15_000 : 2500, sendsPrompt: uiState.canMessage }
+      );
+    });
+  });
+
   document.querySelectorAll<HTMLElement>("[data-ec-decide-cmd]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const cmd = btn.dataset.ecDecideCmd || "";

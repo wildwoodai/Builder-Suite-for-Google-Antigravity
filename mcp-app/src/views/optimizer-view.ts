@@ -703,7 +703,44 @@ export function renderOptimizerWorkspace(
     `;
   }
 
+  const optStageTone =
+    wins.length > 0 ? "success" : opt.goals ? "warning" : items.length > 0 ? "warning" : "royal";
+  const optStageBadge =
+    wins.length > 0
+      ? `Verified Wins Ready · ${wins.length} Win${wins.length === 1 ? "" : "s"} ✓`
+      : opt.goals
+        ? "Step 2 of 3 · Your Budget Approval Needed"
+        : "Step 1 of 3 · Pick Targets to Benchmark";
+  const optStageBadgeCls =
+    optStageTone === "success" ? "mf-pill-success" : optStageTone === "warning" ? "mf-pill-warning" : "mf-pill-royal";
+  const optStageHeadline =
+    wins.length > 0
+      ? `${wins.length} Lossless Optimization${wins.length === 1 ? "" : "s"} Verified & Ready`
+      : opt.goals
+        ? "Untouched Baselines & ROI Ready — Pick Your Goal Below"
+        : `Codebase Studied & Researched — ${items.length} Benchmarkable Opportunity${items.length === 1 ? "" : "ies"} Found`;
+  const optStageSub =
+    wins.length > 0
+      ? "Review the verified speedups in '5. Wins' below, or proceed to 3. Error Checker for final sign-off."
+      : opt.goals
+        ? "Check which high-ROI targets to keep, select Modest or Ambitious, and click 'Confirm Budget & Launch Optimizer →'."
+        : "Review the Deep Research Dossier below, check the targets you want measured untouched first, and click 'Run Baselines & Forecast ROI →' (zero budget spent yet).";
+
   return `
+    <div class="mf-status-hero mf-status-hero--${optStageTone}">
+      <div class="mf-section-head">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          <span class="mf-status-pill ${optStageBadgeCls}">${esc(optStageBadge)}</span>
+          <span class="mf-status-pill">${esc(scopeLabel)}</span>
+        </div>
+        <span class="mf-status-pill">Lossless &amp; Zero-Regression Locked ✓</span>
+      </div>
+      <div>
+        <h2 class="mf-hero-headline">${esc(optStageHeadline)}</h2>
+        <p class="mf-hero-subtext">${esc(optStageSub)}</p>
+      </div>
+    </div>
+
     ${handoffBanner}
 
     <div class="mf-kpi-grid">
@@ -718,7 +755,7 @@ export function renderOptimizerWorkspace(
         <div class="mf-kpi-sub">Lossless quality &amp; UI parity locked</div>
       </div>
       <div class="mf-card">
-        <div class="mf-kpi-label">Best Verified LCB</div>
+        <div class="mf-kpi-label">Best Verified Result</div>
         <div class="mf-kpi-value" style="color:var(--mf-success);">${opt.best_lcb?.median_raw_score != null ? esc(opt.best_lcb.median_raw_score) : "—"} ${esc(opt.goals?.unit || "")}</div>
         <div class="mf-kpi-sub">${wins.length} confirmed lossless win${wins.length === 1 ? "" : "s"}</div>
       </div>

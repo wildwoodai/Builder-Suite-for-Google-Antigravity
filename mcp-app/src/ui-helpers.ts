@@ -122,10 +122,10 @@ export function getPlatformToolCopy(platform: string): PlatformToolCopy {
           "Studies your full scoped codebase, runs mandatory deep external research on DX12/.NET/WinUI/SIMD techniques, benchmarks speed/startup/RAM untouched first, forecasts ROI, and optimizes losslessly with zero regressions.",
         ecSetupBadge: "Windows QA & Guarded Fix Loop",
         ecSetupDesc:
-          "Audits WinUI/WPF/Win32 features, DXGI real-world interaction capture, DPI-normalized UI adherence, and DispatcherQueue/file-lock state invariants with blind verification and rollback-safe patches.",
+          "Audits WinUI/WPF/Win32/Electron features, real-world interaction (plus opt-in 60fps DXGI capture for media/canvas apps), DPI-normalized UI adherence, and DispatcherQueue/file-lock state invariants with blind verification and rollback-safe patches.",
         ecHeadline: "Run Live Windows QA & Guarded Fix Loop",
         ecEmptyDesc:
-          "Error Checker audits Windows desktop features, DXGI real-world capture, DPI-normalized UI adherence, and concurrency/file-lock state invariants into a SHA-256 hash-chained ledger.",
+          "Error Checker audits Windows desktop features, real-world interaction (and opt-in 60fps DXGI capture for media/canvas apps), DPI-normalized UI adherence, and concurrency/file-lock state invariants into a SHA-256 hash-chained ledger.",
         ecPillarLabels: {
           features: "Features",
           "real-world": "Real-World Capture",
@@ -164,10 +164,10 @@ export function getPlatformToolCopy(platform: string): PlatformToolCopy {
           "Studies your full scoped codebase, runs mandatory deep external research on Metal/VideoToolbox/runtime/SIMD techniques, benchmarks FPS/startup/RAM/API spend untouched first, forecasts ROI, and optimizes losslessly.",
         ecSetupBadge: "macOS 4-Pillar QA & Guarded Fix Loop",
         ecSetupDesc:
-          "Audits AppKit/SwiftUI/Uno features, real-world interaction & playback capture, AX/Display-P3 UI adherence, and concurrency/state invariants — with blind independent verification and rollback-safe patches.",
+          "Audits AppKit/SwiftUI/Electron/Uno features, real-world interaction (plus opt-in 60fps capture for media/canvas apps), AX/Display-P3 UI adherence, and concurrency/state invariants — with blind independent verification and rollback-safe patches.",
         ecHeadline: "Run Live macOS QA & Guarded Fix Loop",
         ecEmptyDesc:
-          "Error Checker audits macOS desktop features, real-world interaction/playback capture, AX/Display-P3 UI adherence, and concurrency/state invariants into a SHA-256 hash-chained ledger with blind verification.",
+          "Error Checker audits macOS desktop features, real-world interaction (and opt-in 60fps capture for media/canvas apps), AX/Display-P3 UI adherence, and concurrency/state invariants into a SHA-256 hash-chained ledger with blind verification.",
         ecPillarLabels: {
           features: "Features",
           "real-world": "Real-World Capture",

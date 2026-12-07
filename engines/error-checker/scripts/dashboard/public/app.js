@@ -8,7 +8,7 @@ const $ = (id) => document.getElementById(id);
 
 const PILLAR_LABELS = {
   features: 'Features',
-  'real-world': 'Real-World / Video',
+  'real-world': 'Real-World',
   'state-pbt': 'State / PBT',
   'ui-adherence': 'UI Adherence',
 };
@@ -18,6 +18,7 @@ const PLATFORM_LABELS = {
   windows: 'Windows Desktop',
   ios: 'iOS / iPadOS',
   web: 'Web App',
+  backend: 'Backend / API / CLI',
 };
 
 const RANK_STYLE = {

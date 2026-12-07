@@ -1,6 +1,6 @@
 # Escape Capture, Two-Sided Calibration & Memory Loop Protocol
 
-Whenever a human finds a defect that earlier QA missed, run `/master-qa-loop escape`. A human-found escape is the highest-value signal for hardening the verification suite permanently.
+Whenever a human finds a defect that earlier QA missed, record an escape via `mqa escape`. A human-found escape is the highest-value signal for hardening the verification suite permanently.
 
 ---
 
@@ -9,7 +9,7 @@ Whenever a human finds a defect that earlier QA missed, run `/master-qa-loop esc
 Never jump straight to patching an escaped bug. Record and classify it first:
 
 ```sh
-node "$HOME/.gemini/config/plugins/master-qa-loop/scripts/mqa.mjs" escape \
+node "$HOME/.gemini/config/plugins/builder-suite/engines/error-checker/scripts/mqa.mjs" escape \
   --project "<dir>" \
   --title "<short defect title>" \
   --steps "<exact human reproduction steps>" \
@@ -44,7 +44,7 @@ node "$HOME/.gemini/config/plugins/master-qa-loop/scripts/mqa.mjs" escape \
 Every confirmed escape or post-run regression feeds three continuous-improvement steps:
 
 1. **Diff-Triggered Guard Promotion (`diff-rules.json`):**
-   - `mqa escape` appends a lightweight regex-triggered rule into `.qa/master-qa-loop/diff-rules.json` (with `origin_escape_id` and `last_hit_date`) so `mqa patch-audit` and `/master-qa-loop verify-diff` fire targeted warnings only when future diffs touch matching files/symbols (e.g., render surfaces, async handlers, design token files).
+   - `mqa escape` appends a lightweight regex-triggered rule into `.qa/master-qa-loop/diff-rules.json` (with `origin_escape_id` and `last_hit_date`) so `mqa patch-audit` fires targeted warnings only when future diffs touch matching files/symbols (e.g., auth/API routes, render surfaces, async handlers, design token files).
 2. **Sibling-Bug Codebase Sweep:**
    - After fixing the root cause, scan the codebase for sibling occurrences of the exact same anti-pattern (e.g., other Metal/SwiftUI views, other `async void` handlers, other modal sheets, or other unguarded `fetch` hooks) and fix the whole bug class in one clean pass.
 3. **Scheduled Rule & Check Pruning:**

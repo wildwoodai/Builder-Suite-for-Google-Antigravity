@@ -17,7 +17,7 @@ Use this skill as the unified entrypoint for building, optimizing, and QA-verify
 > **Canonical Tool Order (Always Preserved):**
 > 1. **Feature Builder** *(6-gate requirement building & live visual/runtime verification)*
 > 2. **Optimizer** *(Gemini 4 Neon DuoDiscover RL optimization with Modest/Ambitious ROI & lossless parity)*
-> 3. **Error Checker** *(Anti-self-grading 4-pillar QA: Features, 60fps Video/Real-World, UI Adherence, Formal State/PBT + guarded patch fix loop)*
+> 3. **Error Checker** *(App-type-adaptive, anti-self-grading 4-pillar QA: Features/Contracts, Real-World Verification, UI Adherence, Formal State/PBT + guarded patch fix loop)*
 
 ---
 
@@ -45,7 +45,7 @@ On Screen 2, the user chooses any combination of the three tools (all three, any
   - **`Entire App`**: run full-app 3-lens discovery (`codebase`, `internal-resource`, `external-provider`).
 - **3. Error Checker** — enabled/disabled + **Scope** & **Mode**:
   - **`Feature / Changed Area Only`**: focus QA checks, `mqa impact-map` RTS, UI adherence rules, and regression sweeps specifically on the aspects affected by Feature Builder (and Optimizer if enabled) plus impacted neighbors.
-  - **`Entire App`**: run full-app 4-pillar QA across all features, screens, real-world video workflows, and state invariants.
+  - **`Entire App`**: run full-app 4-pillar QA adapted to the confirmed app type (Web, Desktop UI, Mobile, Video/Canvas/3D, or Backend/API/CLI).
   - Mode: `loop` (Full QA + Guarded Fix Loop), `check` (Check Only, zero edits), or `baseline` (Baseline Setup).
 
 When the user clicks **`Confirm Tools & Begin Workflow →`**, the Side Pane persists `workflow.json` (`bs_confirm_workflow`) and sends the exact confirmed pipeline straight into this thread via `app.sendMessage()`.
@@ -70,10 +70,10 @@ Once the user confirms their tool selection, execute ONLY the enabled stages in 
 - Keep the Side Pane updated via `bs_update_progress(tool="optimizer", ...)` and `open_builder_suite(screen="optimizer", subview=...)`.
 
 ### Stage 3 · Error Checker *(if enabled)*
-- Load the [`error-checker`](../error-checker/SKILL.md) skill and the matching platform playbook (`platform-macos.md`, `platform-windows.md`, `platform-ios.md`, `platform-web.md`).
+- Load the [`error-checker`](../error-checker/SKILL.md) skill and the matching platform playbook (`platform-macos.md`, `platform-windows.md`, `platform-ios.md`, `platform-web.md`, or `platform-backend.md`).
 - **Apply Confirmed Scope:**
   - If `errorCheckerScope === "task-area"`: pass all files modified by Feature Builder and/or Optimizer into `mqa impact-map --project "<dir>" --files "<csv>"`, map feature rows and UI rules targeting those screens/components + impacted neighbors, and run the confirmed mode (`loop`, `check`, or `baseline`) with blind `ec-checker` / `ec-patch-reviewer` verification.
-  - If `errorCheckerScope === "entire-app"`: execute full-app 4-pillar QA across all features, real-world video workflows, UI design rules, and formal state/PBT specs.
+  - If `errorCheckerScope === "entire-app"`: execute full-app QA across all pillars applicable to this project type (60fps continuous video auditing is opt-in only for media/video/canvas/3D apps; UI adherence is skipped for headless backend/CLI projects).
 - Refresh the Side Pane via `open_builder_suite(screen="error-checker")` as issues are triaged, patched, and checked off live.
 
 ---

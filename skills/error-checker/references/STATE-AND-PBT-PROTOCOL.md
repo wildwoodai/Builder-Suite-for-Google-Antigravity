@@ -1,18 +1,18 @@
 # Formal State-Machine & Property-Based Testing Protocol (`everystate` + PBT)
 
-Absorbs the full `everystate-ephyra` methodology into `master-qa-loop`'s unified ledger via `mqa record-state` and `mqa-state-auditor`.
+Absorbs the full `everystate-ephyra` methodology into Builder Suite Error Checker's unified ledger via `mqa record-state` and `ec-state-auditor`.
 
 ---
 
 ## 1. Risk-Scaled Tiers (`VERIFICATION.md`)
 
-Read `<project>/VERIFICATION.md` (or scaffold from `$HOME/.gemini/config/plugins/master-qa-loop/templates/verification-contract.md` and add to `profile.json` → `locked_paths`). Scale rigor by **change blast radius**:
+Read `<project>/VERIFICATION.md` (or scaffold from `$HOME/.gemini/config/plugins/builder-suite/engines/error-checker/templates/verification-contract.md` and add to `profile.json` → `locked_paths`). Scale rigor by **change blast radius**:
 
 | Risk Tier | Paths / Change Types | Required State Verification Scope |
 |---|---|---|
 | **Quick (Low)** | Copy, docs, isolated pure helpers, low-risk tweaks | Re-run existing state regressions + `traces/incidents/` corpus. Skip authoring new TLA+ specs. |
-| **Standard (Medium)** | Ordinary features, ViewModels, reducers, API handlers | Update touched `.tla` actions & PBT generators + all 4 mandatory guards + Tier 1 & Tier 2 replay + recommended `mqa-state-auditor` pass. |
-| **Deep (High)** | `**/billing/**`, `**/auth/**`, `**/sync/**`, `**/storage/**`, `**/render/**`, `**/player/**`, `**/updater/**`, IPC/sandbox | Exhaustive `everystate` model check + broken `.cfg` per guard + shadow-model PBT + coverage hill-climbing + **Security Invariant Layer** + Tier 2/2.5 replay + **mandatory `mqa-state-auditor` fresh-context audit**. |
+| **Standard (Medium)** | Ordinary features, ViewModels, reducers, API handlers | Update touched `.tla` actions & PBT generators + all 4 mandatory guards + Tier 1 & Tier 2 replay + recommended `ec-state-auditor` pass. |
+| **Deep (High)** | `**/billing/**`, `**/auth/**`, `**/sync/**`, `**/storage/**`, `**/render/**`, `**/player/**`, `**/updater/**`, IPC/sandbox | Exhaustive `everystate` model check + broken `.cfg` per guard + shadow-model PBT + coverage hill-climbing + **Security Invariant Layer** + Tier 2/2.5 replay + **mandatory `ec-state-auditor` fresh-context audit**. |
 
 ---
 
@@ -38,11 +38,11 @@ Read `<project>/VERIFICATION.md` (or scaffold from `$HOME/.gemini/config/plugins
 
 ## 3. Four Mandatory State Guards Enforced by `mqa record-state`
 
-Run `node "$HOME/.gemini/config/plugins/master-qa-loop/scripts/mqa.mjs" record-state --project <dir> --run <runDir> --spec <id> --kind <tla|conform|pbt> --result <file> --context <ctx> --json`. A `state-check` pass is accepted ONLY if all applicable guards hold:
+Run `node "$HOME/.gemini/config/plugins/builder-suite/engines/error-checker/scripts/mqa.mjs" record-state --project <dir> --run <runDir> --spec <id> --kind <tla|conform|pbt> --result <file> --context <ctx> --json`. A `state-check` pass is accepted ONLY if all applicable guards hold:
 
 1. **Owner Approval & Contract Lock:** `VERIFICATION.md` is locked; agent-authored specs/properties carry `owner_approved: true` (or owner `mqa decide --project <dir> --property <id> --ruling confirmed --reason "<why>"`).
 2. **Anthropic 3-Axis 15-Point PBT Legitimacy Rubric:** Non-crash PBT findings score `0..5` on `property_fidelity`, `input_realism`, and `bug_severity` — requiring `>= 12/15` total and `>= 3` per axis before entering auto-fix.
 3. **Vacuity & `assume()` Discard Guard:** PBT runs execute `>= 50` examples, `<= 30%` `assume()` discard rate, `>= 1` state transition, zero swallowed exceptions; `conform` traces satisfy `>= 2` matched observations, zero ambiguity `notes`, and 100% of `Next ==` actions observed.
 4. **Two-Way Proof Guard:** Valid spec exits `0`, broken mutation `.cfg` / planted fault fails (`exit 10/11/12/13`), real valid traces conform (`exit 0`), and every negative trace + archived `traces/incidents/*.jsonl` fails `conform` (`exit 20/12/13`).
 
-Invoke `invoke_subagent(TypeName="mqa-state-auditor", Model="inherit")` in `Deep` mode (recommended in `Standard`) before closing the round.
+Invoke `invoke_subagent(TypeName="ec-state-auditor", Model="inherit")` in `Deep` mode (recommended in `Standard`) before closing the round.

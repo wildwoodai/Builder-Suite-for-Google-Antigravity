@@ -377,7 +377,47 @@ export function renderFeatureBuilderWorkspace(
     `;
   }
 
+  const fbHeroTone = ev.passed
+    ? "success"
+    : ledger.alignment?.status === "pending-user"
+      ? "warning"
+      : "royal";
+  const fbHeroBadge = ev.passed
+    ? "Completed · All 6 Gates Passed ✓"
+    : ledger.alignment?.status === "pending-user"
+      ? "Waiting On Your Approval"
+      : `In Progress · ${ev.passedReqs} of ${ev.totalReqs} Verified`;
+  const fbHeroBadgeCls =
+    fbHeroTone === "success" ? "mf-pill-success" : fbHeroTone === "warning" ? "mf-pill-warning" : "mf-pill-royal";
+  const fbHeroHeadline = ev.passed
+    ? `All ${ev.totalReqs} Requirement${ev.totalReqs === 1 ? "" : "s"} Built & Live-Verified`
+    : ledger.alignment?.status === "pending-user"
+      ? "Action Needed: Approve Scope & UI Alignment Below"
+      : `${ev.passedReqs} of ${ev.totalReqs} Requirements Verified · ${Math.max(0, ev.totalReqs - ev.passedReqs)} Remaining`;
+  const fbHeroSub = ev.passed
+    ? "Every clause passed live runtime verification with zero UI drift or broken regressions. Proceed to your next tool or commit with your YubiKey."
+    : ledger.alignment?.status === "pending-user"
+      ? "Review Gemini's alignment questions directly below and click 'Approve & Continue Thread' so implementation can begin."
+      : ev.blockers?.length
+        ? `Current focus: ${ev.blockers[0]}. Click any requirement card below to inspect live Before/After proof or add a note.`
+        : "Gemini is implementing and live-verifying each requirement. Click any card to view proof or send feedback.";
+
   return `
+    <div class="mf-status-hero mf-status-hero--${fbHeroTone}">
+      <div class="mf-section-head">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          <span class="mf-status-pill ${fbHeroBadgeCls}">${esc(fbHeroBadge)}</span>
+          <span class="mf-status-pill">${esc(ledger.title)}</span>
+        </div>
+        <span class="mf-status-pill">${ev.gatesPassed}/${ev.totalGates} Quality Gates Passed</span>
+      </div>
+      <div>
+        <h2 class="mf-hero-headline">${esc(fbHeroHeadline)}</h2>
+        <p class="mf-hero-subtext">${esc(fbHeroSub)}</p>
+      </div>
+      <div class="mf-progress-track"><div class="mf-progress-fill mf-progress-fill-success" style="width:${ev.completionPct}%;"></div></div>
+    </div>
+
     ${handoffBanner}
     ${alignBanner}
 
@@ -388,19 +428,19 @@ export function renderFeatureBuilderWorkspace(
         <div class="mf-kpi-sub">${esc(ledger.target)}</div>
       </div>
       <div class="mf-card">
-        <div class="mf-kpi-label">Requirements Passed</div>
+        <div class="mf-kpi-label">Requirements Verified</div>
         <div class="mf-kpi-value">${ev.passedReqs} / ${ev.totalReqs}</div>
         <div class="mf-progress-track"><div class="mf-progress-fill mf-progress-fill-success" style="width:${ev.completionPct}%;"></div></div>
       </div>
       <div class="mf-card">
-        <div class="mf-kpi-label">6-Gate Benchmark</div>
+        <div class="mf-kpi-label">Verification Gates</div>
         <div class="mf-kpi-value">${ev.gatesPassed} / ${ev.totalGates}</div>
-        <div class="mf-kpi-sub">${ev.passed ? "All 6 gates PASS" : `${ev.blockers.length} open blocker(s)`}</div>
+        <div class="mf-kpi-sub">${ev.passed ? "All 6 gates passed ✓" : `${ev.blockers.length} remaining check(s)`}</div>
       </div>
       <div class="mf-card">
-        <div class="mf-kpi-label">Touched Scope Files</div>
+        <div class="mf-kpi-label">Files Touched</div>
         <div class="mf-kpi-value">${fb.touchedFiles?.length || 0}</div>
-        <div class="mf-kpi-sub">${fb.touchedFiles?.length ? "Shared with Optimizer & Error Checker" : "Track files on requirements"}</div>
+        <div class="mf-kpi-sub">${fb.touchedFiles?.length ? "Shared with Optimizer & Error Checker" : "Tracked automatically as edits land"}</div>
       </div>
     </div>
 

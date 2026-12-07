@@ -12,7 +12,7 @@ List the 3-6 non-negotiable invariants for this application (cite specs/docs whe
 
 1. **No silent data loss or corruption:** Saved documents, preferences, and sync state are never lost or truncated across crashes, kills, relaunches, or concurrent writes.
 2. **No double side effects / lost updates:** Retries, rapid double-clicks, or overlapping async responses never duplicate mutations or overwrite newer state with stale results.
-3. **No wedged UI or infinite loading state:** Every async operation, sheet, modal, and media playback state reaches a clean terminal or cancelable state.
+3. **No wedged UI or infinite loading state:** Every async operation, sheet, modal, job, or stream reaches a clean terminal or cancelable state.
 4. **No boundary or authorization violation:** Users never read or mutate data outside their authorized scope or active workspace.
 
 ---
@@ -29,7 +29,7 @@ List the 3-6 non-negotiable invariants for this application (cite specs/docs whe
 
 ## 3. Four Mandatory State Verification Guards
 
-Every `state-check` pass recorded into the `master-qa-loop` ledger must satisfy:
+Every `state-check` pass recorded into the Error Checker ledger must satisfy:
 
 1. **Owner Approval & Contract Lock:** `VERIFICATION.md` is listed in `locked_paths` and agent-authored properties/specs have explicit owner approval (`owner_approved: true`).
 2. **Anthropic 3-Axis 15-Point PBT Legitimacy Rubric:** Non-crash PBT findings are scored `0..5` on `property_fidelity`, `input_realism`, and `bug_severity` (minimum `12/15` total, `>=3` per axis; lower scores park for owner intent ruling).

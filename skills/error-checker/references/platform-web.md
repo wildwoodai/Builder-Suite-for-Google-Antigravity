@@ -1,22 +1,14 @@
----
-name: master-qa-loop-web
-description: >-
-  Web app, SPA, and PWA QA and guarded fix loop (React, Next.js, Vue, Svelte).
-  Unifies zero-dep Chrome CDP/Playwright driving, computed-DOM UI craft and
-  frosted-optics auditing with 2x 1:1 crops, video/rAF telemetry, and
-  everystate/Ephyra web state testing. Don't use for native desktop/iOS apps.
----
+# Error Checker — Web Apps, SPAs & PWAs
 
-# Master QA Loop — Web Apps, SPAs & PWAs (`/master-qa-loop-web`)
-
-Platform execution playbook for modern web apps (React, Next.js, Vue, Svelte, WebGL/Canvas, PWAs), backed by the unified gate and fix loop in [master-qa-loop](../master-qa-loop/SKILL.md).
+Platform execution playbook for modern web apps (React, Next.js, Vue, Svelte, SaaS/CRUD apps, dashboards, marketing sites, PWAs, and WebGL/Canvas apps), backed by the unified gate and fix loop in [error-checker](../SKILL.md).
 
 ## Shared Core, Drivers & References (Load On Demand)
 
-- **Core & Swarm:** [master-qa-loop](../master-qa-loop/SKILL.md), [SWARM-TOPOLOGY.md](../master-qa-loop/references/SWARM-TOPOLOGY.md), [FIX-LOOP-AND-OSCILLATION.md](../master-qa-loop/references/FIX-LOOP-AND-OSCILLATION.md)
-- **Pillars & Dashboard:** [UI-ADHERENCE-PROTOCOL.md](../master-qa-loop/references/UI-ADHERENCE-PROTOCOL.md), [STATE-AND-PBT-PROTOCOL.md](../master-qa-loop/references/STATE-AND-PBT-PROTOCOL.md), [DASHBOARD-PROTOCOL.md](../master-qa-loop/references/DASHBOARD-PROTOCOL.md), [CHECKER-BRIEF.md](../master-qa-loop/references/CHECKER-BRIEF.md)
-- **Web Drivers:** `$HOME/.gemini/config/plugins/master-qa-loop/scripts/drivers/web/driver.mjs`, `cdp-client.mjs`, `dom-measure.mjs`
-- **Video Detector:** `$HOME/.gemini/config/plugins/master-qa-loop/scripts/detectors/temporal-video-audit.py`
+- **Core & Swarm:** [error-checker](../SKILL.md), [SWARM-TOPOLOGY.md](./SWARM-TOPOLOGY.md), [FIX-LOOP-AND-OSCILLATION.md](./FIX-LOOP-AND-OSCILLATION.md)
+- **Pillars & Dashboard:** [UI-ADHERENCE-PROTOCOL.md](./UI-ADHERENCE-PROTOCOL.md), [STATE-AND-PBT-PROTOCOL.md](./STATE-AND-PBT-PROTOCOL.md), [DASHBOARD-PROTOCOL.md](./DASHBOARD-PROTOCOL.md), [CHECKER-BRIEF.md](./CHECKER-BRIEF.md)
+- **Web Drivers:** `$HOME/.gemini/config/plugins/builder-suite/engines/error-checker/scripts/drivers/web/driver.mjs`, `cdp-client.mjs`, `dom-measure.mjs`
+- **Opt-In Video Detector (`<video>` / Canvas / WebGL Apps Only):** `$HOME/.gemini/config/plugins/builder-suite/engines/error-checker/scripts/detectors/temporal-video-audit.py`
+- **Gate CLI:** `MQA="$HOME/.gemini/config/plugins/builder-suite/engines/error-checker/scripts/mqa.mjs"`
 
 ---
 
@@ -24,16 +16,18 @@ Platform execution playbook for modern web apps (React, Next.js, Vue, Svelte, We
 
 1. **Driver Preflight:** Verify local Chrome CDP binary and optional Playwright runtime:
    ```sh
-   node "$HOME/.gemini/config/plugins/master-qa-loop/scripts/mqa.mjs" manifest --verify --json
-   node "$HOME/.gemini/config/plugins/master-qa-loop/scripts/mqa.mjs" driver-preflight --platform web --json
+   MQA="$HOME/.gemini/config/plugins/builder-suite/engines/error-checker/scripts/mqa.mjs"
+   MANIFEST="$HOME/.gemini/config/plugins/builder-suite/engines/error-checker/MANIFEST.sha256"
+   node "$MQA" manifest --verify --file "$MANIFEST" --json
+   node "$MQA" driver-preflight --platform web --json
    ```
 2. **Production / Preview Parity:** Test against the actual built preview/production server (`vite preview`, `next start`, or staging URL) and pin `--build-id <git-sha-or-release>` at `mqa start`. Never judge a stale dev server or cached build artifacts.
-3. **Open Native MCP App Dashboard:** Call `mqa_open_dashboard` (`master-qa-loop_mqa`) with `{ "project": "<dir>", "session": "<sessionDir>" }` to live-track findings in the Midnight Frosted Side Pane (optional CLI fallback: `mqa dashboard --project "<dir>" --session "<sessionDir>" --port 0 --json`).
+3. **Open Builder Suite Side Pane:** Call `open_builder_suite({ "screen": "error-checker", "subview": "overview" })` and report live progress via `bs_update_progress(tool="error-checker", ...)`.
 4. **Parallel Headless Sharding:** Unlike single-seat desktop apps, headless Chrome CDP and Playwright run safely in parallel. Fan out routes across 3–4 isolated shards via `run_workflow` (`parallel`, `model="inherit"`, ephemeral `--remote-debugging-port` + temp `--user-data-dir`), wrapping per-shard errors inside the JSON `schema` so one broken route never cancels sibling shards.
-5. **Session Start & Profile Pinning:** Set `"platform": "web"` plus `base_url`, `routes`, and `viewports` in `.qa/master-qa-loop/profile.json`, then open Round 0 with pinned `--build-id`:
+5. **Session Start & Profile Pinning:** Set `"platform": "web"` plus `base_url`, `routes`, and `viewports` in `.qa/master-qa-loop/profile.json`. For standard SaaS/CRUD/marketing web apps, keep `real-world.json` with `"cases": []` (60fps video auditing is opt-in only for `<video>`/Canvas/WebGL/animation surfaces). Open Round 0 with pinned `--build-id`:
    ```sh
-   node "$HOME/.gemini/config/plugins/master-qa-loop/scripts/mqa.mjs" lint --project "<dir>" --json
-   node "$HOME/.gemini/config/plugins/master-qa-loop/scripts/mqa.mjs" start --project "<dir>" \
+   node "$MQA" lint --project "<dir>" --json
+   node "$MQA" start --project "<dir>" \
      --run "<sessionDir>/round-0" --build-id "<git-sha>"
    ```
 
@@ -43,18 +37,17 @@ Platform execution playbook for modern web apps (React, Next.js, Vue, Svelte, We
 
 ### Features & Always-On Signals
 - Uncaught `pageerror`, `console.error`, failed HTTP `4xx`/`5xx`, and unhandled promise rejections.
-- Broken form validation, unexpected `alert`/`confirm` dialogs, keyboard-only (`Tab`/`Enter`/`Escape`) dead ends, and Back/Forward/hard-reload state loss.
+- Broken form validation, auth/session flows, unexpected `alert`/`confirm` dialogs, keyboard-only (`Tab`/`Enter`/`Escape`) dead ends, and Back/Forward/hard-reload state loss.
 - **Catcher:** `web/driver.mjs` (`Input.dispatchMouseEvent`/`dispatchKeyEvent` real pointer & keyboard — never `{ force: true }`) + `attachSignalCollector` -> `mqa record-feature`.
 
-### Real-World Motion, Video & Runtime Telemetry
-- FOUC, hydration layout shift (`CLS >= 0.05`), Long Animation Frames (LoAF `> 50ms`), and rAF frame drops/stalls.
-- `<video>` `getVideoPlaybackQuality()` drops/stalls, modal/tab flicker, and scroll jank.
-- **Catcher:** `WEB_TELEMETRY_INIT_SCRIPT` + Playwright `recordVideo` / CDP `Page.startScreencast` -> `temporal-video-audit.py` -> `mqa record-realworld`.
+### Browser Rendering, Layout Stability & Opt-In Video Telemetry
+- FOUC, hydration layout shift (`CLS >= 0.05`), Long Animation Frames (LoAF `> 50ms`), scroll jank, and modal/tab flicker (`WEB_TELEMETRY_INIT_SCRIPT`).
+- *Opt-in only for `<video>` / Canvas / WebGL / heavy-animation web apps:* `<video>` `getVideoPlaybackQuality()` drops/stalls and Playwright `recordVideo` / CDP `Page.startScreencast` -> `temporal-video-audit.py` -> `mqa record-realworld`.
 
-### Computed-DOM UI Craft & Frosted Optics
-- Square `0px` inset headers inside padded cards, off-scale radii, and rectangular buttons inside `9999px` capsule bars.
-- Wrapped 2-line pills with right dead space, padding asymmetry (`|pL-pR| > 2.5px`), uneven card rows or sibling buttons, and hollow upper-right headers.
-- Horizontal overflow (`scrollWidth > innerWidth`), wrong rendered font fallback, low WCAG 2.1 contrast, `< 44px` mobile targets, and broken `prefers-reduced-transparency` / `overflow: clip` frosted optics.
+### Computed-DOM UI Craft & Design Adherence
+- Square `0px` inset headers inside padded cards, off-scale radii, and mismatched sibling control heights/radii.
+- Wrapped 2-line pills with dead space, padding asymmetry (`|pL-pR| > 2.5px`), uneven card rows or sibling buttons, and horizontal overflow (`scrollWidth > innerWidth`).
+- Wrong rendered font fallback, low WCAG 2.1 contrast, `< 44px` mobile targets, and broken `prefers-reduced-transparency` / `overflow: clip` optics (for frosted-glass apps).
 - **Catcher:** `web/dom-measure.mjs` + CDP `CSS.getPlatformFontsForNode` + `document.fonts.ready` + `2x` Retina `1:1` violation/spotlight crops -> `mqa record-ui` + `mqa ui-lint`.
 
 ### Web State & Multi-Tab Concurrency (`everystate` + Ephyra)
@@ -69,23 +62,20 @@ Platform execution playbook for modern web apps (React, Next.js, Vue, Svelte, We
 Web exposes **100% deterministic computed styles and layout geometry**:
 1. **Mandatory Viewport & State Matrix:** Sweep every route in `design-contract.json` across:
    - Desktop (`1440x900`), Narrow/Tablet (`900x900` / `768x1024`), and Mobile (`390x844`).
-   - Light and Dark themes plus interactive states (active tabs, open dropdowns, accordions, modals, scrolled sticky bars).
-2. **Frosted-Glass Preset:** For frosted-glass design systems, set `"extends": "midnight-frosted-ui"` in `design-contract.json` to enforce `1px` specular rims, zero RGB chromatic aberration, `overflow: clip` sticky shells, and reduced-transparency fallbacks.
+   - Supported themes (Light/Dark) plus interactive states (active tabs, open dropdowns, accordions, modals, scrolled sticky bars).
+2. **Optional Frosted-Glass Preset:** Only for apps adopting a frosted-glass design system, set `"extends": "midnight-frosted-ui"` in `design-contract.json` (otherwise define the app's own tokens and rules in `design-contract.json`).
 3. **Record Measurements, Lint & Drift:**
    ```sh
-   node "$HOME/.gemini/config/plugins/master-qa-loop/scripts/mqa.mjs" ui-lint --project "<dir>" --run "<runDir>" --json
-   node "$HOME/.gemini/config/plugins/master-qa-loop/scripts/mqa.mjs" record-ui --project "<dir>" --run "<runDir>" \
+   node "$MQA" ui-lint --project "<dir>" --run "<runDir>" --json
+   node "$MQA" record-ui --project "<dir>" --run "<runDir>" \
      --measurement "<meas.json>" --screenshot "<shot.png>" --context "<ctx>"
-   node "$HOME/.gemini/config/plugins/master-qa-loop/scripts/mqa.mjs" ui-infer --project "<dir>" --run "<runDir>" --json
+   node "$MQA" ui-infer --project "<dir>" --run "<runDir>" --json
    ```
 4. **Zoomed `2x` `1:1` Visual Inspection:** Inspect every exported `2x` `1:1` violation and spotlight crop via `read_file`, comparing round-numbered `r0_baseline_*` vs `r<N>_after_*` before logging advisory `mqa ui-note` items.
-5. **Feature & Real-World Video Recording:** Record feature checks (with Expected -> Got blind readings) and video/rAF telemetry directly into the ledger:
+5. **Feature (& Opt-In Video) Recording:** Record interactive feature checks (with Expected -> Got blind readings) directly into the ledger, and run `record-realworld` ONLY when `real-world.json` defines `<video>`/Canvas cases:
    ```sh
-   node "$HOME/.gemini/config/plugins/master-qa-loop/scripts/mqa.mjs" record-feature --project "<dir>" \
+   node "$MQA" record-feature --project "<dir>" \
      --run "<runDir>" --row "<rowId>" --observation "<obs.json>" --context "<ctx>"
-   node "$HOME/.gemini/config/plugins/master-qa-loop/scripts/mqa.mjs" record-realworld --project "<dir>" \
-     --run "<runDir>" --case "<caseId>" --media "<mediaId>" --run-dir "<captureDir>" \
-     --results "<results.json>" --context "<ctx>"
    ```
 
 ---
@@ -94,7 +84,7 @@ Web exposes **100% deterministic computed styles and layout geometry**:
 
 1. **Two-Tier Web State Checking:** Run Tier 1 Node/Bun store worker + WASM `conform_worker.mjs` (~2–10 ms/call), then replay shrunk counterexamples in multi-tab Playwright with `fault_proxy.py` holding racy API endpoints deterministically (zero `sleep()`). Record via:
    ```sh
-   node "$HOME/.gemini/config/plugins/master-qa-loop/scripts/mqa.mjs" record-state --project "<dir>" --run "<runDir>" \
+   node "$MQA" record-state --project "<dir>" --run "<runDir>" \
      --spec "<id>" --kind <tla|conform|pbt> --result "<res.json>" --context "<ctx>"
    ```
 2. **Chrome DevTools MCP Deep Audits:** After conformance passes, pair with `a11y-debugging` (ARIA focus traps), `cookie-debugging` (`SameSite`/401 refresh loops), and `memory-leak-debugging` (20x modal/route heap snapshot diff).
@@ -105,19 +95,19 @@ Web exposes **100% deterministic computed styles and layout geometry**:
 ## 4. Guarded Fixing, Blind Verification & Release Gate
 
 - Run `mqa ui-lint` immediately after every CSS/TSX/HTML edit inside `workspace: "share"` fixers (strictly `model: inherit`, **zero `git commit`**; export `.patch` only).
-- Pass Layer-A `mqa patch-audit` + Layer-B `mqa-patch-reviewer`, land serially via `git apply` (revert via `git apply -R` on regression), verify F2P + TDAD `impact-map` RTS + zero `console_errors`/`http_errors`/`CLS` regressions.
-- Finish every round with fresh non-forked `mqa-checker` (+ `mqa-state-auditor` in `Deep` mode) and `mqa verify-ledger`.
+- Pass Layer-A `mqa patch-audit` + Layer-B `ec-patch-reviewer`, land serially via `git apply` (revert via `git apply -R` on regression), verify F2P + TDAD `impact-map` RTS + zero `console_errors`/`http_errors`/`CLS` regressions.
+- Finish every round with fresh non-forked `ec-checker` (+ `ec-state-auditor` in `Deep` mode) and `mqa verify-ledger`.
 
 ### Web Release Gate Verification
 ```sh
-node "$HOME/.gemini/config/plugins/master-qa-loop/scripts/mqa.mjs" verify-ledger --run "<runDir>" --json
-node "$HOME/.gemini/config/plugins/master-qa-loop/scripts/mqa.mjs" check --project "<dir>" --run "<runDir>" --json
-node "$HOME/.gemini/config/plugins/master-qa-loop/scripts/mqa.mjs" report --project "<dir>" --run "<runDir>"
+node "$MQA" verify-ledger --run "<runDir>" --json
+node "$MQA" check --project "<dir>" --run "<runDir>" --json
+node "$MQA" report --project "<dir>" --run "<runDir>"
 ```
 
 ### Web Exit Checklist
 - [ ] Tested against built preview/production output with pinned `--build-id` (zero stale dev-server judgments).
 - [ ] Zero uncaught `pageerror`, `console.error`, failed HTTP `4xx`/`5xx`, or unexpected modal dialogs across all shards.
-- [ ] `CLS < 0.05`, zero Long Animation Frame (`> 50ms`) stalls, and zero `<video>` dropped-frame bursts.
-- [ ] Desktop (`1440x900`), Narrow (`900x900`/`768x1024`), and Mobile (`390x844`) x Light/Dark computed-DOM checks + `2x` `1:1` crops inspected.
-- [ ] All ready patches stored under `<runDir>/patches/` for owner YubiKey-signed commit; native MCP App dashboard (`mqa_open_dashboard`) updated to final state.
+- [ ] `CLS < 0.05` and zero Long Animation Frame (`> 50ms`) stalls (plus clean `<video>`/Canvas checks if applicable).
+- [ ] Desktop (`1440x900`), Narrow (`900x900`/`768x1024`), and Mobile (`390x844`) computed-DOM checks + `2x` `1:1` crops inspected.
+- [ ] All ready patches stored under `<runDir>/patches/` for owner YubiKey-signed commit; Builder Suite Side Pane (`open_builder_suite` + `bs_update_progress(done=true)`) updated to final state.

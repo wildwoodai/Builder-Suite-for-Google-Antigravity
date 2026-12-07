@@ -45,7 +45,7 @@ After confirming your project and platform, choose **all three**, **any two**, o
    - Benchmark-first workflow: measures untouched baselines first with zero budget committed, publishes honest Modest vs. Ambitious ROI tables with Ultra 5x/20x weekly quota guards, and guarantees 100% lossless quality & zero regressions.
 3. **Error Checker** *(Anti-Self-Grading 4-Pillar QA & Guarded Fix Loop)*
    - Runs **Feature / Changed Area Only** (scoped via `mqa impact-map` to affected components + impacted neighbors) **or Entire App**.
-   - Platform-tailored 4-pillar QA (Features/User Flows, Live Real-World Capture / Browser Rendering, UI Design Adherence, and Formal TLA+/PBT State invariants) into a SHA-256 hash-chained ledger with blind read-only verifier subagents (`ec-checker`, `ec-patch-reviewer`, `ec-state-auditor`) and rollback-safe `.patch` fixes.
+   - App-type-adaptive 4-pillar QA across **Web/SaaS**, **macOS & Windows Desktop**, **iOS**, **Backend/API/CLI**, and opt-in **60fps Video/Canvas/3D** apps (Features/Contracts, Real-World Verification, UI Design Adherence, and Formal TLA+/PBT State invariants) into a SHA-256 hash-chained ledger with blind read-only verifier subagents (`ec-checker`, `ec-patch-reviewer`, `ec-state-auditor`) and rollback-safe `.patch` fixes.
 
 ---
 

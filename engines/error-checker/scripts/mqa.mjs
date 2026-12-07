@@ -1001,6 +1001,7 @@ const DRIVER_MODULES = {
   web: './drivers/web/driver.mjs',
   ios: './drivers/ios/driver.mjs',
   windows: './drivers/windows/driver.mjs',
+  backend: './drivers/backend/driver.mjs',
 };
 
 export async function cmdDriverPreflight(flags, deps) {
@@ -1109,7 +1110,7 @@ export function printUsage(deps) {
     '  loop-status          Compute Stage 2 exit verdict across a multi-round session',
     '  escape               Record a human-found escape and add a Memory Loop diff rule',
     '  dashboard            Start the read-only live Flowbite QA Project Manager dashboard',
-    '  driver-preflight     Probe toolchain readiness for macos, web, ios, or windows',
+    '  driver-preflight     Probe toolchain readiness for macos, web, ios, windows, or backend',
     '  manifest             Generate (--generate) or verify (--verify) MANIFEST.sha256',
     '  lint                 Validate project QA files without starting a run',
     '  verify-ledger        Verify ledger.jsonl hash chain (and optional external anchor)',

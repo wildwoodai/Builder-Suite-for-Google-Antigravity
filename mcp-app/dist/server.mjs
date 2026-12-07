@@ -29807,6 +29807,8 @@ var BuilderSuiteManager = class {
     this.projectFile = path2.join(this.dataDir, "project.json");
     this.workflowFile = path2.join(this.dataDir, "workflow.json");
     this.activityFile = path2.join(this.dataDir, "activity.json");
+    this.activitiesDir = path2.join(this.dataDir, "activities");
+    this.agentNoteFile = path2.join(this.dataDir, "agent-note.json");
     this.fbContractsDir = path2.join(this.dataDir, "feature-builder", "contracts");
     this.fbIndexFile = path2.join(this.dataDir, "feature-builder", "index.json");
     this.optRegistryFile = path2.join(this.dataDir, "optimizer", "campaigns.json");
@@ -30091,19 +30093,82 @@ var BuilderSuiteManager = class {
     return saved;
   }
   // ==========================================================================
-  // 3. UNIFIED LIVE ACTIVITY STREAM
+  // 3. UNIFIED LIVE ACTIVITY STREAM & PERSISTENT AGENT BRIEF (SCOPED PER-PROJECT!)
   // ==========================================================================
-  readActivity() {
-    const act = readJson(this.activityFile, null);
+  projectScopeKey(projectPathOrName) {
+    const raw = String(projectPathOrName || "").trim();
+    if (!raw) {
+      const p2 = this.readProjectState();
+      const fallback = p2.localPath || p2.githubSlug || p2.projectName || "default";
+      return sha16(path2.resolve(fallback).toLowerCase());
+    }
+    const norm = raw.includes("/") || raw.includes("\\") ? path2.resolve(raw).toLowerCase() : raw.toLowerCase();
+    return sha16(norm);
+  }
+  activityFileForProject(projectPathOrName) {
+    return path2.join(this.activitiesDir, `${this.projectScopeKey(projectPathOrName)}.json`);
+  }
+  readRawActivity(projectPathOrName = null) {
+    const scoped = readJson(this.activityFileForProject(projectPathOrName), null);
+    if (scoped) return scoped;
+    const legacy = readJson(this.activityFile, null);
+    if (!legacy) return null;
+    if (projectPathOrName && legacy.projectKey && legacy.projectKey !== this.projectScopeKey(projectPathOrName)) {
+      return null;
+    }
+    if (projectPathOrName && !legacy.projectKey) {
+      const p2 = this.readProjectState();
+      if (p2.platform === "web" && /60fps|ScreenCaptureKit|AppKit|Metal|SwiftPM|XCUITest/i.test(`${legacy.title || ""} ${legacy.step || ""} ${legacy.detail || ""}`)) {
+        return null;
+      }
+    }
+    return legacy;
+  }
+  readActivity(projectPathOrName = null) {
+    const act = this.readRawActivity(projectPathOrName);
     if (!act || !act.active) return null;
     const ts = Date.parse(act.updatedAt || act.startedAt || "");
     if (!Number.isNaN(ts) && Date.now() - ts > 25 * 60 * 1e3) return null;
     return act;
   }
+  readLastCompletedActivity(projectPathOrName = null) {
+    const act = this.readRawActivity(projectPathOrName);
+    if (!act || act.active || !act.done) return null;
+    return act;
+  }
+  saveAgentNote({ note, tool, projectPath }) {
+    const proj = this.readProjectState();
+    const key = this.projectScopeKey(projectPath || proj.localPath || proj.projectName);
+    const record2 = {
+      note: String(note || "").trim(),
+      tool: tool || void 0,
+      projectKey: key,
+      projectName: projectPath ? path2.basename(projectPath) : proj.projectName || void 0,
+      updatedAt: utcNow()
+    };
+    const all = readJson(this.agentNoteFile, { byProject: {} });
+    const byProject = all?.byProject && typeof all.byProject === "object" ? all.byProject : {};
+    byProject[key] = record2;
+    writeJsonAtomic(this.agentNoteFile, { latestKey: key, byProject });
+    return record2;
+  }
+  readAgentNote(projectPathOrName = null) {
+    const raw = readJson(this.agentNoteFile, null);
+    if (!raw) return null;
+    const key = this.projectScopeKey(projectPathOrName);
+    if (raw.byProject && raw.byProject[key]?.note) return raw.byProject[key];
+    if (raw.note && (!raw.projectKey || raw.projectKey === key)) return raw;
+    return null;
+  }
   writeActivity(patch) {
-    const prev = this.readActivity() || {};
+    const scopeTarget = patch.projectPath || null;
+    const key = this.projectScopeKey(scopeTarget);
+    const prev = this.readActivity(scopeTarget) || {};
     const next = {
       active: true,
+      done: false,
+      projectKey: key,
+      projectPath: scopeTarget || prev.projectPath || this.readProjectState().localPath || "",
       tool: patch.tool || prev.tool || "suite",
       kind: patch.kind || prev.kind || "working",
       title: patch.title || prev.title || "Builder Suite is working\u2026",
@@ -30111,15 +30176,52 @@ var BuilderSuiteManager = class {
       detail: patch.detail || prev.detail || "",
       etaText: patch.etaText || prev.etaText || "",
       percent: typeof patch.percent === "number" ? Math.max(0, Math.min(100, Math.round(patch.percent))) : prev.percent ?? 15,
+      verdict: patch.verdict || prev.verdict || void 0,
+      completedItems: Array.isArray(patch.completedItems) ? patch.completedItems : prev.completedItems || [],
+      recommendations: Array.isArray(patch.recommendations) ? patch.recommendations : prev.recommendations || [],
+      nextSteps: Array.isArray(patch.nextSteps) ? patch.nextSteps : prev.nextSteps || [],
       steps: Array.isArray(patch.steps) ? patch.steps : prev.steps || [],
       startedAt: patch.startedAt || prev.startedAt || utcNow(),
       updatedAt: utcNow()
     };
+    writeJsonAtomic(this.activityFileForProject(scopeTarget), next);
     writeJsonAtomic(this.activityFile, next);
     return next;
   }
-  clearActivity() {
-    writeJsonAtomic(this.activityFile, { active: false, clearedAt: utcNow() });
+  completeActivity(patch = {}) {
+    const scopeTarget = patch.projectPath || null;
+    const key = this.projectScopeKey(scopeTarget);
+    const prev = this.readRawActivity(scopeTarget) || {};
+    const doneSteps = Array.isArray(patch.steps) ? patch.steps : Array.isArray(prev.steps) ? prev.steps.map((s) => ({ ...s, status: "done" })) : [];
+    const next = {
+      active: false,
+      done: true,
+      projectKey: key,
+      projectPath: scopeTarget || prev.projectPath || this.readProjectState().localPath || "",
+      tool: patch.tool || prev.tool || "suite",
+      kind: patch.kind || "completed",
+      title: patch.title || prev.title || "Run Complete",
+      step: patch.step || "Finished",
+      detail: patch.detail || prev.detail || "",
+      etaText: "",
+      percent: 100,
+      verdict: patch.verdict || "completed",
+      completedItems: Array.isArray(patch.completedItems) ? patch.completedItems : [],
+      recommendations: Array.isArray(patch.recommendations) ? patch.recommendations : [],
+      nextSteps: Array.isArray(patch.nextSteps) ? patch.nextSteps : [],
+      steps: doneSteps,
+      startedAt: prev.startedAt || utcNow(),
+      updatedAt: utcNow(),
+      completedAt: utcNow()
+    };
+    writeJsonAtomic(this.activityFileForProject(scopeTarget), next);
+    writeJsonAtomic(this.activityFile, next);
+    return next;
+  }
+  clearActivity(projectPathOrName = null) {
+    const cleared = { active: false, done: false, projectKey: this.projectScopeKey(projectPathOrName), clearedAt: utcNow() };
+    writeJsonAtomic(this.activityFileForProject(projectPathOrName), cleared);
+    writeJsonAtomic(this.activityFile, cleared);
   }
   // ==========================================================================
   // 4. FEATURE BUILDER ENGINE (formerly Task Adherence)
@@ -30563,6 +30665,494 @@ var BuilderSuiteManager = class {
     if (realFirst) this.ecActiveTarget = realFirst;
     return { target: realFirst, sessions };
   }
+  ecSynthesizeHumanSummary(target, rawState) {
+    const ACRONYMS = /* @__PURE__ */ new Set(["UI", "CTA", "DB", "CSS", "API", "URL", "HTTP", "WCAG", "IOS", "SQL", "PBT", "TLA", "404", "FPS", "DOM", "AX", "CLI", "SDK", "JWT", "SSR", "SPA", "PWA", "DPI", "HDR", "SDR"]);
+    const humanizeCause = (raw) => {
+      const cleaned = String(raw || "").replace(/^CAUSE[-_]/i, "").replace(/[-_]+/g, " ").trim();
+      if (!cleaned) return "Unnamed Issue";
+      return cleaned.split(/\s+/).map((w2) => {
+        const up = w2.toUpperCase();
+        if (ACRONYMS.has(up) || /^[A-Z]\d{1,2}$/.test(up)) return up;
+        return w2.charAt(0).toUpperCase() + w2.slice(1).toLowerCase();
+      }).join(" ");
+    };
+    const humanizeRule = (ruleId) => {
+      const id = String(ruleId || "").trim();
+      const lower = id.toLowerCase();
+      if (lower.includes("legacy-hex")) return "Legacy Color Token Check";
+      if (lower.includes("text-contrast") || lower.includes("contrast")) return "Text Readability & Contrast";
+      if (lower.includes("concentric")) return "Nested Corner Radius Check";
+      if (lower.includes("square-corners")) return "Rounded Corners Check";
+      if (lower.includes("grid-rhythm")) return "Spacing & Grid Alignment";
+      if (lower.includes("no-overflow") || lower.includes("overflow")) return "Layout Overflow Check";
+      if (lower.includes("workarea-solid")) return "Card Background Surface Check";
+      if (lower.includes("touch-target")) return "Mobile Tap Target Size (44px)";
+      return humanizeCause(id.replace(/^R[-_](?:[a-z]{2,5}[-_])?/i, ""));
+    };
+    const STOP_TOKENS = /* @__PURE__ */ new Set([
+      "cause",
+      "issue",
+      "issues",
+      "test",
+      "tests",
+      "spec",
+      "specs",
+      "drift",
+      "locked",
+      "guard",
+      "guards",
+      "check",
+      "checks",
+      "rule",
+      "rules",
+      "state",
+      "pbt",
+      "tier",
+      "round",
+      "fix",
+      "fixed",
+      "open",
+      "fail",
+      "failed",
+      "failing",
+      "error",
+      "errors",
+      "warn",
+      "warning",
+      "with",
+      "from",
+      "that",
+      "this",
+      "into",
+      "onto",
+      "and",
+      "for",
+      "the",
+      "app",
+      "file",
+      "code",
+      "polish",
+      "more",
+      "other",
+      "misc",
+      "item",
+      "items",
+      "verify",
+      "verified",
+      "suite",
+      "run",
+      "runs",
+      "check",
+      "update",
+      "updated",
+      "new"
+    ]);
+    const extractSignalTokens = (text) => {
+      const parts = String(text || "").toLowerCase().replace(/\.(mjs|cjs|js|ts|tsx|jsx|py|swift|rs|go|cs|kt|java|json|tla|cfg)\b/g, " ").split(/[^a-z0-9]+/).filter(Boolean);
+      const out = /* @__PURE__ */ new Set();
+      for (const tok of parts) {
+        if (STOP_TOKENS.has(tok)) continue;
+        if (tok.length >= 3 || tok.length >= 2 && /\d/.test(tok)) {
+          out.add(tok);
+        }
+      }
+      return out;
+    };
+    const causeSegments = (cause) => String(cause || "").replace(/^CAUSE[-_]/i, "").toLowerCase().split(/[-_]+/).filter(Boolean);
+    const roundDirs = [];
+    if (target.session && isDir(target.session)) {
+      const entries = fs2.readdirSync(target.session, { withFileTypes: true }).filter((d2) => d2.isDirectory() && /^round-\d+$/.test(d2.name)).sort((a, b) => Number(a.name.slice(6)) - Number(b.name.slice(6)));
+      for (const d2 of entries) {
+        roundDirs.push({ round: Number(d2.name.slice(6)), dir: path2.join(target.session, d2.name) });
+      }
+    } else if (target.run && isDir(target.run)) {
+      roundDirs.push({ round: 0, dir: target.run });
+    }
+    const fixedMap = /* @__PURE__ */ new Map();
+    const parkedMap = /* @__PURE__ */ new Map();
+    let latestLoopExit = null;
+    let totalEntries = 0;
+    let latestReviewHtml = null;
+    let latestCombinedPatch = null;
+    let latestPatchesDir = null;
+    for (const rd of roundDirs) {
+      const revPath = path2.join(rd.dir, "review.html");
+      if (isFile(revPath)) latestReviewHtml = revPath;
+      const patchesDir = path2.join(rd.dir, "patches");
+      if (isDir(patchesDir)) {
+        latestPatchesDir = patchesDir;
+        try {
+          const pfiles = fs2.readdirSync(patchesDir).filter((f2) => f2.endsWith(".patch")).sort();
+          for (const pf of pfiles) {
+            if (/^ALL[-_]/i.test(pf)) {
+              latestCombinedPatch = path2.join(patchesDir, pf);
+            }
+          }
+        } catch {
+        }
+      }
+      const ledgerFile = path2.join(rd.dir, "ledger.jsonl");
+      if (!isFile(ledgerFile)) continue;
+      let lines = [];
+      try {
+        lines = fs2.readFileSync(ledgerFile, "utf8").split("\n").filter((l) => l.trim());
+      } catch {
+        continue;
+      }
+      totalEntries += lines.length;
+      for (const line of lines) {
+        let entry = null;
+        try {
+          entry = JSON.parse(line);
+        } catch {
+          continue;
+        }
+        const type = entry?.type;
+        const data = entry?.data || {};
+        if (type === "fix-attempt") {
+          const cause = String(data.cause || "").trim();
+          if (!cause) continue;
+          const accepted = data.status === "passed_local" || data.status === "verified" || data.blind_review === "ACCEPT" || data.blind_review === "accept";
+          if (accepted) {
+            const prev = fixedMap.get(cause) || {};
+            fixedMap.set(cause, {
+              cause,
+              humanTitle: humanizeCause(cause),
+              summary: data.summary || data.note || data.reason || prev.summary || "",
+              patchFile: data.patch ? path2.basename(String(data.patch)) : prev.patchFile || "",
+              patchPath: data.patch ? path2.resolve(rd.dir, String(data.patch)) : prev.patchPath || "",
+              attempt: data.attempt || prev.attempt || 1,
+              round: rd.round,
+              blindAccepted: data.blind_review === "ACCEPT" || data.blind_review === "accept" || Boolean(prev.blindAccepted),
+              layerAOk: data.layer_a_ok === true || Boolean(prev.layerAOk),
+              f2pVerified: Boolean(prev.f2pVerified),
+              checkId: prev.checkId || ""
+            });
+          }
+        } else if (type === "f2p-proof") {
+          const cause = String(data.cause || "").trim();
+          if (!cause) continue;
+          if (data.post_fix_verdict === "working" || data.post_fix_verdict === "pass") {
+            const prev = fixedMap.get(cause) || {};
+            fixedMap.set(cause, {
+              cause,
+              humanTitle: humanizeCause(cause),
+              summary: data.summary || prev.summary || (data.check_id ? `Live-verified fix on ${data.check_id}` : ""),
+              patchFile: prev.patchFile || "",
+              patchPath: prev.patchPath || "",
+              attempt: prev.attempt || 1,
+              round: rd.round,
+              blindAccepted: Boolean(prev.blindAccepted),
+              layerAOk: Boolean(prev.layerAOk),
+              f2pVerified: true,
+              checkId: data.check_id || prev.checkId || ""
+            });
+          }
+        } else if (type === "fix-parked") {
+          const cause = String(data.cause || "").trim();
+          if (!cause) continue;
+          parkedMap.set(cause, {
+            cause,
+            humanTitle: humanizeCause(cause),
+            reasonCode: String(data.reason_code || "NEEDS_DECISION"),
+            summary: String(data.summary || data.reason || "Needs your decision before changing locked test/spec."),
+            round: rd.round,
+            ts: entry.ts || null
+          });
+        } else if (type === "loop-exit") {
+          latestLoopExit = {
+            exit: String(data.exit || rawState?.status?.exit_status || "DONE"),
+            reason: String(data.reason || ""),
+            round: rd.round,
+            ts: entry.ts || null
+          };
+        }
+      }
+    }
+    if (latestPatchesDir && isDir(latestPatchesDir)) {
+      try {
+        const files = fs2.readdirSync(latestPatchesDir).filter((f2) => /^CAUSE-.*\.patch$/i.test(f2)).sort();
+        for (const f2 of files) {
+          const cause = f2.replace(/-a\d+\.patch$/i, "").replace(/\.patch$/i, "");
+          if (!fixedMap.has(cause)) {
+            fixedMap.set(cause, {
+              cause,
+              humanTitle: humanizeCause(cause),
+              summary: `Audited patch exported in ${f2}`,
+              patchFile: f2,
+              patchPath: path2.join(latestPatchesDir, f2),
+              attempt: 1,
+              round: roundDirs.length ? roundDirs[roundDirs.length - 1].round : 0,
+              blindAccepted: true,
+              layerAOk: true,
+              f2pVerified: true,
+              checkId: ""
+            });
+          } else {
+            const ex = fixedMap.get(cause);
+            if (!ex.patchFile) {
+              ex.patchFile = f2;
+              ex.patchPath = path2.join(latestPatchesDir, f2);
+            }
+          }
+        }
+      } catch {
+      }
+    }
+    for (const iss of rawState?.issues || []) {
+      if (iss.pm_status === "fixed" && !fixedMap.has(iss.cause)) {
+        fixedMap.set(iss.cause, {
+          cause: iss.cause,
+          humanTitle: iss.title || humanizeCause(iss.cause),
+          summary: iss.fix_plan || iss.title || "Verified fixed by blind checker.",
+          patchFile: "",
+          patchPath: "",
+          attempt: iss.attempts?.length || 1,
+          round: iss.verified_round ?? rawState?.status?.round ?? 0,
+          blindAccepted: true,
+          layerAOk: true,
+          f2pVerified: Boolean(iss.has_f2p_proof),
+          checkId: ""
+        });
+      }
+    }
+    const decisionsNeeded = [];
+    const seenDecisionKeys = /* @__PURE__ */ new Set();
+    for (const pk of parkedMap.values()) {
+      seenDecisionKeys.add(pk.cause);
+      const isSpecDrift = /AMBIGUOUS|SPEC|DRIFT|TEST/i.test(pk.reasonCode) || /locked/i.test(pk.summary);
+      decisionsNeeded.push({
+        id: `parked:${pk.cause}`,
+        cause: pk.cause,
+        kind: isSpecDrift ? "Locked Test / Spec Decision" : "Decision Needed",
+        title: pk.humanTitle,
+        summary: pk.summary,
+        recommendation: isSpecDrift ? "Gemini kept the locked test untouched for safety. Confirm whether you want the locked test updated to match the new production behavior, or keep the old expectation." : "Review the details and tell Gemini how you'd like to proceed.",
+        actions: isSpecDrift ? [
+          {
+            key: `dec:${pk.cause}:update-test`,
+            label: "Update Locked Test to Match Code \u2192",
+            tone: "primary",
+            prompt: `[Builder Suite Decision \xB7 ${pk.cause}] Confirmed: the new production behavior is intentional. Please update the locked test/harness to match (${pk.summary}) and re-verify.`
+          },
+          {
+            key: `dec:${pk.cause}:keep-spec`,
+            label: "Keep Original Spec (Change Code)",
+            tone: "frosted",
+            prompt: `[Builder Suite Decision \xB7 ${pk.cause}] Keep the original locked test expectation and update production code to match it instead (${pk.summary}).`
+          },
+          {
+            key: `dec:${pk.cause}:skip`,
+            label: "Leave Parked for Now",
+            tone: "frosted",
+            prompt: `[Builder Suite Decision \xB7 ${pk.cause}] Leave this item parked/skipped for now and proceed without editing the locked test.`
+          }
+        ] : [
+          {
+            key: `dec:${pk.cause}:approve`,
+            label: "Approve Recommended Action \u2192",
+            tone: "primary",
+            prompt: `[Builder Suite Decision \xB7 ${pk.cause}] Approved \u2014 proceed with the recommended resolution for ${pk.cause}: ${pk.summary}`
+          },
+          {
+            key: `dec:${pk.cause}:skip`,
+            label: "Skip For Now",
+            tone: "frosted",
+            prompt: `[Builder Suite Decision \xB7 ${pk.cause}] Skip ${pk.cause} for now.`
+          }
+        ]
+      });
+    }
+    const oi = rawState?.owner_inbox || {};
+    const rawInboxItems = [
+      ...(oi.parked_issues || []).map((x) => ({ ...x, _kind: "Parked Issue" })),
+      ...(oi.unconfirmed_rows || []).map((x) => ({ ...x, _kind: "Confirm Feature Check" })),
+      ...(oi.inferred_ui_rules || []).map((x) => ({ ...x, _kind: "Confirm UI Rule" })),
+      ...(oi.token_questions || []).map((x) => ({ ...x, _kind: "Design Token Question" })),
+      ...(oi.disputes || []).map((x) => ({ ...x, _kind: "Checker Dispute" })),
+      ...(oi.spot_checks || []).map((x) => ({ ...x, _kind: "Spot Check" }))
+    ];
+    for (let idx = 0; idx < rawInboxItems.length; idx++) {
+      const item = rawInboxItems[idx];
+      const key = String(item.cause || item.id || `inbox-${idx}`);
+      if (seenDecisionKeys.has(key)) continue;
+      seenDecisionKeys.add(key);
+      const actions = [];
+      if (item.copy_confirm) {
+        actions.push({
+          key: `inbox:${idx}:confirm`,
+          label: "Confirm & Apply \u2192",
+          tone: "primary",
+          prompt: `[Error Checker Owner Ruling] Please apply this ruling: \`${item.copy_confirm}\``
+        });
+      }
+      if (item.copy_spot) {
+        actions.push({
+          key: `inbox:${idx}:spot`,
+          label: "Spot-Check Only",
+          tone: "frosted",
+          prompt: `[Error Checker Owner Ruling] Please apply this ruling: \`${item.copy_spot}\``
+        });
+      }
+      if (item.copy_waive) {
+        actions.push({
+          key: `inbox:${idx}:waive`,
+          label: "Approve Waiver",
+          tone: "frosted",
+          prompt: `[Error Checker Owner Ruling] Please apply this ruling: \`${item.copy_waive}\``
+        });
+      }
+      decisionsNeeded.push({
+        id: `inbox:${key}`,
+        cause: key,
+        kind: item._kind || "Owner Decision",
+        title: item.title || humanizeCause(key),
+        summary: item.detail || item.question || item.summary || "Waiting for your confirmation.",
+        recommendation: "Pick an option below to send your decision directly to your active thread.",
+        actions
+      });
+    }
+    const fixedCauses = new Set(fixedMap.keys());
+    const parkedCauses = new Set(parkedMap.keys());
+    const openRealIssues = [];
+    const lintGroupMap = /* @__PURE__ */ new Map();
+    for (const iss of rawState?.issues || []) {
+      if (iss.pm_status === "fixed" || iss.pm_status === "dismissed") continue;
+      if (fixedCauses.has(iss.cause) || parkedCauses.has(iss.cause)) continue;
+      const titleStr = String(iss.title || "");
+      const issTokens = extractSignalTokens(`${iss.cause || ""} ${titleStr}`);
+      const issSegs = causeSegments(iss.cause);
+      const matchesParked = iss.pillar !== "ui-adherence" && [...parkedMap.values()].some((pk) => {
+        if (pk.cause === iss.cause) return true;
+        const pkTokens = extractSignalTokens(`${pk.cause} ${pk.summary}`);
+        let sharedCount = 0;
+        let strongShared = false;
+        for (const t of issTokens) {
+          if (pkTokens.has(t)) {
+            sharedCount += 1;
+            if (t.length >= 5 || /\d/.test(t)) strongShared = true;
+          }
+        }
+        return strongShared || sharedCount >= 2;
+      });
+      if (matchesParked) continue;
+      const matchesFixed = [...fixedMap.values()].some((fx) => {
+        if (fx.cause === iss.cause) return true;
+        if (fx.checkId && (String(iss.cause || "").includes(fx.checkId) || titleStr.includes(fx.checkId))) return true;
+        const fxSegs = causeSegments(fx.cause);
+        return issSegs.length >= 2 && fxSegs.length >= 2 && issSegs[0] === fxSegs[0] && issSegs[1] === fxSegs[1];
+      });
+      if (matchesFixed) continue;
+      const ruleMatch = titleStr.match(/^(R-[a-z0-9_-]+)\s+on\s+([^:]+):\s*(.*)$/i);
+      if (iss.pillar === "ui-adherence" && (ruleMatch || (iss.rank ?? 3) >= 3)) {
+        const ruleId = ruleMatch ? ruleMatch[1] : "ui-style-check";
+        const screen = ruleMatch ? ruleMatch[2].trim() : "UI screen";
+        const detail = ruleMatch ? ruleMatch[3].trim() : titleStr;
+        const grp = lintGroupMap.get(ruleId) || {
+          ruleId,
+          humanName: humanizeRule(ruleId),
+          count: 0,
+          screens: [],
+          sampleDetail: detail
+        };
+        grp.count += 1;
+        if (grp.screens.length < 6 && !grp.screens.includes(screen)) grp.screens.push(screen);
+        lintGroupMap.set(ruleId, grp);
+      } else {
+        openRealIssues.push({
+          cause: iss.cause,
+          title: iss.title || humanizeCause(iss.cause),
+          pillar: iss.pillar || "features",
+          rank: iss.rank ?? 2,
+          pmStatus: iss.pm_status || "open"
+        });
+      }
+    }
+    const fixedClusters = [...fixedMap.values()];
+    const styleLintGroups = [...lintGroupMap.values()].sort((a, b) => b.count - a.count);
+    const totalStyleLintNotices = styleLintGroups.reduce((s, g) => s + g.count, 0);
+    const exitCode = latestLoopExit?.exit || rawState?.status?.exit_status || null;
+    const isDone = Boolean(latestLoopExit || exitCode === "NEEDS_YOU" || exitCode === "PASS" || exitCode === "CLEAN" || exitCode === "ESCAPED");
+    const act = this.readActivity(target.project);
+    const isActivelyRunning = Boolean(
+      act?.active && act.tool === "error-checker" && (!latestLoopExit?.ts || Date.parse(act.updatedAt || act.startedAt || "") > Date.parse(latestLoopExit.ts))
+    );
+    let truthfulStatus;
+    if (isActivelyRunning) {
+      truthfulStatus = {
+        state: "running",
+        badgeText: `Running Now \xB7 ${act.percent ?? 15}%`,
+        tone: "royal",
+        headline: act.title || act.step || "Error Checker is running\u2026",
+        subtext: act.detail || act.step || "Checking your app and streaming live evidence.",
+        isDone: false,
+        percentDisplay: act.percent ?? 15
+      };
+    } else if (exitCode === "PASS" || exitCode === "CLEAN") {
+      truthfulStatus = {
+        state: "completed_clean",
+        badgeText: "Finished \xB7 All Checks Passed \u2713",
+        tone: "success",
+        headline: fixedClusters.length > 0 ? `All Done \u2014 ${fixedClusters.length} Fix${fixedClusters.length === 1 ? "" : "es"} Verified Clean` : "All Done \u2014 Zero Blocking Issues Found",
+        subtext: latestLoopExit?.reason || "Every verification check and blind audit passed.",
+        isDone: true,
+        percentDisplay: 100
+      };
+    } else if (exitCode === "NEEDS_YOU" || decisionsNeeded.length > 0) {
+      truthfulStatus = {
+        state: "completed_needs_you",
+        badgeText: "Finished \xB7 Your Review Needed",
+        tone: "warning",
+        headline: fixedClusters.length > 0 && decisionsNeeded.length > 0 ? `Run Complete \u2014 ${fixedClusters.length} Fix${fixedClusters.length === 1 ? "" : "es"} Verified \xB7 ${decisionsNeeded.length} Decision${decisionsNeeded.length === 1 ? "" : "s"} Waiting on You` : decisionsNeeded.length > 0 ? `Run Complete \u2014 ${decisionsNeeded.length} Decision${decisionsNeeded.length === 1 ? "" : "s"} Waiting on You` : "Run Complete \u2014 Ready for Your Review & Sign-Off",
+        subtext: latestLoopExit?.reason || rawState?.status?.honest_summary || "Automated checks finished. Review the items below and pick your next step.",
+        isDone: true,
+        percentDisplay: 100
+      };
+    } else {
+      truthfulStatus = {
+        state: "paused",
+        badgeText: target.hasActiveMarker ? "In Progress" : "Paused \xB7 Review Current Findings",
+        tone: "neutral",
+        headline: fixedClusters.length > 0 ? `${fixedClusters.length} Fix${fixedClusters.length === 1 ? "" : "es"} Verified So Far (Round ${rawState?.status?.round ?? 0})` : `QA Sweep Recorded (Round ${rawState?.status?.round ?? 0})`,
+        subtext: rawState?.status?.honest_summary || "Review the findings below or ask Gemini to continue the QA loop.",
+        isDone: false,
+        percentDisplay: null
+      };
+    }
+    const recommendedNextSteps = [];
+    if (decisionsNeeded.length > 0) {
+      recommendedNextSteps.push(
+        `Choose an option on each of the ${decisionsNeeded.length} decision card${decisionsNeeded.length === 1 ? "" : "s"} above so Gemini knows whether to update locked test expectations or keep the original spec.`
+      );
+    }
+    if (fixedClusters.length > 0) {
+      recommendedNextSteps.push(
+        `Review the ${fixedClusters.length} verified fix${fixedClusters.length === 1 ? "" : "es"} already applied to your working tree${latestReviewHtml ? " (or open the full visual HTML report)" : ""}.`
+      );
+    }
+    if (isDone) {
+      recommendedNextSteps.push(
+        "When you're happy with the changes, commit them in your terminal with your YubiKey (Builder Suite never runs autonomous git commits)."
+      );
+    } else if (!isActivelyRunning) {
+      recommendedNextSteps.push("Ask Gemini in your chat thread to continue or finish the remaining verification checks.");
+    }
+    return {
+      truthfulStatus,
+      roundsCompleted: roundDirs.length,
+      latestRound: roundDirs.length ? roundDirs[roundDirs.length - 1].round : rawState?.status?.round ?? 0,
+      totalLedgerEntries: totalEntries,
+      loopExit: latestLoopExit,
+      fixedClusters,
+      decisionsNeeded,
+      openRealIssues,
+      styleLintGroups,
+      totalStyleLintNotices,
+      recommendedNextSteps,
+      reviewHtmlPath: latestReviewHtml,
+      combinedPatchPath: latestCombinedPatch
+    };
+  }
   ecBuildState(opts = {}, rootPaths = []) {
     const { target, sessions } = this.ecResolveTarget(opts, rootPaths);
     if (!target) {
@@ -30572,7 +31162,8 @@ var BuilderSuiteManager = class {
         activeTarget: null,
         sessions,
         stateHash: "empty",
-        state: null
+        state: null,
+        humanSummary: null
       };
     }
     const built = this.engines.ecState.buildDashboardState({
@@ -30583,12 +31174,14 @@ var BuilderSuiteManager = class {
       buildIdCache: this.ecBuildIdCache
     });
     this.ecLastRegistry = built.registry;
+    const humanSummary = this.ecSynthesizeHumanSummary(target, built.state);
     return {
       hasSession: true,
       activeTarget: target,
       sessions,
       stateHash: built.state.state_hash,
-      state: built.state
+      state: built.state,
+      humanSummary
     };
   }
   ecReadMedia({ token, targetId, offset = 0, chunkBytes = 512 * 1024, preview = false }, rootPaths = []) {
@@ -31274,10 +31867,20 @@ var BuilderSuiteManager = class {
   buildUnifiedPayload({ attachedRoots = [], focusScreen = null, focusSubview = null, focusId = null } = {}) {
     const project = this.readProjectState();
     const workflow = this.readWorkflowState();
-    const activity = this.readActivity();
+    const projectScope = project.localPath || project.githubSlug || project.projectName || null;
+    let activity = this.readActivity(projectScope);
+    const lastCompletedActivity = this.readLastCompletedActivity(projectScope);
+    const agentNote = this.readAgentNote(projectScope);
     const featureBuilder = this.fbBuildState();
     const optimizer = this.optBuildState();
     const errorChecker = this.ecBuildState({}, attachedRoots);
+    if (activity?.active && activity.tool === "error-checker" && errorChecker?.humanSummary?.truthfulStatus?.isDone && errorChecker.humanSummary.loopExit?.ts) {
+      const actTs = Date.parse(activity.updatedAt || activity.startedAt || "");
+      const exitTs = Date.parse(errorChecker.humanSummary.loopExit.ts);
+      if (!Number.isNaN(actTs) && !Number.isNaN(exitTs) && exitTs >= actTs) {
+        activity = null;
+      }
+    }
     let recommendedScreen = "setup-project";
     if (project.confirmed && !workflow.confirmed) {
       recommendedScreen = "setup-tools";
@@ -31307,6 +31910,8 @@ var BuilderSuiteManager = class {
       workflow,
       handoff,
       activity,
+      lastCompletedActivity,
+      agentNote,
       focusScreen: focusScreen || recommendedScreen,
       focusSubview: focusSubview || null,
       focusId: focusId || null,
@@ -31446,9 +32051,12 @@ async function main() {
         screen: external_exports.enum(["setup-project", "setup-tools", "feature-builder", "optimizer", "error-checker"]).optional().describe("Optional top-level screen to focus."),
         subview: external_exports.string().optional().describe("Optional inner tab/subview within the selected tool."),
         projectPath: external_exports.string().optional().describe("Optional local project folder path attached to the conversation."),
+        project: external_exports.string().optional().describe("Alias for projectPath."),
+        session: external_exports.string().optional().describe("Optional Error Checker session directory to focus."),
+        campaignDir: external_exports.string().optional().describe("Optional Optimizer campaign directory to focus."),
         githubUrl: external_exports.string().optional().describe("Optional GitHub repository URL or owner/repo attached to the conversation."),
         focusId: external_exports.string().optional().describe("Optional item ID (e.g. REQ-01 or Error Checker cause ID) to open in the inspector drawer."),
-        note: external_exports.string().optional().describe("Optional concise agent progress update.")
+        note: external_exports.string().optional().describe("Optional plain-English update or recommendation shown directly to the user in the Builder Suite UI.")
       },
       _meta: {
         ui: { resourceUri: APP_URI },
@@ -31460,15 +32068,35 @@ async function main() {
         }
       }
     },
-    async ({ screen, subview, projectPath, githubUrl, focusId, note } = {}) => {
+    async ({ screen, subview, projectPath, project, session, campaignDir, githubUrl, focusId, note } = {}) => {
       try {
         const attachedRoots = await listAttachedRoots(server);
+        const resolvedFolder = projectPath || project;
         await manager.detectProject({
-          folderPath: projectPath,
+          folderPath: resolvedFolder,
           githubUrl,
           attachedRoots,
-          preserveConfirmed: !projectPath && !githubUrl
+          preserveConfirmed: !resolvedFolder && !githubUrl
         });
+        if (campaignDir) {
+          try {
+            manager.optRegisterCampaign(campaignDir, { setActive: true });
+          } catch {
+          }
+        }
+        if (session && resolvedFolder) {
+          try {
+            manager.ecResolveTarget({ project: resolvedFolder, session }, attachedRoots);
+          } catch {
+          }
+        }
+        if (note && String(note).trim()) {
+          manager.saveAgentNote({
+            note: String(note).trim(),
+            tool: screen || void 0,
+            projectPath: resolvedFolder || attachedRoots[0] || void 0
+          });
+        }
         const payload = boundPayloadForTrajectory(
           manager.buildUnifiedPayload({
             attachedRoots,
@@ -31585,31 +32213,69 @@ async function main() {
     "bs_update_progress",
     {
       title: "Stream Live Progress in Builder Suite UI",
-      description: "Streams real-time plain-English progress (active tool, step, detail, percentage, ETA, checklist) to the open Builder Suite Side Pane so the user always sees live progress while scanning, building, optimizing, or auditing.",
+      description: "Streams truthful plain-English progress (active tool, step/phase, detail/message, percentage, ETA, checklist) to the open Builder Suite Side Pane. When done=true, persists the completion summary, verdict, completed items, and recommended next steps so the user immediately sees what finished and what to do next.",
       inputSchema: {
-        tool: external_exports.enum(["suite", "feature-builder", "optimizer", "error-checker"]).default("suite"),
-        kind: external_exports.string().default("working"),
+        tool: external_exports.enum(["suite", "feature-builder", "optimizer", "error-checker"]).optional(),
+        stage: external_exports.enum(["suite", "feature-builder", "optimizer", "error-checker"]).optional().describe("Alias for tool."),
+        kind: external_exports.string().optional(),
         title: external_exports.string().optional(),
-        step: external_exports.string().default("Working\u2026"),
+        phase: external_exports.string().optional().describe("Alias for title/current phase."),
+        step: external_exports.string().optional(),
+        message: external_exports.string().optional().describe("Plain-English status update or completion summary."),
         detail: external_exports.string().optional(),
+        summary: external_exports.string().optional().describe("Alias for detail."),
         etaText: external_exports.string().optional(),
         percent: external_exports.number().min(0).max(100).optional(),
+        verdict: external_exports.string().optional().describe("Optional completion verdict (e.g. completed, needs_user, blocked)."),
+        completedItems: external_exports.array(external_exports.string()).optional().describe("Plain-English list of completed items."),
+        recommendations: external_exports.array(
+          external_exports.object({
+            title: external_exports.string(),
+            detail: external_exports.string(),
+            actionPrompt: external_exports.string().optional(),
+            kind: external_exports.string().optional()
+          })
+        ).optional().describe("Recommended next steps for the user."),
+        nextSteps: external_exports.array(external_exports.string()).optional().describe("Numbered plain-English next steps for the user."),
         steps: external_exports.array(external_exports.object({ label: external_exports.string(), status: external_exports.enum(["pending", "active", "done"]) })).optional(),
+        projectPath: external_exports.string().optional(),
         done: external_exports.boolean().optional()
       },
       _meta: { ui: { visibility: ["model", "app"] } }
     },
-    async ({ done, ...rest }) => {
+    async (args) => {
       try {
         const attachedRoots = await listAttachedRoots(server);
-        if (done) manager.clearActivity();
-        else manager.writeActivity(rest);
+        const resolvedProjectPath = args.projectPath || attachedRoots[0] || void 0;
+        const normalized = {
+          projectPath: resolvedProjectPath,
+          tool: args.tool || args.stage || "suite",
+          kind: args.kind || (args.done ? "completed" : "working"),
+          title: args.title || args.phase || void 0,
+          step: args.step || args.phase || (args.done ? "Completed" : "Working\u2026"),
+          detail: args.detail || args.message || args.summary || "",
+          etaText: args.etaText || "",
+          percent: args.percent,
+          verdict: args.verdict || void 0,
+          completedItems: args.completedItems,
+          recommendations: args.recommendations,
+          nextSteps: args.nextSteps,
+          steps: args.steps
+        };
+        if (args.done) {
+          manager.completeActivity(normalized);
+          if (normalized.detail) {
+            manager.saveAgentNote({ note: normalized.detail, tool: normalized.tool, projectPath: resolvedProjectPath });
+          }
+        } else {
+          manager.writeActivity(normalized);
+        }
         const payload = boundPayloadForTrajectory(manager.buildUnifiedPayload({ attachedRoots }));
         return {
           content: [
             {
               type: "text",
-              text: done ? "Cleared live progress banner." : `Updated Builder Suite progress: ${rest.step}`
+              text: args.done ? `Saved completion brief in Builder Suite: ${normalized.title || normalized.step}` : `Updated Builder Suite progress (${normalized.percent ?? ""}%): ${normalized.title || normalized.step}`
             }
           ],
           structuredContent: payload

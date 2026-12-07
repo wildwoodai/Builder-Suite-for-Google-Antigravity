@@ -11,7 +11,7 @@ export const INIT_TEMPLATES = [
 ];
 export const DECISIONS = 'owner-decisions.json';
 export const SOURCES = ['owner', 'spec', 'docs', 'design-rule', 'platform', 'previous-release', 'code'];
-export const PLATFORMS = ['macos', 'windows', 'ios', 'web'];
+export const PLATFORMS = ['macos', 'windows', 'ios', 'web', 'backend'];
 export const RISKS = ['standard', 'state'];
 export const OPS = ['equals', 'not_equals', 'contains', 'matches', 'gte', 'lte', 'exists', 'absent', 'changed', 'increased'];
 export const CHANNELS = ['tree', 'data', 'measure', 'frames', 'log'];
