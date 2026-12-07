@@ -25,16 +25,16 @@ Use this skill as the unified entrypoint for building, optimizing, and QA-verify
 
 ### Screen 1 · Detect & Confirm Project + Platform
 1. Immediately check whether this conversation has an attached workspace folder or a GitHub repository URL mentioned by the user.
-2. Call `open_builder_suite`:
+2. Call **only** `open_builder_suite` (do **not** call `bs_detect_project` separately first—`open_builder_suite` already detects the project & platform automatically while preserving any existing confirmed workflow/campaign for this workspace):
    ```json
    open_builder_suite({
-     "screen": "setup-project",
      "projectPath": "<attached workspace path if known>",
      "githubUrl": "<GitHub URL if provided by user>"
    })
    ```
+   - **Omit `screen`** when opening/reopening Builder Suite so a new project automatically lands on **Screen 1 · Detect & Confirm Project + Platform**, while an already-confirmed project with an active pipeline or Optimizer targets resumes directly on its active workspace screen! (Only pass `"screen": "setup-project"` if the user explicitly asked to switch projects or re-run setup.)
    - The MCP server automatically queries attached workspace roots (`roots/list`) and inspects project manifests (`package.json`, `Package.swift`, `*.xcodeproj`, `Cargo.toml`, `*.csproj`, `.qa/master-qa-loop/profile.json`, git remote) — or queries GitHub repository metadata read-only — to identify the **Project Name** and **Platform** (`macos`, `web`, `ios`, `windows`, `backend`).
-   - State the detected project name and platform clearly to the user in chat too, noting they can confirm it directly in the Side Pane or switch by clicking **Pick Folder…** or pasting a **GitHub repo URL**.
+   - State the detected project name, platform, and active screen clearly to the user in chat. **Honest Side-Pane Note:** Antigravity auto-opens `open_builder_suite` in the Side Pane on first launch in a thread, but its host auto-open policy will not force-reopen a Side Pane tab the user previously closed in the same thread. Always add a brief one-line fallback note: *"If the Side Pane didn't pop open automatically, click the **`↗`** button on `open_builder_suite` above or open **Plugins → Builder Suite** in the Side Pane."*
 3. If the project & platform are not yet confirmed on Screen 1, pause and let the user confirm them (which advances them automatically to Screen 2).
 
 ### Screen 2 · Choose Tools & Scope (1 → 2 → 3)

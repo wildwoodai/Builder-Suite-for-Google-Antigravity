@@ -361,7 +361,7 @@ async function main() {
           folderPath,
           githubUrl,
           attachedRoots,
-          preserveConfirmed: false,
+          preserveConfirmed: true,
         });
         const projectScope = resolveEffectiveScope(
           extra,
