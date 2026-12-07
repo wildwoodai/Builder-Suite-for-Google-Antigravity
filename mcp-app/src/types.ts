@@ -75,6 +75,7 @@ export interface WorkflowState {
   targetBranch?: string;
   currentBranch?: string;
   orchestrationMode?: OrchestrationMode;
+  assessmentDecision?: "fresh" | "reuse" | null;
   activeStage: "feature-builder" | "optimizer" | "error-checker";
   stageStatus: Record<string, string>;
   updatedAt?: string | null;

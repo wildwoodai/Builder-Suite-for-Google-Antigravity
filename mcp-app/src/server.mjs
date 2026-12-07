@@ -436,6 +436,7 @@ async function main() {
         branchStrategy: z.enum(["new", "current", "existing"]).optional(),
         targetBranch: z.string().optional(),
         orchestrationMode: z.enum(["swarm-teamwork", "swarm", "teamwork", "single"]).optional(),
+        assessmentDecision: z.enum(["fresh", "reuse"]).optional(),
         projectPath: z.string().optional(),
       },
       _meta: { ui: { visibility: ["model", "app"] } },
@@ -1308,6 +1309,105 @@ async function main() {
         return {
           content: [{ type: "text", text: `Saved benchmark_scope.json (${args.selected_projects.length} targets).` }],
           structuredContent: payload,
+        };
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+
+  server.registerTool(
+    "opt_set_assessment_choice",
+    {
+      title: "Optimizer: Choose Fresh Assessment vs. Reuse Previous Optimizations",
+      description:
+        "Records whether the user wants to reuse an existing previous Optimizer assessment or start a fresh assessment.",
+      inputSchema: {
+        decision: z.enum(["reuse", "fresh"]),
+        projectPath: z.string().optional(),
+        campaignDir: z.string().optional(),
+      },
+      _meta: { ui: { visibility: ["model", "app"] } },
+    },
+    async ({ decision, projectPath, campaignDir }, extra) => {
+      try {
+        const attachedRoots = await listAttachedRoots(server);
+        const projectScope = resolveEffectiveScope(extra, projectPath || "", attachedRoots);
+        manager.saveWorkflowState({ assessmentDecision: decision }, projectScope || null);
+        if (decision === "reuse") {
+          const curAct = manager.readActivity(projectScope || null);
+          if (curAct?.active && curAct.tool === "optimizer" && (curAct.kind === "launching" || curAct.kind === "discovering")) {
+            manager.clearActivity(projectScope || null);
+          }
+        } else {
+          const proj = manager.readProjectState(projectScope || null);
+          manager.writeActivity({
+            tool: "optimizer",
+            kind: "discovering",
+            title: `Starting fresh optimization assessment on ${proj.projectName || "project"}…`,
+            step: "Initializing fresh Phase 00A codebase survey & Phase 00B external research…",
+            percent: 12,
+            projectPath: projectScope || proj.localPath || undefined,
+          });
+        }
+        const payload = boundPayloadForTrajectory(
+          manager.buildUnifiedPayload({
+            attachedRoots,
+            projectScope,
+            focusScreen: "optimizer",
+            optOpts: { campaignDir: campaignDir || undefined },
+          })
+        );
+        return {
+          content: [
+            {
+              type: "text",
+              text:
+                decision === "reuse"
+                  ? "Confirmed reuse of existing Optimizer assessment."
+                  : "Marked Optimizer for a fresh assessment.",
+            },
+          ],
+          structuredContent: payload,
+        };
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+
+  server.registerTool(
+    "opt_export_pdf",
+    {
+      title: "Optimizer: Export Formatted Optimization Report PDF",
+      description:
+        "Generates a Wildwood-styled vector PDF report of all researched optimizations, baselines, Performance Gains ROI table, Modest vs. Ambitious goals, and verified wins, saving to ~/Downloads.",
+      inputSchema: {
+        projectPath: z.string().optional(),
+        campaignDir: z.string().optional(),
+        outputPath: z.string().optional(),
+        openAfterExport: z.boolean().default(true),
+      },
+      _meta: { ui: { visibility: ["model", "app"] } },
+    },
+    async ({ projectPath, campaignDir, outputPath, openAfterExport }, extra) => {
+      try {
+        const attachedRoots = await listAttachedRoots(server);
+        const projectScope = resolveEffectiveScope(extra, projectPath || "", attachedRoots);
+        const result = manager.optExportPdf({
+          projectScope,
+          campaignDir: campaignDir || "",
+          outputPath: outputPath || "",
+          openAfterExport: openAfterExport !== false,
+        });
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Exported formatted ${result.format.toUpperCase()} optimization report to ${result.filePath} (${Math.round(result.bytes / 1024)} KB).`,
+            },
+          ],
+          structuredContent: result,
         };
       } catch (err) {
         return errorResult(err);

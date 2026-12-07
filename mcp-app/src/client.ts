@@ -245,6 +245,7 @@ const uiState = {
     existingBranch: "",
     branchTouched: false,
     orchestrationMode: "swarm-teamwork",
+    assessmentDecision: "fresh",
     taskBrief: "",
     customFocusArea: "",
     blockerMessage: "",
@@ -276,6 +277,9 @@ const uiState = {
     steeringDraft: "",
     initializedFromCampaign: "",
     initializedGoalsForCampaign: "",
+    openResearchIds: new Set<string>(),
+    researchAccordionTouched: false,
+    rejectedOpen: false,
   } as OptUiState,
 
   ec: {
@@ -304,13 +308,36 @@ const PROJECT_SCOPED_TOOLS = new Set([
   "opt_save_benchmark_scope",
   "opt_save_launch_plan",
   "opt_switch_campaign",
+  "opt_set_assessment_choice",
+  "opt_export_pdf",
   "ec_get_state",
   "ec_get_media",
 ]);
 
+let lastPollFingerprint = "";
+
+function computePayloadFingerprint(payload: SuitePayload | null): string {
+  if (!payload) return "";
+  try {
+    return JSON.stringify({
+      project: payload.project,
+      workflow: payload.workflow,
+      activity: payload.activity,
+      lastCompletedActivity: payload.lastCompletedActivity,
+      agentNote: payload.agentNote,
+      featureBuilder: payload.featureBuilder,
+      optimizer: payload.optimizer ? { ...payload.optimizer, updated_at: "" } : null,
+      errorChecker: payload.errorChecker,
+    });
+  } catch {
+    return String(Date.now());
+  }
+}
+
 function syncDraftsFromPayload(payload: SuitePayload, forceScreen = false, pinProject = false): void {
   const prev = uiState.payload;
   uiState.payload = payload;
+  lastPollFingerprint = computePayloadFingerprint(payload);
 
   const p = payload.project;
   const nextScope = p.localPath || p.githubUrl || "";
@@ -360,6 +387,7 @@ function syncDraftsFromPayload(payload: SuitePayload, forceScreen = false, pinPr
     uiState.setup.taskBrief = wf.taskBrief || "";
     uiState.setup.customFocusArea = wf.customFocusArea || "";
     uiState.setup.orchestrationMode = wf.orchestrationMode || "swarm-teamwork";
+    uiState.setup.assessmentDecision = wf.assessmentDecision === "reuse" ? "reuse" : "fresh";
     if (wf.confirmed && wf.branchStrategy) {
       uiState.setup.branchStrategy = wf.branchStrategy;
       if (wf.branchStrategy === "new" && wf.targetBranch) uiState.setup.newBranchName = wf.targetBranch;
@@ -376,6 +404,9 @@ function syncDraftsFromPayload(payload: SuitePayload, forceScreen = false, pinPr
   if (opt?.has_campaign && uiState.opt.initializedFromCampaign !== opt.campaign_dir) {
     uiState.opt.initializedFromCampaign = opt.campaign_dir || "";
     uiState.opt.initializedGoalsForCampaign = "";
+    uiState.opt.openResearchIds = new Set<string>();
+    uiState.opt.researchAccordionTouched = false;
+    uiState.opt.rejectedOpen = false;
     const items: any[] = opt.discovery?.items || [];
     uiState.opt.selectedTargetIds = new Set(items.map((i: any) => i.id));
     for (const it of items) {
@@ -443,7 +474,7 @@ async function callServer(name: string, args: Record<string, any> = {}): Promise
     } else if (!mergedArgs.projectPath) {
       mergedArgs.projectPath = uiState.pinnedProjectPath;
     }
-    if ((name === "bs_get_state" || name.startsWith("opt_")) && uiState.pinnedCampaignDir && !mergedArgs.campaignDir) {
+    if (name.startsWith("opt_") && name !== "opt_set_assessment_choice" && uiState.pinnedCampaignDir && !mergedArgs.campaignDir) {
       mergedArgs.campaignDir = uiState.pinnedCampaignDir;
     }
   }
@@ -580,17 +611,24 @@ function syncLivePolling(): void {
         const res = await callServer("bs_get_state", { focusScreen: uiState.screen });
         if (epoch !== projectPinEpoch) return;
         if (res) {
+          const nextFp = computePayloadFingerprint(res);
+          // Skip redundant full-DOM re-renders when state did not actually change (prevents accordion collapse & scroll jump!)
+          if (nextFp && nextFp === lastPollFingerprint) {
+            return;
+          }
           const prevFb = Boolean(uiState.payload?.featureBuilder?.hasContract);
           const prevOpt = Boolean(uiState.payload?.optimizer?.has_campaign);
+          const prevCampDir = uiState.payload?.optimizer?.campaign_dir || "";
           const prevEc = Boolean(uiState.payload?.errorChecker?.hasSession);
           syncDraftsFromPayload(res, false, false);
           // Clear initial "launching" banner automatically once real workspace data appears
           if (
             (!prevFb && res.featureBuilder?.hasContract) ||
             (!prevOpt && res.optimizer?.has_campaign) ||
+            (prevCampDir && res.optimizer?.campaign_dir && res.optimizer.campaign_dir !== prevCampDir) ||
             (!prevEc && res.errorChecker?.hasSession)
           ) {
-            showToast("Live workspace data received ✓", "success");
+            showToast("Fresh live workspace data received ✓", "success");
           }
           render();
         }
@@ -1148,6 +1186,21 @@ function render(): void {
   const root = document.getElementById("app");
   if (!root) return;
 
+  // Preserve current scroll position and any live-expanded Research Dossier accordions before re-rendering DOM!
+  const prevScrollX = window.scrollX;
+  const prevScrollY = window.scrollY;
+  const liveResearchEls = document.querySelectorAll<HTMLDetailsElement>("details[data-research-id]");
+  if (liveResearchEls.length > 0 && uiState.opt.researchAccordionTouched) {
+    liveResearchEls.forEach((el) => {
+      const id = el.dataset.researchId || "";
+      if (!id) return;
+      if (el.open) uiState.opt.openResearchIds.add(id);
+      else uiState.opt.openResearchIds.delete(id);
+    });
+  }
+  const liveRej = document.getElementById("details-opt-rejected") as HTMLDetailsElement | null;
+  if (liveRej) uiState.opt.rejectedOpen = liveRej.open;
+
   if (!uiState.payload) {
     root.innerHTML = `
       <div class="mf-stage mf-stage--app">
@@ -1288,6 +1341,10 @@ function render(): void {
   bindEvents();
   syncLivePolling();
 
+  if (prevScrollY > 0 || prevScrollX > 0) {
+    window.scrollTo(prevScrollX, prevScrollY);
+  }
+
   if (refractHandle) refractHandle.refresh();
   else refractHandle = initFrostedRefraction({ mode: uiState.refract });
 }
@@ -1384,7 +1441,11 @@ async function handleConfirmWorkflow(): Promise<void> {
           branchStrategy: resolvedBranchStrategy,
           targetBranch: resolvedTargetBranch,
           orchestrationMode: uiState.setup.orchestrationMode,
+          assessmentDecision: uiState.setup.assessmentDecision,
         });
+        if (uiState.setup.assessmentDecision === "fresh") {
+          uiState.pinnedCampaignDir = "";
+        }
         if (res) syncDraftsFromPayload(res, true, true);
 
         const p = uiState.payload!.project;
@@ -1394,7 +1455,10 @@ async function handleConfirmWorkflow(): Promise<void> {
             if (id === "feature-builder") return "1. Feature Builder (6-gate adherence & live verification)";
             if (id === "optimizer") {
               const sc = wf.optimizerScope === "entire-app" ? "Entire App" : "Task-Related Area Only";
-              return `2. Optimizer (Scope: ${sc} — mandatory Phase 00A full codebase survey + Phase 00B deep external research via \`record-research\` before \`record-discovery\`)`;
+              if (wf.assessmentDecision === "reuse" && uiState.payload?.optimizer?.has_campaign) {
+                return `2. Optimizer (Scope: ${sc} — REUSE existing assessment \`${uiState.payload.optimizer.campaign_dir}\`, skip re-running Phase 00A/00B research and continue from existing targets/baselines)`;
+              }
+              return `2. Optimizer (Scope: ${sc} — START FRESH assessment in a new campaign directory: mandatory Phase 00A full codebase survey + Phase 00B deep external research via \`record-research\` before \`record-discovery\`)`;
             }
             const sc = wf.errorCheckerScope === "entire-app" ? "Entire App" : "Feature / Changed Area Only";
             return `3. Error Checker (Scope: ${sc}, Mode: ${wf.errorCheckerMode})`;
@@ -2287,7 +2351,139 @@ function bindEvents(): void {
     });
   });
 
+  document.querySelectorAll<HTMLElement>("[data-opt-assessment]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      uiState.setup.assessmentDecision = btn.dataset.optAssessment === "reuse" ? "reuse" : "fresh";
+      setFeedbackBanner(
+        "success",
+        "Optimizer Mode Set ✓",
+        uiState.setup.assessmentDecision === "reuse"
+          ? "Will reuse your previous Optimizer assessment"
+          : "Will start a brand-new fresh Optimizer assessment",
+        "Click 'Confirm Tools & Begin Workflow →' below whenever you're ready."
+      );
+      render();
+    });
+  });
+
   // ── OPTIMIZER EVENTS ──────────────────────────────────────────────────────
+  document.querySelectorAll<HTMLDetailsElement>("details[data-research-id]").forEach((el) => {
+    el.addEventListener("toggle", () => {
+      const id = el.dataset.researchId || "";
+      if (!id) return;
+      if (!uiState.opt.researchAccordionTouched) {
+        // Seed initial open states from DOM before applying this toggle so other currently-open items stay open
+        document.querySelectorAll<HTMLDetailsElement>("details[data-research-id]").forEach((other) => {
+          const oid = other.dataset.researchId || "";
+          if (oid && other.open) uiState.opt.openResearchIds.add(oid);
+        });
+        uiState.opt.researchAccordionTouched = true;
+      }
+      if (el.open) uiState.opt.openResearchIds.add(id);
+      else uiState.opt.openResearchIds.delete(id);
+    });
+  });
+  document.getElementById("details-opt-rejected")?.addEventListener("toggle", (e) => {
+    uiState.opt.rejectedOpen = (e.target as HTMLDetailsElement).open;
+  });
+
+  document.getElementById("btn-opt-use-previous")?.addEventListener("click", () =>
+    runGuardedAction(
+      "opt-use-previous",
+      async () => {
+        const p = uiState.payload!;
+        const wasRunningFresh = Boolean(p.optimizer?.fresh_assessment_running);
+        const campDir = p.optimizer?.campaign_dir || "";
+        const res = await callServer("opt_set_assessment_choice", {
+          decision: "reuse",
+          campaignDir: campDir || undefined,
+        });
+        if (res) syncDraftsFromPayload(res, false);
+        if (wasRunningFresh && uiState.canMessage) {
+          await sendThreadMessage(
+            `[Optimizer Choice] Stop starting a new assessment and reuse the previous Optimizer assessment at \`${campDir}\` for **${p.project.projectName}**. Continue directly with those existing optimization targets/baselines.`
+          );
+        }
+        setFeedbackBanner(
+          "success",
+          "Using Previous Assessment ✓",
+          `Pinned existing optimizations (${p.optimizer?.campaign_label || "previous campaign"})`,
+          wasRunningFresh
+            ? "Notified Gemini in your chat thread to reuse these older optimizations instead of re-running research."
+            : "You can inspect targets, run baselines, or export PDF right below."
+        );
+        showToast("Using previous Optimizer assessment ✓", "success");
+        return true;
+      },
+      { cooldownMs: 4000 }
+    )
+  );
+
+  document.getElementById("btn-opt-start-fresh")?.addEventListener("click", () =>
+    runGuardedAction(
+      "opt-start-fresh",
+      async () => {
+        const p = uiState.payload!;
+        const sc = p.workflow.optimizerScope === "entire-app" ? "Entire App" : "Task-Related Area Only";
+        const orchMode = p.workflow.orchestrationMode || uiState.setup.orchestrationMode || "swarm-teamwork";
+        const orchSuffix =
+          orchMode === "single"
+            ? ""
+            : orchMode === "teamwork"
+              ? " Use `/teamwork` (`invoke_subagent(TypeName=\"teamwork\", Model=\"inherit\", Prompt=\"[skip-interview] ...\")`)."
+              : " Run Phase 00A/00B across parallel native `/swarm` workers (`swarm` tool, `model` omitted).";
+        uiState.pinnedCampaignDir = "";
+        const res = await callServer("opt_set_assessment_choice", { decision: "fresh" });
+        if (res) syncDraftsFromPayload(res, false);
+        const outcome = await sendThreadMessage(
+          `[Optimizer Fresh Assessment] Start a brand-new Optimizer assessment in a fresh campaign directory for **${p.project.projectName}** (${p.project.platformLabel}, Scope: **${sc}**). Run Phase 00A codebase study + Phase 00B external SOTA research (\`record-research\` → \`record-discovery\`) and register the new campaign via \`open_builder_suite(screen="optimizer", campaignDir="<newDir>")\`.${orchSuffix}`,
+          "opt-fresh-assessment"
+        );
+        if (outcome === "sent") {
+          setFeedbackBanner(
+            "success",
+            "Fresh Assessment Started ✓",
+            `Gemini is starting a fresh optimization assessment for ${p.project.projectName}`,
+            "Previous optimizations remain marked in red for reference until the new assessment completes and replaces them automatically.",
+            true
+          );
+          showToast("Started fresh Optimizer assessment in thread ✓", "success");
+        }
+        return outcome === "sent" || outcome === "deduped";
+      },
+      { cooldownMs: 15_000, sendsPrompt: true }
+    )
+  );
+
+  document.getElementById("btn-opt-export-pdf")?.addEventListener("click", () =>
+    runGuardedAction(
+      "opt-export-pdf",
+      async () => {
+        try {
+          const res = await callServer("opt_export_pdf", { openAfterExport: true });
+          if (res?.ok) {
+            const kb = Math.max(1, Math.round((res.bytes || 0) / 1024));
+            setFeedbackBanner(
+              "success",
+              res.format === "pdf" ? "PDF Exported ✓" : "HTML Report Saved ✓",
+              `Saved ${res.fileName} (${kb} KB)${res.opened ? " and opened automatically" : ""}`,
+              `Full path: ${res.filePath}`
+            );
+            showToast(`Exported ${res.fileName} (${kb} KB) ✓`, "success");
+            return true;
+          }
+          throw new Error("Could not generate optimization report PDF.");
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          setFeedbackBanner("error", "Export Failed", "Could not export optimization PDF", msg);
+          showToast(msg, "error");
+          return false;
+        }
+      },
+      { cooldownMs: 2500 }
+    )
+  );
+
   document.querySelectorAll<HTMLElement>("[data-opt-view]").forEach((btn) => {
     btn.addEventListener("click", () => {
       uiState.opt.view = btn.dataset.optView as OptView;

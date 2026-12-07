@@ -27,6 +27,7 @@ export interface SetupDraft {
   existingBranch: string;
   branchTouched: boolean;
   orchestrationMode: OrchestrationMode;
+  assessmentDecision: "fresh" | "reuse";
   taskBrief: string;
   customFocusArea: string;
   blockerMessage: string;
@@ -680,6 +681,22 @@ export function renderSetupToolsScreen(
                 <div>
                   <label class="mf-label" for="bs-custom-focus-opt" style="margin-bottom:4px;">Target Module / Folder / Feature Area</label>
                   <input type="text" class="mf-input mf-input-compact" id="bs-custom-focus-opt" placeholder="e.g., src/engine/ or Checkout & Cart Drawer" value="${esc(draft.customFocusArea)}" />
+                </div>
+              `
+                : ""
+            }
+            ${
+              payload.optimizer?.has_campaign && p.sourceType !== "demo"
+                ? `
+                <div class="mf-section-head" style="padding-top:8px;border-top:1px solid var(--mf-border-hairline);">
+                  <div>
+                    <div style="font-size:12px;font-weight:700;color:var(--mf-danger);">Previous Assessment Found (${(payload.optimizer.discovery?.items || []).length} targets)</div>
+                    <div style="font-size:11.5px;color:var(--mf-ink-secondary);">Choose whether to run a brand-new assessment or reuse the older optimizations.</div>
+                  </div>
+                  <div class="mf-pill-track">
+                    <button type="button" class="mf-pill-item" data-opt-assessment="fresh" data-active="${draft.assessmentDecision === "fresh"}">Start Fresh Assessment</button>
+                    <button type="button" class="mf-pill-item" data-opt-assessment="reuse" data-active="${draft.assessmentDecision === "reuse"}">Use Older Optimizations</button>
+                  </div>
                 </div>
               `
                 : ""

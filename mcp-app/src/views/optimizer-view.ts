@@ -14,6 +14,9 @@ export interface OptUiState {
   steeringDraft: string;
   initializedFromCampaign: string;
   initializedGoalsForCampaign: string;
+  openResearchIds: Set<string>;
+  researchAccordionTouched: boolean;
+  rejectedOpen: boolean;
 }
 
 function isCompositeIndexUnit(unit?: string, metricName?: string): boolean {
@@ -296,6 +299,68 @@ export function renderOptimizerWorkspace(
     `
       : "";
 
+  const isPreviousAssessment = Boolean(opt.is_previous_assessment);
+  const freshAssessmentRunning = Boolean(opt.fresh_assessment_running);
+  const recordedTimeLabel = opt.assessment_recorded_at ? fmtTime(opt.assessment_recorded_at) : "an earlier run";
+
+  const useOldBtn = guardedBtn("opt-use-previous", guard, "Use These Older Optimizations", {
+    busyText: "Switching…",
+    sentText: "Using Previous ✓",
+  });
+  const startFreshBtn = guardedBtn("opt-start-fresh", guard, "Start Fresh Assessment →", {
+    busyText: "Starting…",
+    sentText: "Fresh Run Sent",
+    sendsPrompt: true,
+  });
+  const exportPdfBtn = guardedBtn("opt-export-pdf", guard, "Export PDF", {
+    busyText: "Generating PDF…",
+    sentText: "PDF Saved ✓",
+  });
+
+  const staleAssessmentBanner = isPreviousAssessment
+    ? `
+      <div class="mf-stale-opt-banner" id="opt-stale-assessment-banner" role="alert">
+        <div class="mf-section-head" style="align-items:flex-start;">
+          <div style="display:flex;flex-direction:column;gap:4px;min-width:0;flex:1;">
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+              <span class="mf-status-pill mf-pill-danger">⚠ Old Optimizations</span>
+              ${
+                freshAssessmentRunning
+                  ? `<span class="mf-status-pill mf-pill-royal"><span class="mf-pulse-dot" aria-hidden="true"></span> Fresh Assessment Running…</span>`
+                  : ""
+              }
+              ${opt.campaign_label ? `<span class="mf-status-pill mf-mono">${esc(opt.campaign_label)}</span>` : ""}
+            </div>
+            <div class="mf-stale-opt-title">
+              These are the OLD optimizations from a previous assessment (${esc(recordedTimeLabel)})
+            </div>
+            <div class="mf-stale-opt-text">
+              ${
+                freshAssessmentRunning
+                  ? "Your fresh assessment is still running in your chat thread right now. These older results are shown only for reference until the new research finishes — or click below if you want to skip the fresh run and use these older optimizations instead."
+                  : "These optimizations were discovered in an earlier run and may not reflect your latest code changes. Choose whether to start a fresh assessment or keep using these older optimizations."
+              }
+            </div>
+          </div>
+        </div>
+        <div class="mf-action-grid">
+          <button type="button" class="mf-btn mf-btn-frosted ${useOldBtn.extraCls}" id="btn-opt-use-previous" ${useOldBtn.attrs}>
+            ${useOldBtn.html}
+          </button>
+          ${
+            !freshAssessmentRunning
+              ? `<button type="button" class="mf-btn mf-btn-danger ${startFreshBtn.extraCls}" id="btn-opt-start-fresh" ${startFreshBtn.attrs}>
+                  ${startFreshBtn.html}
+                </button>`
+              : `<button type="button" class="mf-btn mf-btn-frosted ${startFreshBtn.extraCls}" id="btn-opt-start-fresh" ${startFreshBtn.attrs}>
+                  Re-send Fresh Assessment Prompt
+                </button>`
+          }
+        </div>
+      </div>
+    `
+    : "";
+
   let subHtml = "";
 
   if (ui.view === "targets") {
@@ -313,7 +378,11 @@ export function renderOptimizerWorkspace(
             <h3 class="mf-section-title">Phase 00A &amp; 00B · Codebase Survey &amp; Deep Research Dossier</h3>
             <p class="mf-section-sub">${esc(survey?.survey_summary || "Completed full scoped codebase study and external SOTA optimization research before proposing targets.")}</p>
           </div>
-          <span class="mf-status-pill mf-pill-success">Research Verified ✓</span>
+          ${
+            isPreviousAssessment
+              ? `<span class="mf-status-pill mf-pill-danger">Previous Assessment (Old)</span>`
+              : `<span class="mf-status-pill mf-pill-success">Research Verified ✓</span>`
+          }
         </div>
 
         <div class="mf-chip-list">
@@ -333,9 +402,11 @@ export function renderOptimizerWorkspace(
 
         <div style="display:flex;flex-direction:column;gap:8px;">
           ${findings
-            .map(
-              (f: any, idx: number) => `
-              <details class="mf-research-accordion" ${idx === 0 ? "open" : ""}>
+            .map((f: any, idx: number) => {
+              const fid = String(f.id || f.topic || `finding-${idx}`);
+              const isOpen = ui.researchAccordionTouched ? ui.openResearchIds.has(fid) : idx === 0;
+              return `
+              <details class="mf-research-accordion" data-research-id="${esc(fid)}" ${isOpen ? "open" : ""}>
                 <summary class="mf-research-summary">
                   <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0;">
                     <span class="mf-status-pill mf-pill-royal">${esc(f.category || "codebase")}</span>
@@ -390,14 +461,14 @@ export function renderOptimizerWorkspace(
                   }
                 </div>
               </details>
-            `
-            )
+            `;
+            })
             .join("")}
 
           ${
             rejectedIdeas.length > 0
               ? `
-              <details class="mf-research-accordion">
+              <details class="mf-research-accordion" id="details-opt-rejected" ${ui.rejectedOpen ? "open" : ""}>
                 <summary class="mf-research-summary">
                   <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
                     <span class="mf-status-pill mf-pill-warning">Ruled Out (${rejectedIdeas.length})</span>
@@ -987,6 +1058,8 @@ export function renderOptimizerWorkspace(
   ];
 
   return `
+    ${staleAssessmentBanner}
+
     <div class="mf-status-hero mf-status-hero--${optStageTone}">
       <div class="mf-section-head">
         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
@@ -1080,13 +1153,18 @@ export function renderOptimizerWorkspace(
       })()}
     </div>
 
-    <div class="mf-section-head">
+    <div class="mf-section-head mf-opt-toolbar-row">
       <div class="mf-pill-track" data-soft-refract="true" data-radius="9999" data-blur="16" data-disp="6">
         <button type="button" class="mf-pill-item" data-opt-view="targets" data-active="${ui.view === "targets"}">1. Targets</button>
         <button type="button" class="mf-pill-item" data-opt-view="roi" data-active="${ui.view === "roi"}">2. ROI &amp; Goals</button>
         <button type="button" class="mf-pill-item" data-opt-view="tuning" data-active="${ui.view === "tuning"}">3. Tuning</button>
         <button type="button" class="mf-pill-item" data-opt-view="benchmarks" data-active="${ui.view === "benchmarks"}">4. Benchmarks</button>
         <button type="button" class="mf-pill-item" data-opt-view="wins" data-active="${ui.view === "wins"}">5. Wins (${wins.length})</button>
+      </div>
+      <div class="mf-action-grid">
+        <button type="button" class="mf-btn mf-btn-frosted ${exportPdfBtn.extraCls}" id="btn-opt-export-pdf" ${exportPdfBtn.attrs}>
+          ${exportPdfBtn.html}
+        </button>
       </div>
     </div>
 

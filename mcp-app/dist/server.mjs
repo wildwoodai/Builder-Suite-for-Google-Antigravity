@@ -261,10 +261,10 @@ function mergeDefs(...defs) {
 function cloneDef(schema) {
   return mergeDefs(schema._zod.def);
 }
-function getElementAtPath(obj, path4) {
-  if (!path4)
+function getElementAtPath(obj, path5) {
+  if (!path5)
     return obj;
-  return path4.reduce((acc, key) => acc?.[key], obj);
+  return path5.reduce((acc, key) => acc?.[key], obj);
 }
 function promiseAllObject(promisesObj) {
   const keys = Object.keys(promisesObj);
@@ -523,11 +523,11 @@ function explicitlyAborted(x, startIndex = 0) {
   }
   return false;
 }
-function prefixIssues(path4, issues) {
+function prefixIssues(path5, issues) {
   return issues.map((iss) => {
     var _a3;
     (_a3 = iss).path ?? (_a3.path = []);
-    iss.path.unshift(path4);
+    iss.path.unshift(path5);
     return iss;
   });
 }
@@ -1060,16 +1060,16 @@ function flattenError(error62, mapper = (issue2) => issue2.message) {
 }
 function formatError(error62, mapper = (issue2) => issue2.message) {
   const fieldErrors = { _errors: [] };
-  const processError = (error63, path4 = []) => {
+  const processError = (error63, path5 = []) => {
     for (const issue2 of error63.issues) {
       if (issue2.code === "invalid_union" && issue2.errors.length) {
-        issue2.errors.map((issues) => processError({ issues }, [...path4, ...issue2.path]));
+        issue2.errors.map((issues) => processError({ issues }, [...path5, ...issue2.path]));
       } else if (issue2.code === "invalid_key") {
-        processError({ issues: issue2.issues }, [...path4, ...issue2.path]);
+        processError({ issues: issue2.issues }, [...path5, ...issue2.path]);
       } else if (issue2.code === "invalid_element") {
-        processError({ issues: issue2.issues }, [...path4, ...issue2.path]);
+        processError({ issues: issue2.issues }, [...path5, ...issue2.path]);
       } else {
-        const fullpath = [...path4, ...issue2.path];
+        const fullpath = [...path5, ...issue2.path];
         if (fullpath.length === 0) {
           fieldErrors._errors.push(mapper(issue2));
         } else {
@@ -1108,17 +1108,17 @@ function formatError(error62, mapper = (issue2) => issue2.message) {
 }
 function treeifyError(error62, mapper = (issue2) => issue2.message) {
   const result = { errors: [] };
-  const processError = (error63, path4 = []) => {
+  const processError = (error63, path5 = []) => {
     var _a3;
     for (const issue2 of error63.issues) {
       if (issue2.code === "invalid_union" && issue2.errors.length) {
-        issue2.errors.map((issues) => processError({ issues }, [...path4, ...issue2.path]));
+        issue2.errors.map((issues) => processError({ issues }, [...path5, ...issue2.path]));
       } else if (issue2.code === "invalid_key") {
-        processError({ issues: issue2.issues }, [...path4, ...issue2.path]);
+        processError({ issues: issue2.issues }, [...path5, ...issue2.path]);
       } else if (issue2.code === "invalid_element") {
-        processError({ issues: issue2.issues }, [...path4, ...issue2.path]);
+        processError({ issues: issue2.issues }, [...path5, ...issue2.path]);
       } else {
-        const fullpath = [...path4, ...issue2.path];
+        const fullpath = [...path5, ...issue2.path];
         if (fullpath.length === 0) {
           result.errors.push(mapper(issue2));
           continue;
@@ -1157,8 +1157,8 @@ function treeifyError(error62, mapper = (issue2) => issue2.message) {
 }
 function toDotPath(_path) {
   const segs = [];
-  const path4 = _path.map((seg) => typeof seg === "object" ? seg.key : seg);
-  for (const seg of path4) {
+  const path5 = _path.map((seg) => typeof seg === "object" ? seg.key : seg);
+  for (const seg of path5) {
     if (typeof seg === "number")
       segs.push(`[${seg}]`);
     else if (typeof seg === "symbol")
@@ -19190,13 +19190,13 @@ function resolveRef(ref, ctx) {
   if (!ref.startsWith("#")) {
     throw new Error("External $ref is not supported, only local refs (#/...) are allowed");
   }
-  const path4 = ref.slice(1).split("/").filter(Boolean);
-  if (path4.length === 0) {
+  const path5 = ref.slice(1).split("/").filter(Boolean);
+  if (path5.length === 0) {
     return ctx.rootSchema;
   }
   const defsKey = ctx.version === "draft-2020-12" ? "$defs" : "definitions";
-  if (path4[0] === defsKey) {
-    const key = path4[1] === void 0 ? void 0 : decodeJSONPointerSegment(path4[1]);
+  if (path5[0] === defsKey) {
+    const key = path5[1] === void 0 ? void 0 : decodeJSONPointerSegment(path5[1]);
     if (!key || !ctx.defs[key]) {
       throw new Error(`Reference not found: ${ref}`);
     }
@@ -23683,8 +23683,8 @@ var require_utils = __commonJS({
       }
       return ind;
     }
-    function removeDotSegments(path4) {
-      let input2 = path4;
+    function removeDotSegments(path5) {
+      let input2 = path5;
       const output2 = [];
       let nextSlash = -1;
       let len = 0;
@@ -23758,11 +23758,11 @@ var require_utils = __commonJS({
       }
       return output2.join("");
     }
-    function removeDotSegmentsRelative(path4) {
-      if (path4 === "" || path4[0] === "/") {
-        return removeDotSegments(path4);
+    function removeDotSegmentsRelative(path5) {
+      if (path5 === "" || path5[0] === "/") {
+        return removeDotSegments(path5);
       }
-      const segments = path4.split("/");
+      const segments = path5.split("/");
       const last = segments.length - 1;
       const output2 = [];
       let trailingDirectory = false;
@@ -24125,8 +24125,8 @@ var require_schemes = __commonJS({
       }
       if (wsComponent.resourceName) {
         const queryIndex = wsComponent.resourceName.indexOf("?");
-        const path4 = queryIndex === -1 ? wsComponent.resourceName : wsComponent.resourceName.slice(0, queryIndex);
-        wsComponent.path = path4 && path4 !== "/" ? path4 : void 0;
+        const path5 = queryIndex === -1 ? wsComponent.resourceName : wsComponent.resourceName.slice(0, queryIndex);
+        wsComponent.path = path5 && path5 !== "/" ? path5 : void 0;
         wsComponent.query = queryIndex === -1 ? void 0 : wsComponent.resourceName.slice(queryIndex + 1);
         wsComponent.resourceName = void 0;
       }
@@ -27663,12 +27663,12 @@ var require_dist = __commonJS({
         throw new Error(`Unknown format "${name}"`);
       return f2;
     };
-    function addFormats(ajv, list, fs4, exportName) {
+    function addFormats(ajv, list, fs5, exportName) {
       var _a3;
       var _b;
       (_a3 = (_b = ajv.opts.code).formats) !== null && _a3 !== void 0 ? _a3 : _b.formats = (0, codegen_1._)`require("ajv-formats/dist/formats").${exportName}`;
       for (const f2 of list)
-        ajv.addFormat(f2, fs4[f2]);
+        ajv.addFormat(f2, fs5[f2]);
     }
     module.exports = exports = formatsPlugin;
     Object.defineProperty(exports, "__esModule", { value: true });
@@ -27677,8 +27677,8 @@ var require_dist = __commonJS({
 });
 
 // src/server.mjs
-import fs3 from "node:fs";
-import path3 from "node:path";
+import fs4 from "node:fs";
+import path4 from "node:path";
 import crypto2 from "node:crypto";
 import { fileURLToPath } from "node:url";
 
@@ -28060,8 +28060,8 @@ function getErrorMap2() {
 
 // node_modules/zod/v3/helpers/parseUtil.js
 var makeIssue = (params) => {
-  const { data, path: path4, errorMaps, issueData } = params;
-  const fullPath = [...path4, ...issueData.path || []];
+  const { data, path: path5, errorMaps, issueData } = params;
+  const fullPath = [...path5, ...issueData.path || []];
   const fullIssue = {
     ...issueData,
     path: fullPath
@@ -28176,11 +28176,11 @@ var errorUtil;
 
 // node_modules/zod/v3/types.js
 var ParseInputLazyPath = class {
-  constructor(parent, value, path4, key) {
+  constructor(parent, value, path5, key) {
     this._cachedPath = [];
     this.parent = parent;
     this.data = value;
-    this._path = path4;
+    this._path = path5;
     this._key = key;
   }
   get path() {
@@ -31744,11 +31744,11 @@ function normalizeObjectSchema(schema) {
   }
   return void 0;
 }
-function getDotPath(path4) {
-  if (path4.length === 0) {
+function getDotPath(path5) {
+  if (path5.length === 0) {
     return "object root";
   }
-  return path4.reduce((acc, seg, index) => {
+  return path5.reduce((acc, seg, index) => {
     if (index === 0) {
       return String(seg);
     }
@@ -38314,12 +38314,747 @@ async function pickFolderNative() {
 }
 
 // src/suite-state.mjs
-import fs2 from "node:fs";
-import path2 from "node:path";
+import fs3 from "node:fs";
+import path3 from "node:path";
 import crypto from "node:crypto";
 import zlib from "node:zlib";
-import { execFileSync as execFileSync2 } from "node:child_process";
+import { execFileSync as execFileSync3 } from "node:child_process";
 import { pathToFileURL } from "node:url";
+
+// src/pdf-exporter.mjs
+import fs2 from "node:fs";
+import os from "node:os";
+import path2 from "node:path";
+import { execFileSync as execFileSync2, spawn } from "node:child_process";
+function esc2(val) {
+  return String(val ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+}
+function slugify2(str) {
+  return String(str || "project").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 48) || "project";
+}
+function isCompositeIndexUnit(unit, metricName) {
+  return /\bindex\b|x0\s*=\s*100|composite|weighted/i.test(`${unit || ""} ${metricName || ""}`);
+}
+function formatGainBadge(f2) {
+  const raw = String(f2?.roi_verdict || "").trim();
+  const norm = raw.toLowerCase();
+  if (norm === "high" || norm === "high roi" || norm === "high gain" || norm === "strong") {
+    return { label: "High Gain", cls: "pill-success" };
+  }
+  if (norm === "medium" || norm === "med" || norm === "moderate" || norm === "medium roi" || norm === "moderate gain") {
+    return { label: "Moderate Gain", cls: "pill-royal" };
+  }
+  if (norm === "low" || norm === "small" || norm === "low roi" || norm === "small gain") {
+    return { label: "Small Gain", cls: "pill-warning" };
+  }
+  if (norm === "skip" || norm === "none" || norm === "noise" || f2?.recommended === false) {
+    return { label: "Skip (Low ROI)", cls: "pill-warning" };
+  }
+  return {
+    label: raw || (f2?.recommended ? "High Gain" : "Skip (Low ROI)"),
+    cls: f2?.recommended ? "pill-success" : "pill-warning"
+  };
+}
+function formatReadableDate(iso) {
+  if (!iso) return (/* @__PURE__ */ new Date()).toLocaleString();
+  const d2 = new Date(iso);
+  if (Number.isNaN(d2.getTime())) return String(iso);
+  return d2.toLocaleString(void 0, {
+    year: "numeric",
+    month: "short",
+    day: "numeric",
+    hour: "numeric",
+    minute: "2-digit"
+  });
+}
+function findChromeBinary() {
+  const candidates = process.platform === "darwin" ? [
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "/Applications/Chromium.app/Contents/MacOS/Chromium",
+    "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+    "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser"
+  ] : process.platform === "win32" ? [
+    path2.join(process.env["PROGRAMFILES"] || "C:\\Program Files", "Google", "Chrome", "Application", "chrome.exe"),
+    path2.join(process.env["PROGRAMFILES(X86)"] || "C:\\Program Files (x86)", "Google", "Chrome", "Application", "chrome.exe"),
+    path2.join(process.env["LOCALAPPDATA"] || "", "Google", "Chrome", "Application", "chrome.exe"),
+    path2.join(process.env["PROGRAMFILES(X86)"] || "C:\\Program Files (x86)", "Microsoft", "Edge", "Application", "msedge.exe")
+  ] : [
+    "/usr/bin/google-chrome",
+    "/usr/bin/google-chrome-stable",
+    "/usr/bin/chromium",
+    "/usr/bin/chromium-browser",
+    "/snap/bin/chromium"
+  ];
+  for (const c of candidates) {
+    if (c && fs2.existsSync(c)) return c;
+  }
+  return null;
+}
+function buildOptimizerReportHtml({ project, workflow, optimizer }) {
+  const projectName = optimizer?.contract?.project_name || project?.projectName || "Project";
+  const platformLabel = project?.platformLabel || project?.platform || "App";
+  const scopeLabel = workflow?.optimizerScope === "entire-app" ? "Entire App Scope" : workflow?.tools?.featureBuilder ? "Task-Related Area Scope" : "Focused Module Scope";
+  const dossier = optimizer?.research_dossier || null;
+  const survey = dossier?.codebase_survey || null;
+  const findings = Array.isArray(dossier?.research_findings) ? dossier.research_findings : [];
+  const rejected = Array.isArray(dossier?.rejected_ideas) ? dossier.rejected_ideas : [];
+  const stats = dossier?.stats || {};
+  const items = Array.isArray(optimizer?.discovery?.items) ? optimizer.discovery.items : [];
+  const options = Array.isArray(optimizer?.discovery?.options) ? optimizer.discovery.options : [];
+  const goals = optimizer?.goals || null;
+  const forecasts = Array.isArray(goals?.project_forecasts) ? goals.project_forecasts : [];
+  const wins = Array.isArray(optimizer?.wins) ? optimizer.wins : [];
+  const unit = String(goals?.unit || "").trim();
+  const isComposite = isCompositeIndexUnit(unit, goals?.metric_name);
+  const isMinimize = String(goals?.direction || "").toLowerCase() === "minimize";
+  let baselineText = "Not measured yet";
+  if (optimizer?.baseline_raw_median != null && !isComposite) {
+    baselineText = `${optimizer.baseline_raw_median}${unit ? ` ${unit}` : ""}`;
+  } else if (forecasts.length > 0) {
+    baselineText = `${forecasts.length} target${forecasts.length === 1 ? "" : "s"} measured`;
+  } else if (goals?.baseline_value != null && !isComposite) {
+    baselineText = `${goals.baseline_value}${unit ? ` ${unit}` : ""}`;
+  }
+  let bestText = "Not run yet";
+  if (optimizer?.best_lcb?.median_raw_score != null) {
+    if (isComposite && optimizer?.baseline_raw_median) {
+      const base = Number(optimizer.baseline_raw_median);
+      const best = Number(optimizer.best_lcb.median_raw_score);
+      const pct = base > 0 ? Math.round((isMinimize ? base - best : best - base) / base * 100) : 0;
+      bestText = `${pct}% avg ${isMinimize ? "reduction" : "speedup"}`;
+    } else {
+      bestText = `${optimizer.best_lcb.median_raw_score}${unit ? ` ${unit}` : ""}`;
+    }
+  }
+  const modestPct = Math.round(Math.abs(Number(goals?.modest?.pct_improvement ?? 0)));
+  const ambitiousPct = Math.round(Math.abs(Number(goals?.ambitious?.pct_improvement ?? 0)));
+  const modestPill = isComposite ? `~${modestPct}% avg ${isMinimize ? "reduction" : "speedup"}` : `${goals?.baseline_value ?? ""} \u2192 ${goals?.modest?.target_value ?? ""} ${unit} (${isMinimize ? "-" : "+"}${modestPct}%)`.trim();
+  const ambitiousPill = isComposite ? `~${ambitiousPct}% avg ${isMinimize ? "reduction" : "speedup"}` : `${goals?.baseline_value ?? ""} \u2192 ${goals?.ambitious?.target_value ?? ""} ${unit} (${isMinimize ? "-" : "+"}${ambitiousPct}%)`.trim();
+  const recordedAt = formatReadableDate(optimizer?.assessment_recorded_at || optimizer?.updated_at);
+  const exportedAt = formatReadableDate((/* @__PURE__ */ new Date()).toISOString());
+  const targetsHtml = items.length ? `
+    <section class="section">
+      <div class="section-head">
+        <h2>1. Research-Backed Optimization Targets (${items.length})</h2>
+        ${options.length ? `<div class="chip-row">${options.map((o) => `<span class="pill pill-royal">${esc2(o.label || o.id)} (${(o.includes_items || []).length})</span>`).join("")}</div>` : ""}
+      </div>
+      <div class="card-grid-2">
+        ${items.map((it, idx) => {
+    const mechs = Array.isArray(it.researched_mechanisms) ? it.researched_mechanisms : [];
+    return `
+            <article class="card avoid-break">
+              <div class="card-head">
+                <div class="card-title"><span class="idx-badge">${idx + 1}</span>${esc2(it.title || it.id)}</div>
+                <span class="pill pill-royal">${esc2(it.category || "codebase")}</span>
+              </div>
+              <p class="body-text">${esc2(it.benchmark_summary || "")}</p>
+              ${mechs.length ? `
+                  <div class="sub-box">
+                    <div class="mini-label">Researched Lossless Approach</div>
+                    <ul class="bullet-list">
+                      ${mechs.map((m2) => `<li>${esc2(m2)}</li>`).join("")}
+                    </ul>
+                  </div>
+                ` : ""}
+              <div class="card-foot">
+                <span class="mono">${esc2(it.benchmark_metric || "")}${it.direction ? ` (${esc2(it.direction)})` : ""}</span>
+                <span class="pill">${it.may_affect_output_quality ? "Lossless Guarded" : "Pure Speed"}</span>
+              </div>
+            </article>
+          `;
+  }).join("")}
+      </div>
+    </section>
+  ` : "";
+  const roiHtml = forecasts.length || goals ? `
+    <section class="section">
+      <h2>2. Measured Baselines &amp; Expected Performance Gains</h2>
+      ${forecasts.length ? `
+        <table class="roi-table">
+          <thead>
+            <tr>
+              <th style="width:36%;">Target &amp; Lossless Mechanism</th>
+              <th style="width:24%;">Measured Baseline</th>
+              <th style="width:26%;">Expected Improvement</th>
+              <th style="width:14%;">Performance Gains</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${forecasts.map((f2) => {
+    const badge = formatGainBadge(f2);
+    return `
+                <tr class="avoid-break">
+                  <td>
+                    <div class="td-title">${esc2(f2.title || f2.id)}</div>
+                    <div class="td-sub">${esc2(f2.expected_gain_summary || "")}</div>
+                  </td>
+                  <td class="mono">${esc2(f2.baseline_display || "\u2014")}</td>
+                  <td>
+                    <div><strong>Modest:</strong> ${esc2(f2.modest_display || "\u2014")}</div>
+                    <div style="color:#153d72;margin-top:2px;"><strong>Ambitious:</strong> ${esc2(f2.ambitious_display || "\u2014")}</div>
+                  </td>
+                  <td><span class="pill ${badge.cls}">${esc2(badge.label)}</span></td>
+                </tr>
+              `;
+  }).join("")}
+          </tbody>
+        </table>
+      ` : ""}
+
+      ${goals ? `
+        <div class="card-grid-2" style="margin-top:12px;">
+          <div class="card avoid-break">
+            <div class="card-head">
+              <div>
+                <div class="mini-label">Option 1 \xB7 Faster &amp; Lower Risk</div>
+                <div class="card-title">Modest \u2014 Quick, High-Certainty Wins</div>
+              </div>
+              <span class="pill pill-success">${esc2(modestPill)}</span>
+            </div>
+            <p class="body-text">${esc2(goals.modest?.rationale || "Surgical, high-certainty fixes with minimal code churn.")}</p>
+            <div class="card-foot">
+              <span class="mono">~${esc2(goals.modest?.estimated_hours || 1.25)}h wall time</span>
+              <span class="pill pill-success">Surgical fixes</span>
+            </div>
+          </div>
+          <div class="card card-accent avoid-break">
+            <div class="card-head">
+              <div>
+                <div class="mini-label">Option 2 \xB7 Maximum Savings</div>
+                <div class="card-title">Ambitious \u2014 Deep Full-Stack Optimization</div>
+              </div>
+              <span class="pill pill-royal">${esc2(ambitiousPill)}</span>
+            </div>
+            <p class="body-text">${esc2(goals.ambitious?.rationale || "Deep end-to-end architectural refactors for maximum lossless savings.")}</p>
+            <div class="card-foot">
+              <span class="mono">~${esc2(goals.ambitious?.estimated_hours || 2.5)}h wall time</span>
+              <span class="pill pill-royal">Deep refactors</span>
+            </div>
+          </div>
+        </div>
+      ` : ""}
+    </section>
+  ` : "";
+  const dossierHtml = dossier ? `
+    <section class="section">
+      <h2>3. Phase 00A &amp; 00B \xB7 Codebase Survey &amp; Deep Research Dossier</h2>
+      <div class="card avoid-break" style="margin-bottom:10px;">
+        <p class="body-text" style="margin:0;">${esc2(survey?.survey_summary || "Exhaustive scoped codebase study and external SOTA lossless research.")}</p>
+        <div class="chip-row" style="margin-top:8px;">
+          <span class="pill pill-royal">${esc2(stats.files_scanned_count ?? survey?.files_scanned_count ?? 0)} files studied</span>
+          <span class="pill">${esc2(stats.subsystems_count ?? survey?.subsystems_mapped?.length ?? 0)} subsystems mapped</span>
+          <span class="pill pill-success">${esc2(stats.findings_count ?? findings.length)} research findings</span>
+          <span class="pill">${esc2(stats.distinct_queries_count ?? 0)} queries \xB7 ${esc2(stats.sources_count ?? 0)} cited sources</span>
+        </div>
+      </div>
+
+      ${findings.map(
+    (f2, i) => `
+          <article class="card avoid-break" style="margin-bottom:10px;">
+            <div class="card-head">
+              <div class="card-title"><span class="idx-badge">${i + 1}</span>${esc2(f2.topic || f2.id)}</div>
+              <span class="pill pill-royal">${esc2(f2.category || "codebase")}</span>
+            </div>
+            ${Array.isArray(f2.key_techniques) && f2.key_techniques.length ? `
+                <div class="sub-box">
+                  <div class="mini-label">Researched Lossless Techniques</div>
+                  <ul class="bullet-list">${f2.key_techniques.map((t) => `<li>${esc2(t)}</li>`).join("")}</ul>
+                </div>
+              ` : ""}
+            <div class="card-grid-3">
+              <div class="sub-box">
+                <div class="mini-label">Expected Roofline / Impact</div>
+                <div class="small-text">${esc2(f2.expected_impact || "\u2014")}</div>
+              </div>
+              <div class="sub-box">
+                <div class="mini-label">Lossless Guarantee</div>
+                <div class="small-text">${esc2(f2.lossless_guarantees || "Bit-exact / lossless parity required.")}</div>
+              </div>
+              <div class="sub-box">
+                <div class="mini-label">Pitfalls &amp; Tradeoffs</div>
+                <div class="small-text">${esc2(f2.pitfalls_and_tradeoffs || "\u2014")}</div>
+              </div>
+            </div>
+            ${Array.isArray(f2.sources) && f2.sources.length ? `<div class="sources-row"><span class="mini-label" style="margin:0;">Sources:</span> ${f2.sources.map((s) => `<a class="source-link" href="${esc2(s.url || "#")}">${esc2(s.title || s.url)}</a>`).join(" \xB7 ")}</div>` : ""}
+          </article>
+        `
+  ).join("")}
+
+      ${rejected.length ? `
+          <div class="card avoid-break">
+            <div class="card-head">
+              <div class="card-title">Ruled-Out Ideas (Lossy or Low-ROI)</div>
+              <span class="pill pill-warning">${rejected.length} rejected</span>
+            </div>
+            <ul class="bullet-list">
+              ${rejected.map((r2) => `<li><strong>${esc2(r2.idea || "")}:</strong> ${esc2(r2.reason_rejected || "")}</li>`).join("")}
+            </ul>
+          </div>
+        ` : ""}
+    </section>
+  ` : "";
+  const winsHtml = wins.length ? `
+    <section class="section">
+      <h2>4. Verified Lossless Wins (${wins.length})</h2>
+      ${wins.map(
+    (w2) => `
+          <article class="card avoid-break" style="margin-bottom:10px;border-color:rgba(4,120,87,0.35);">
+            <div class="card-head">
+              <div class="card-title">${esc2(w2.title || w2.snapshot_hash)}</div>
+              <span class="pill pill-success">${esc2(w2.before_value)} \u2192 ${esc2(w2.after_value)} ${esc2(w2.unit || "")} ${w2.lift_pct ? `(${w2.lift_pct > 0 ? "+" : ""}${Number(w2.lift_pct).toFixed(1)}%)` : ""}</span>
+            </div>
+            <p class="body-text"><strong>What Changed:</strong> ${esc2(w2.what_changed || "")}</p>
+            <p class="body-text"><strong>Why It Worked:</strong> ${esc2(w2.why_it_worked || "")}</p>
+            ${Array.isArray(w2.files_changed) && w2.files_changed.length ? `<div class="chip-row">${w2.files_changed.map((fp) => `<span class="pill mono">${esc2(fp)}</span>`).join("")}</div>` : ""}
+          </article>
+        `
+  ).join("")}
+    </section>
+  ` : "";
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>${esc2(projectName)} \u2014 Builder Suite Optimization Report</title>
+<style>
+  @page {
+    size: letter portrait;
+    margin: 0.48in 0.5in;
+  }
+  * {
+    box-sizing: border-box;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
+  body {
+    margin: 0;
+    padding: 0;
+    font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", system-ui, sans-serif;
+    color: #08182e;
+    background: #ffffff;
+    font-size: 11px;
+    line-height: 1.48;
+  }
+  .hero {
+    background: linear-gradient(145deg, #051122 0%, #091d38 58%, #153d72 100%);
+    color: #ffffff;
+    border-radius: 12px;
+    padding: 20px 22px;
+    margin-bottom: 14px;
+  }
+  .hero-top {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 12px;
+  }
+  .brand-kicker {
+    font-size: 10px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: rgba(226, 236, 248, 0.78);
+    margin-bottom: 4px;
+  }
+  .hero h1 {
+    margin: 0;
+    font-size: 20px;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    color: #ffffff;
+  }
+  .hero-sub {
+    margin: 5px 0 0 0;
+    font-size: 11px;
+    color: rgba(226, 236, 248, 0.86);
+  }
+  .hero-pills {
+    display: flex;
+    gap: 6px;
+    flex-wrap: wrap;
+    margin-top: 12px;
+  }
+  .hero-pill {
+    display: inline-flex;
+    align-items: center;
+    padding: 3px 9px;
+    border-radius: 9999px;
+    background: rgba(255, 255, 255, 0.14);
+    border: 1px solid rgba(255, 255, 255, 0.22);
+    color: #ffffff;
+    font-size: 10px;
+    font-weight: 600;
+  }
+  .hero-pill-warn {
+    background: #fef2f2;
+    border-color: #fca5a5;
+    color: #b91c1c;
+  }
+  .kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 10px;
+    margin-bottom: 16px;
+  }
+  .kpi {
+    background: #f7fafe;
+    border: 1px solid #e2eaf3;
+    border-radius: 10px;
+    padding: 10px 12px;
+  }
+  .kpi-label {
+    font-size: 9px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: #586c85;
+  }
+  .kpi-val {
+    font-size: 15px;
+    font-weight: 700;
+    color: #08182e;
+    margin-top: 3px;
+  }
+  .kpi-sub {
+    font-size: 9.5px;
+    color: #3d516b;
+    margin-top: 2px;
+  }
+  .section {
+    margin-bottom: 16px;
+  }
+  .section-head {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    margin-bottom: 8px;
+  }
+  h2 {
+    margin: 0 0 8px 0;
+    font-size: 13.5px;
+    font-weight: 700;
+    color: #08182e;
+    padding-bottom: 5px;
+    border-bottom: 1.5px solid #e2eaf3;
+    break-after: avoid;
+    page-break-after: avoid;
+  }
+  .card-grid-2 {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+  }
+  .card-grid-3 {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 8px;
+  }
+  .card {
+    background: #ffffff;
+    border: 1px solid #d8e2ee;
+    border-radius: 10px;
+    padding: 11px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+  }
+  .card-accent {
+    border-color: #1f5698;
+    background: #f9fbff;
+  }
+  .avoid-break {
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+  .card-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 8px;
+  }
+  .card-title {
+    font-size: 11.5px;
+    font-weight: 700;
+    color: #08182e;
+    line-height: 1.35;
+  }
+  .idx-badge {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 17px;
+    height: 17px;
+    border-radius: 9999px;
+    background: #e6effa;
+    color: #153d72;
+    font-size: 9.5px;
+    font-weight: 700;
+    margin-right: 6px;
+    vertical-align: middle;
+  }
+  .body-text {
+    margin: 0;
+    font-size: 10.5px;
+    color: #1e3148;
+  }
+  .small-text {
+    font-size: 9.8px;
+    color: #1e3148;
+    line-height: 1.42;
+  }
+  .sub-box {
+    background: #f7fafe;
+    border: 1px solid #e2eaf3;
+    border-radius: 7px;
+    padding: 7px 9px;
+  }
+  .mini-label {
+    font-size: 8.8px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: #586c85;
+    margin-bottom: 3px;
+  }
+  .bullet-list {
+    margin: 0;
+    padding-left: 15px;
+    font-size: 10px;
+    color: #1e3148;
+  }
+  .bullet-list li {
+    margin-bottom: 2px;
+  }
+  .card-foot {
+    margin-top: auto;
+    padding-top: 6px;
+    border-top: 1px solid #edf2f8;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .chip-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+  }
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 8px;
+    border-radius: 9999px;
+    border: 1px solid #d8e2ee;
+    background: #f7fafe;
+    color: #1e3148;
+    font-size: 9.5px;
+    font-weight: 600;
+    white-space: nowrap;
+  }
+  .pill-royal {
+    background: #e6effa;
+    border-color: rgba(31, 86, 152, 0.25);
+    color: #153d72;
+  }
+  .pill-success {
+    background: #ecfdf5;
+    border-color: rgba(4, 120, 87, 0.28);
+    color: #047857;
+  }
+  .pill-warning {
+    background: #fffbeb;
+    border-color: rgba(154, 52, 18, 0.28);
+    color: #9a3412;
+  }
+  .mono {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 9.5px;
+    color: #3d516b;
+  }
+  .roi-table {
+    width: 100%;
+    border-collapse: collapse;
+    border: 1px solid #d8e2ee;
+    border-radius: 10px;
+    overflow: hidden;
+    font-size: 10px;
+  }
+  .roi-table th {
+    text-align: left;
+    background: #f1f5fa;
+    color: #3d516b;
+    font-size: 9px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    padding: 7px 9px;
+    border-bottom: 1px solid #d8e2ee;
+  }
+  .roi-table td {
+    padding: 8px 9px;
+    border-bottom: 1px solid #edf2f8;
+    vertical-align: top;
+  }
+  .td-title {
+    font-weight: 700;
+    color: #08182e;
+    margin-bottom: 2px;
+  }
+  .td-sub {
+    font-size: 9.5px;
+    color: #3d516b;
+  }
+  .sources-row {
+    font-size: 9.5px;
+    color: #3d516b;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    align-items: center;
+  }
+  .source-link {
+    color: #153d72;
+    text-decoration: none;
+    font-weight: 600;
+  }
+  .footer {
+    margin-top: 14px;
+    padding-top: 8px;
+    border-top: 1px solid #e2eaf3;
+    display: flex;
+    justify-content: space-between;
+    font-size: 9px;
+    color: #586c85;
+  }
+</style>
+</head>
+<body>
+  <header class="hero">
+    <div class="hero-top">
+      <div>
+        <div class="brand-kicker">Builder Suite for Google Antigravity \xB7 Optimizer Report</div>
+        <h1>${esc2(projectName)} \u2014 Lossless Optimization Plan</h1>
+        <p class="hero-sub">${esc2(platformLabel)} \xB7 ${esc2(scopeLabel)}${project?.branch ? ` \xB7 Branch: ${esc2(project.branch)}` : ""}</p>
+      </div>
+      <div style="text-align:right;font-size:9.5px;color:rgba(226,236,248,0.82);">
+        <div>Assessment: ${esc2(recordedAt)}</div>
+        <div>Exported: ${esc2(exportedAt)}</div>
+      </div>
+    </div>
+    <div class="hero-pills">
+      <span class="hero-pill">Lossless &amp; Zero-Regression Locked \u2713</span>
+      <span class="hero-pill">${items.length} Optimization Target${items.length === 1 ? "" : "s"}</span>
+      ${findings.length ? `<span class="hero-pill">${findings.length} Deep Research Finding${findings.length === 1 ? "" : "s"}</span>` : ""}
+      ${wins.length ? `<span class="hero-pill">${wins.length} Verified Win${wins.length === 1 ? "" : "s"}</span>` : ""}
+      ${optimizer?.is_previous_assessment ? `<span class="hero-pill hero-pill-warn">Previous Assessment Snapshot</span>` : ""}
+    </div>
+  </header>
+
+  <section class="kpi-grid">
+    <div class="kpi">
+      <div class="kpi-label">Optimizer Scope</div>
+      <div class="kpi-val">${esc2(scopeLabel)}</div>
+      <div class="kpi-sub">${esc2(projectName)}</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">Untouched Baseline</div>
+      <div class="kpi-val">${esc2(baselineText)}</div>
+      <div class="kpi-sub">Lossless parity locked</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">Best Verified Result</div>
+      <div class="kpi-val" style="color:${wins.length ? "#047857" : "#3d516b"};">${esc2(bestText)}</div>
+      <div class="kpi-sub">${wins.length} confirmed lossless win${wins.length === 1 ? "" : "s"}</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">Research Coverage</div>
+      <div class="kpi-val">${esc2(stats.files_scanned_count ?? survey?.files_scanned_count ?? items.length)} ${stats.files_scanned_count || survey?.files_scanned_count ? "files" : "targets"}</div>
+      <div class="kpi-sub">${esc2(stats.sources_count ?? 0)} cited sources \xB7 ${findings.length} findings</div>
+    </div>
+  </section>
+
+  ${targetsHtml}
+  ${roiHtml}
+  ${dossierHtml}
+  ${winsHtml}
+
+  <footer class="footer">
+    <span>Generated by Builder Suite for Google Antigravity (Wildwood Design System v2027.4)</span>
+    <span>${esc2(projectName)} \xB7 ${esc2(exportedAt)}</span>
+  </footer>
+</body>
+</html>`;
+}
+function exportOptimizerReportPdf({
+  project,
+  workflow,
+  optimizer,
+  outputPath = "",
+  openAfterExport = true
+}) {
+  const projectName = optimizer?.contract?.project_name || project?.projectName || "project";
+  const now = /* @__PURE__ */ new Date();
+  const stamp = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}-${String(now.getHours()).padStart(2, "0")}${String(now.getMinutes()).padStart(2, "0")}`;
+  const downloadsDir = path2.join(os.homedir(), "Downloads");
+  const baseDir = outputPath ? path2.dirname(path2.resolve(outputPath)) : fs2.existsSync(downloadsDir) ? downloadsDir : os.tmpdir();
+  fs2.mkdirSync(baseDir, { recursive: true });
+  const html = buildOptimizerReportHtml({ project, workflow, optimizer });
+  const chromeBin = findChromeBinary();
+  let targetFile = "";
+  let format = "pdf";
+  if (chromeBin) {
+    targetFile = outputPath ? path2.resolve(outputPath) : path2.join(baseDir, `${slugify2(projectName)}-optimizations-${stamp}.pdf`);
+    const tmpHtml = path2.join(os.tmpdir(), `bs-opt-pdf-${process.pid}-${Date.now()}.html`);
+    fs2.writeFileSync(tmpHtml, html, "utf8");
+    try {
+      execFileSync2(
+        chromeBin,
+        [
+          "--headless=new",
+          "--disable-gpu",
+          "--no-sandbox",
+          "--no-pdf-header-footer",
+          `--print-to-pdf=${targetFile}`,
+          `file://${tmpHtml}`
+        ],
+        { timeout: 3e4, stdio: ["ignore", "pipe", "pipe"] }
+      );
+    } finally {
+      try {
+        fs2.rmSync(tmpHtml, { force: true });
+      } catch {
+      }
+    }
+  } else {
+    format = "html";
+    targetFile = outputPath ? path2.resolve(outputPath).replace(/\.pdf$/i, ".html") : path2.join(baseDir, `${slugify2(projectName)}-optimizations-${stamp}.html`);
+    fs2.writeFileSync(targetFile, html, "utf8");
+  }
+  let opened = false;
+  if (openAfterExport && fs2.existsSync(targetFile)) {
+    try {
+      const cmd = process.platform === "darwin" ? "open" : process.platform === "win32" ? "cmd" : "xdg-open";
+      const args = process.platform === "win32" ? ["/c", "start", "", targetFile] : [targetFile];
+      const child = spawn(cmd, args, { detached: true, stdio: "ignore" });
+      child.unref();
+      opened = true;
+    } catch {
+      opened = false;
+    }
+  }
+  const stat = fs2.existsSync(targetFile) ? fs2.statSync(targetFile) : null;
+  return {
+    ok: Boolean(stat && stat.size > 0),
+    format,
+    filePath: targetFile,
+    fileName: path2.basename(targetFile),
+    bytes: stat ? stat.size : 0,
+    opened
+  };
+}
+
+// src/suite-state.mjs
 var REQUIRED_OPTIMIZER_MODEL = "Gemini 4 Neon";
 var IMAGE_MIME = {
   ".png": "image/png",
@@ -38348,7 +39083,7 @@ function resolvePythonCommand() {
   ];
   for (const cand of candidates) {
     try {
-      execFileSync2(cand.bin, [...cand.prefix, "--version"], {
+      execFileSync3(cand.bin, [...cand.prefix, "--version"], {
         encoding: "utf8",
         stdio: ["ignore", "pipe", "pipe"],
         timeout: 3e3
@@ -38362,32 +39097,32 @@ function resolvePythonCommand() {
 }
 function readJson(filePath, fallback = null) {
   try {
-    if (!fs2.existsSync(filePath)) return fallback;
-    return JSON.parse(fs2.readFileSync(filePath, "utf8"));
+    if (!fs3.existsSync(filePath)) return fallback;
+    return JSON.parse(fs3.readFileSync(filePath, "utf8"));
   } catch {
     return fallback;
   }
 }
 function writeJsonAtomic(filePath, data) {
-  fs2.mkdirSync(path2.dirname(filePath), { recursive: true });
+  fs3.mkdirSync(path3.dirname(filePath), { recursive: true });
   const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  fs2.writeFileSync(tmp, JSON.stringify(data, null, 2) + "\n", "utf8");
-  fs2.renameSync(tmp, filePath);
+  fs3.writeFileSync(tmp, JSON.stringify(data, null, 2) + "\n", "utf8");
+  fs3.renameSync(tmp, filePath);
 }
-function slugify2(str) {
+function slugify3(str) {
   const s = String(str || "item").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 36);
   return s || "item";
 }
 function isDir(p2) {
   try {
-    return Boolean(p2) && fs2.existsSync(p2) && fs2.statSync(p2).isDirectory();
+    return Boolean(p2) && fs3.existsSync(p2) && fs3.statSync(p2).isDirectory();
   } catch {
     return false;
   }
 }
 function isFile(p2) {
   try {
-    return Boolean(p2) && fs2.existsSync(p2) && fs2.statSync(p2).isFile();
+    return Boolean(p2) && fs3.existsSync(p2) && fs3.statSync(p2).isFile();
   } catch {
     return false;
   }
@@ -38544,21 +39279,21 @@ function makeDemoMockupPng(filePath, isAfter) {
     chunk("IDAT", zlib.deflateSync(raw, { level: 9 })),
     chunk("IEND", Buffer.alloc(0))
   ]);
-  fs2.mkdirSync(path2.dirname(filePath), { recursive: true });
-  fs2.writeFileSync(filePath, png);
+  fs3.mkdirSync(path3.dirname(filePath), { recursive: true });
+  fs3.writeFileSync(filePath, png);
 }
 async function loadEngines(pluginRoot) {
   const fbLedgerUrl = pathToFileURL(
-    path2.join(pluginRoot, "engines", "feature-builder", "adherence-ledger.mjs")
+    path3.join(pluginRoot, "engines", "feature-builder", "adherence-ledger.mjs")
   ).href;
   const ecStateUrl = pathToFileURL(
-    path2.join(pluginRoot, "engines", "error-checker", "scripts", "dashboard", "state.mjs")
+    path3.join(pluginRoot, "engines", "error-checker", "scripts", "dashboard", "state.mjs")
   ).href;
   const ecDemoUrl = pathToFileURL(
-    path2.join(pluginRoot, "engines", "error-checker", "scripts", "dashboard", "demo-fixture.mjs")
+    path3.join(pluginRoot, "engines", "error-checker", "scripts", "dashboard", "demo-fixture.mjs")
   ).href;
   const ecProjectUrl = pathToFileURL(
-    path2.join(pluginRoot, "engines", "error-checker", "scripts", "gate", "project.mjs")
+    path3.join(pluginRoot, "engines", "error-checker", "scripts", "gate", "project.mjs")
   ).href;
   const [fbLedger, ecState, ecDemo, ecProject] = await Promise.all([
     import(fbLedgerUrl),
@@ -38571,43 +39306,43 @@ async function loadEngines(pluginRoot) {
     ecState,
     ecDemo,
     ecProject,
-    optimizerScriptsDir: path2.join(pluginRoot, "engines", "optimizer"),
-    errorCheckerScriptsDir: path2.join(pluginRoot, "engines", "error-checker", "scripts")
+    optimizerScriptsDir: path3.join(pluginRoot, "engines", "optimizer"),
+    errorCheckerScriptsDir: path3.join(pluginRoot, "engines", "error-checker", "scripts")
   };
 }
 var BuilderSuiteManager = class {
   constructor({ pluginRoot, dataDir, engines }) {
-    this.pluginRoot = path2.resolve(pluginRoot);
-    this.dataDir = path2.resolve(dataDir);
+    this.pluginRoot = path3.resolve(pluginRoot);
+    this.dataDir = path3.resolve(dataDir);
     this.engines = engines;
-    this.projectFile = path2.join(this.dataDir, "project.json");
-    this.workflowFile = path2.join(this.dataDir, "workflow.json");
-    this.recentProjectsFile = path2.join(this.dataDir, "recent-projects.json");
-    this.projectsDir = path2.join(this.dataDir, "projects");
-    this.activityFile = path2.join(this.dataDir, "activity.json");
-    this.activitiesDir = path2.join(this.dataDir, "activities");
-    this.agentNoteFile = path2.join(this.dataDir, "agent-note.json");
-    this.fbContractsDir = path2.join(this.dataDir, "feature-builder", "contracts");
-    this.fbIndexFile = path2.join(this.dataDir, "feature-builder", "index.json");
-    this.optRegistryFile = path2.join(this.dataDir, "optimizer", "campaigns.json");
-    this.optPmServerPy = path2.join(engines.optimizerScriptsDir, "pm_server.py");
-    this.optDdCampaignPy = path2.join(engines.optimizerScriptsDir, "dd_campaign.py");
-    this.ecRegistryFile = path2.join(this.dataDir, "error-checker", "sessions.json");
-    this.ecDemoRoot = path2.join(this.dataDir, "demo", "kestrel-studio-qa");
+    this.projectFile = path3.join(this.dataDir, "project.json");
+    this.workflowFile = path3.join(this.dataDir, "workflow.json");
+    this.recentProjectsFile = path3.join(this.dataDir, "recent-projects.json");
+    this.projectsDir = path3.join(this.dataDir, "projects");
+    this.activityFile = path3.join(this.dataDir, "activity.json");
+    this.activitiesDir = path3.join(this.dataDir, "activities");
+    this.agentNoteFile = path3.join(this.dataDir, "agent-note.json");
+    this.fbContractsDir = path3.join(this.dataDir, "feature-builder", "contracts");
+    this.fbIndexFile = path3.join(this.dataDir, "feature-builder", "index.json");
+    this.optRegistryFile = path3.join(this.dataDir, "optimizer", "campaigns.json");
+    this.optPmServerPy = path3.join(engines.optimizerScriptsDir, "pm_server.py");
+    this.optDdCampaignPy = path3.join(engines.optimizerScriptsDir, "dd_campaign.py");
+    this.ecRegistryFile = path3.join(this.dataDir, "error-checker", "sessions.json");
+    this.ecDemoRoot = path3.join(this.dataDir, "demo", "kestrel-studio-qa");
     this.ecBuildIdCache = engines.ecState.createBuildIdCache();
     this.ecActiveTarget = null;
     this.ecLastRegistry = null;
     this.ecLastRegistryByProject = /* @__PURE__ */ new Map();
     this._gitMetaCache = /* @__PURE__ */ new Map();
-    fs2.mkdirSync(this.dataDir, { recursive: true });
-    fs2.mkdirSync(this.projectsDir, { recursive: true });
+    fs3.mkdirSync(this.dataDir, { recursive: true });
+    fs3.mkdirSync(this.projectsDir, { recursive: true });
   }
   projectDirForScope(projectPathOrName) {
-    return path2.join(this.projectsDir, this.projectScopeKey(projectPathOrName));
+    return path3.join(this.projectsDir, this.projectScopeKey(projectPathOrName));
   }
   getLiveGitMetadata(folderPath) {
     if (!folderPath || !isDir(folderPath)) return null;
-    const key = path2.resolve(folderPath);
+    const key = path3.resolve(folderPath);
     const now = Date.now();
     const cached2 = this._gitMetaCache.get(key);
     if (cached2 && now - cached2.ts < 5e3) return cached2.meta;
@@ -38627,7 +39362,7 @@ var BuilderSuiteManager = class {
     const prev = this.readRecentProjects();
     const updated = [
       {
-        projectName: next.projectName || path2.basename(key),
+        projectName: next.projectName || path3.basename(key),
         sourceType: next.sourceType || (next.localPath ? "folder" : "github"),
         localPath: next.localPath || "",
         githubUrl: next.githubUrl || "",
@@ -38697,7 +39432,7 @@ var BuilderSuiteManager = class {
     const cleanScope = projectScope && String(projectScope).trim() ? String(projectScope).trim() : "";
     if (cleanScope) {
       const key = this.projectScopeKey(cleanScope);
-      const scoped = readJson(path2.join(this.projectsDir, key, "project.json"), null);
+      const scoped = readJson(path3.join(this.projectsDir, key, "project.json"), null);
       if (scoped) return this._normalizeProjectRecord(scoped, recent);
       const legacy = readJson(this.projectFile, null);
       if (legacy) {
@@ -38738,7 +39473,7 @@ var BuilderSuiteManager = class {
     };
     const finalScope = merged.localPath || merged.githubSlug || merged.githubUrl || merged.projectName || "";
     if (finalScope) {
-      const scopedFile = path2.join(this.projectDirForScope(finalScope), "project.json");
+      const scopedFile = path3.join(this.projectDirForScope(finalScope), "project.json");
       writeJsonAtomic(scopedFile, merged);
     }
     if (updateLastActive) {
@@ -38757,10 +39492,10 @@ var BuilderSuiteManager = class {
     autoConfirm = false
   } = {}) {
     if (folderPath && String(folderPath).trim()) {
-      const resolvedFolder = path2.resolve(String(folderPath).trim());
+      const resolvedFolder = path3.resolve(String(folderPath).trim());
       const existing2 = this.readProjectState(resolvedFolder);
       const info = inspectLocalFolder(resolvedFolder);
-      const sameProject = Boolean(existing2.localPath && path2.resolve(existing2.localPath) === path2.resolve(info.localPath));
+      const sameProject = Boolean(existing2.localPath && path3.resolve(existing2.localPath) === path3.resolve(info.localPath));
       const nextConfirmed = Boolean(autoConfirm || sameProject && preserveConfirmed && existing2.confirmed);
       return this.saveProjectState(
         {
@@ -38789,10 +39524,10 @@ var BuilderSuiteManager = class {
     }
     const validRoots = (attachedRoots || []).filter((r2) => isDir(r2));
     if (validRoots.length > 0) {
-      const primaryRoot = path2.resolve(validRoots[0]);
+      const primaryRoot = path3.resolve(validRoots[0]);
       const existingForRoot = this.readProjectState(primaryRoot);
       const sameProject = Boolean(
-        existingForRoot.localPath && path2.resolve(existingForRoot.localPath) === primaryRoot
+        existingForRoot.localPath && path3.resolve(existingForRoot.localPath) === primaryRoot
       );
       if (preserveConfirmed && sameProject && existingForRoot.confirmed) {
         return existingForRoot;
@@ -38820,12 +39555,12 @@ var BuilderSuiteManager = class {
   }
   confirmProject({ projectName, sourceType, localPath, githubUrl, platform }) {
     const parsedGh = githubUrl ? parseGitHubUrl(githubUrl) : null;
-    const cleanLocal = localPath && String(localPath).trim() ? path2.resolve(String(localPath).trim()) : "";
+    const cleanLocal = localPath && String(localPath).trim() ? path3.resolve(String(localPath).trim()) : "";
     const targetScope = cleanLocal || (parsedGh ? parsedGh.slug || parsedGh.url : "") || "";
     const prev = targetScope ? this.readProjectState(targetScope) : this.readProjectState();
     const resolvedPlatform = VALID_PLATFORM_IDS.has(platform) ? platform : prev.platform || "web";
     const resolvedSource = sourceType || (cleanLocal ? "folder" : parsedGh ? "github" : prev.sourceType || "folder");
-    const cleanName = String(projectName || "").trim() || prev.projectName || (parsedGh ? parsedGh.repo : cleanLocal ? path2.basename(cleanLocal) : "Untitled Project");
+    const cleanName = String(projectName || "").trim() || prev.projectName || (parsedGh ? parsedGh.repo : cleanLocal ? path3.basename(cleanLocal) : "Untitled Project");
     if (!cleanLocal && !parsedGh && resolvedSource !== "demo") {
       throw new Error("Please select a local project folder or paste a GitHub repository URL before confirming.");
     }
@@ -38853,14 +39588,14 @@ var BuilderSuiteManager = class {
       return p2.localPath || p2.githubSlug || p2.githubUrl || p2.projectName || "";
     })();
     if (!scope) return this.workflowFile;
-    return path2.join(this.projectDirForScope(scope), "workflow.json");
+    return path3.join(this.projectDirForScope(scope), "workflow.json");
   }
   readWorkflowState(projectScope = null) {
     const cleanScope = projectScope && String(projectScope).trim() ? String(projectScope).trim() : "";
     let raw = null;
     if (cleanScope) {
       const key = this.projectScopeKey(cleanScope);
-      raw = readJson(path2.join(this.projectDirForScope(cleanScope), "workflow.json"), null);
+      raw = readJson(path3.join(this.projectDirForScope(cleanScope), "workflow.json"), null);
       if (!raw) {
         const legacyWf = readJson(this.workflowFile, null);
         if (legacyWf) {
@@ -38878,7 +39613,7 @@ var BuilderSuiteManager = class {
     } else {
       const p2 = this.readProjectState();
       const scope = p2.localPath || p2.githubSlug || p2.githubUrl || p2.projectName || "";
-      raw = (scope ? readJson(path2.join(this.projectDirForScope(scope), "workflow.json"), null) : null) || readJson(this.workflowFile, null);
+      raw = (scope ? readJson(path3.join(this.projectDirForScope(scope), "workflow.json"), null) : null) || readJson(this.workflowFile, null);
     }
     const tools = {
       featureBuilder: raw?.tools?.featureBuilder !== void 0 ? Boolean(raw.tools.featureBuilder) : true,
@@ -38903,6 +39638,7 @@ var BuilderSuiteManager = class {
       targetBranch: String(raw?.targetBranch || ""),
       currentBranch: String(raw?.currentBranch || ""),
       orchestrationMode: ["swarm-teamwork", "swarm", "teamwork", "single"].includes(raw?.orchestrationMode) ? raw.orchestrationMode : "swarm-teamwork",
+      assessmentDecision: raw?.assessmentDecision === "reuse" || raw?.assessmentDecision === "fresh" ? raw.assessmentDecision : null,
       activeStage: raw?.activeStage || order[0] || "feature-builder",
       stageStatus: raw?.stageStatus || {
         "feature-builder": "idle",
@@ -38942,6 +39678,7 @@ var BuilderSuiteManager = class {
       orchestrationMode: ["swarm-teamwork", "swarm", "teamwork", "single"].includes(
         next.orchestrationMode || prev.orchestrationMode
       ) ? next.orchestrationMode || prev.orchestrationMode : "swarm-teamwork",
+      assessmentDecision: next.assessmentDecision !== void 0 ? next.assessmentDecision === "reuse" || next.assessmentDecision === "fresh" ? next.assessmentDecision : null : prev.assessmentDecision || null,
       updatedAt: utcNow()
     };
     const scopedFile = this._workflowFileForScope(projectScope);
@@ -38963,6 +39700,7 @@ var BuilderSuiteManager = class {
     branchStrategy,
     targetBranch,
     orchestrationMode,
+    assessmentDecision,
     projectPath
   }) {
     const tools = {
@@ -39002,6 +39740,7 @@ var BuilderSuiteManager = class {
         targetBranch: cleanTargetBranch,
         currentBranch,
         orchestrationMode: resolvedOrchestrationMode,
+        assessmentDecision: assessmentDecision === "reuse" ? "reuse" : "fresh",
         activeStage: order[0],
         stageStatus: {
           "feature-builder": tools.featureBuilder ? "active" : "disabled",
@@ -39040,13 +39779,13 @@ var BuilderSuiteManager = class {
     if (!raw) {
       const p2 = this.readProjectState();
       const fallback = p2.localPath || p2.githubSlug || p2.projectName || "default";
-      return sha16(path2.resolve(fallback).toLowerCase());
+      return sha16(path3.resolve(fallback).toLowerCase());
     }
-    const norm = raw.includes("/") || raw.includes("\\") ? path2.resolve(raw).toLowerCase() : raw.toLowerCase();
+    const norm = raw.includes("/") || raw.includes("\\") ? path3.resolve(raw).toLowerCase() : raw.toLowerCase();
     return sha16(norm);
   }
   activityFileForProject(projectPathOrName) {
-    return path2.join(this.activitiesDir, `${this.projectScopeKey(projectPathOrName)}.json`);
+    return path3.join(this.activitiesDir, `${this.projectScopeKey(projectPathOrName)}.json`);
   }
   readRawActivity(projectPathOrName = null) {
     const scoped = readJson(this.activityFileForProject(projectPathOrName), null);
@@ -39083,7 +39822,7 @@ var BuilderSuiteManager = class {
       note: String(note || "").trim(),
       tool: tool || void 0,
       projectKey: key,
-      projectName: projectPath ? path2.basename(projectPath) : proj.projectName || void 0,
+      projectName: projectPath ? path3.basename(projectPath) : proj.projectName || void 0,
       updatedAt: utcNow()
     };
     const all = readJson(this.agentNoteFile, { byProject: {} });
@@ -39167,14 +39906,14 @@ var BuilderSuiteManager = class {
   // 4. FEATURE BUILDER ENGINE (formerly Task Adherence)
   // ==========================================================================
   fbReadIndex() {
-    fs2.mkdirSync(this.fbContractsDir, { recursive: true });
+    fs3.mkdirSync(this.fbContractsDir, { recursive: true });
     const parsed = readJson(this.fbIndexFile, { version: 1, activeContractId: null, contracts: [] });
     const list = Array.isArray(parsed?.contracts) ? parsed.contracts.filter((c) => c && c.id && c.filePath && isFile(c.filePath)) : [];
     const active = list.some((c) => c.id === parsed?.activeContractId) ? parsed.activeContractId : list[0]?.id || null;
     return { version: 1, activeContractId: active, contracts: list };
   }
   fbWriteIndex(index) {
-    fs2.mkdirSync(this.fbContractsDir, { recursive: true });
+    fs3.mkdirSync(this.fbContractsDir, { recursive: true });
     writeJsonAtomic(this.fbIndexFile, {
       version: 1,
       activeContractId: index.activeContractId || null,
@@ -39182,7 +39921,7 @@ var BuilderSuiteManager = class {
     });
   }
   fbUpsertContract(filePath, { id, setActive = true, projectScope = null } = {}) {
-    const resolved = path2.resolve(filePath);
+    const resolved = path3.resolve(filePath);
     const ledger = this.engines.fbLedger.loadLedger(resolved);
     const idx = this.fbReadIndex();
     const projScope = projectScope && String(projectScope).trim() ? String(projectScope).trim() : (() => {
@@ -39190,9 +39929,9 @@ var BuilderSuiteManager = class {
       return p2.localPath || p2.githubSlug || p2.projectName || "";
     })();
     const projKey = projScope ? this.projectScopeKey(projScope) : null;
-    let entry = idx.contracts.find((c) => path2.resolve(c.filePath) === resolved);
+    let entry = idx.contracts.find((c) => path3.resolve(c.filePath) === resolved);
     if (!entry) {
-      const baseId = id || `${slugify2(ledger.title)}-${crypto.randomBytes(2).toString("hex")}`;
+      const baseId = id || `${slugify3(ledger.title)}-${crypto.randomBytes(2).toString("hex")}`;
       entry = {
         id: baseId,
         filePath: resolved,
@@ -39216,7 +39955,7 @@ var BuilderSuiteManager = class {
     if (setActive) {
       idx.activeContractId = entry.id;
       if (projScope) {
-        writeJsonAtomic(path2.join(this.projectDirForScope(projScope), "feature-builder.json"), {
+        writeJsonAtomic(path3.join(this.projectDirForScope(projScope), "feature-builder.json"), {
           activeContractId: entry.id,
           updatedAt: utcNow()
         });
@@ -39227,7 +39966,7 @@ var BuilderSuiteManager = class {
   }
   fbResolveContract({ contractId, contractPath, projectScope = null } = {}) {
     if (contractPath && String(contractPath).trim()) {
-      const resolved = path2.resolve(String(contractPath).trim());
+      const resolved = path3.resolve(String(contractPath).trim());
       if (isFile(resolved)) return this.fbUpsertContract(resolved, { setActive: true, projectScope });
       throw new Error(`Feature Builder contract not found at ${resolved}`);
     }
@@ -39240,14 +39979,14 @@ var BuilderSuiteManager = class {
     if (projectScope && String(projectScope).trim()) {
       const scopeStr = String(projectScope).trim();
       const key = this.projectScopeKey(scopeStr);
-      const scoped = readJson(path2.join(this.projectDirForScope(scopeStr), "feature-builder.json"), null);
+      const scoped = readJson(path3.join(this.projectDirForScope(scopeStr), "feature-builder.json"), null);
       if (scoped?.activeContractId) {
         const hit = idx.contracts.find((c) => c.id === scoped.activeContractId);
         if (hit) return hit;
       }
-      const normRoot = isDir(scopeStr) ? path2.resolve(scopeStr).toLowerCase() : "";
+      const normRoot = isDir(scopeStr) ? path3.resolve(scopeStr).toLowerCase() : "";
       const matching = idx.contracts.find(
-        (c) => c.projectKey && c.projectKey === key || normRoot && c.filePath && path2.resolve(c.filePath).toLowerCase().startsWith(normRoot)
+        (c) => c.projectKey && c.projectKey === key || normRoot && c.filePath && path3.resolve(c.filePath).toLowerCase().startsWith(normRoot)
       );
       return matching || null;
     }
@@ -39262,7 +40001,7 @@ var BuilderSuiteManager = class {
     const idx = this.fbReadIndex();
     const scopeKey = projectScope && String(projectScope).trim() ? this.projectScopeKey(projectScope) : null;
     const filteredList = scopeKey ? idx.contracts.filter(
-      (c) => c.id === entry?.id || c.projectKey && c.projectKey === scopeKey || isDir(projectScope) && c.filePath && path2.resolve(c.filePath).toLowerCase().startsWith(path2.resolve(projectScope).toLowerCase())
+      (c) => c.id === entry?.id || c.projectKey && c.projectKey === scopeKey || isDir(projectScope) && c.filePath && path3.resolve(c.filePath).toLowerCase().startsWith(path3.resolve(projectScope).toLowerCase())
     ) : idx.contracts;
     const contracts = filteredList.map((c) => {
       try {
@@ -39331,7 +40070,7 @@ var BuilderSuiteManager = class {
   fbCollectAllowedImages(ledger) {
     const allowed = /* @__PURE__ */ new Set();
     const add = (p2) => {
-      if (typeof p2 === "string" && p2.trim()) allowed.add(path2.resolve(p2.trim()));
+      if (typeof p2 === "string" && p2.trim()) allowed.add(path3.resolve(p2.trim()));
     };
     for (const s of ledger?.baseline?.screenshots || []) add(s);
     for (const r2 of ledger?.requirements || []) {
@@ -39354,21 +40093,21 @@ var BuilderSuiteManager = class {
     if (!entry) throw new Error("No active Feature Builder contract.");
     const ledger = this.engines.fbLedger.loadLedger(entry.filePath);
     const allowed = this.fbCollectAllowedImages(ledger);
-    const resolvedImg = path2.resolve(imagePath);
+    const resolvedImg = path3.resolve(imagePath);
     if (!allowed.has(resolvedImg)) {
       throw new Error("Forbidden: image path is not registered in this Feature Builder contract.");
     }
     if (!isFile(resolvedImg)) throw new Error("Screenshot file not found on disk.");
-    const stat = fs2.statSync(resolvedImg);
+    const stat = fs3.statSync(resolvedImg);
     if (stat.size === 0 || stat.size > MAX_SCREENSHOT_BYTES) {
       throw new Error("Screenshot file is empty or exceeds 8 MiB limit.");
     }
-    const ext = path2.extname(resolvedImg).toLowerCase();
+    const ext = path3.extname(resolvedImg).toLowerCase();
     const mimeType = IMAGE_MIME[ext] || "image/png";
-    const dataUri = `data:${mimeType};base64,${fs2.readFileSync(resolvedImg).toString("base64")}`;
+    const dataUri = `data:${mimeType};base64,${fs3.readFileSync(resolvedImg).toString("base64")}`;
     return {
       imagePath: resolvedImg,
-      filename: path2.basename(resolvedImg),
+      filename: path3.basename(resolvedImg),
       mimeType,
       dataUri
     };
@@ -39384,18 +40123,18 @@ var BuilderSuiteManager = class {
     if (projectScope && String(projectScope).trim()) {
       const scopeStr = String(projectScope).trim();
       const key = this.projectScopeKey(scopeStr);
-      const scoped = readJson(path2.join(this.projectDirForScope(scopeStr), "optimizer.json"), null);
+      const scoped = readJson(path3.join(this.projectDirForScope(scopeStr), "optimizer.json"), null);
       const scopedRecent = (Array.isArray(scoped?.recentCampaigns) ? scoped.recentCampaigns : []).filter(
         (c) => c && c.dir && isDir(c.dir)
       );
       const matchingGlobal = globalRecent.filter((c) => c.projectKey === key);
       const mergedMap = /* @__PURE__ */ new Map();
       for (const c of [...scopedRecent, ...matchingGlobal]) {
-        const rd = path2.resolve(c.dir);
+        const rd = path3.resolve(c.dir);
         if (!mergedMap.has(rd)) mergedMap.set(rd, c);
       }
       const mergedRecent = [...mergedMap.values()];
-      const active = scoped?.activeCampaignDir && isDir(scoped.activeCampaignDir) ? path2.resolve(scoped.activeCampaignDir) : mergedRecent[0]?.dir || "";
+      const active = scoped?.activeCampaignDir && isDir(scoped.activeCampaignDir) ? path3.resolve(scoped.activeCampaignDir) : mergedRecent[0]?.dir || "";
       return {
         activeCampaignDir: active,
         recentCampaigns: mergedRecent
@@ -39408,19 +40147,19 @@ var BuilderSuiteManager = class {
   }
   _inferCampaignProjectPath(campaignDir, explicitProjectPath = "") {
     if (explicitProjectPath && String(explicitProjectPath).trim()) {
-      return path2.resolve(String(explicitProjectPath).trim());
+      return path3.resolve(String(explicitProjectPath).trim());
     }
-    const contract = readJson(path2.join(campaignDir, "contract.json"), null);
-    if (contract?.repo_root && isDir(contract.repo_root)) return path2.resolve(contract.repo_root);
-    const discovery = readJson(path2.join(campaignDir, "discovery_catalog.json"), null);
-    if (discovery?.repo_root && isDir(discovery.repo_root)) return path2.resolve(discovery.repo_root);
-    if (discovery?.project_path && isDir(discovery.project_path)) return path2.resolve(discovery.project_path);
+    const contract = readJson(path3.join(campaignDir, "contract.json"), null);
+    if (contract?.repo_root && isDir(contract.repo_root)) return path3.resolve(contract.repo_root);
+    const discovery = readJson(path3.join(campaignDir, "discovery_catalog.json"), null);
+    if (discovery?.repo_root && isDir(discovery.repo_root)) return path3.resolve(discovery.repo_root);
+    if (discovery?.project_path && isDir(discovery.project_path)) return path3.resolve(discovery.project_path);
     const proj = this.readProjectState();
     return proj.localPath || proj.githubSlug || proj.projectName || "";
   }
   optSetActiveCampaign(campaignDir, labelOrOpts = "") {
     const opts = typeof labelOrOpts === "string" ? { label: labelOrOpts, setActive: true } : labelOrOpts && typeof labelOrOpts === "object" ? labelOrOpts : {};
-    const resolved = path2.resolve(String(campaignDir));
+    const resolved = path3.resolve(String(campaignDir));
     const inferredProject = this._inferCampaignProjectPath(resolved, opts.projectPath || "");
     if (inferredProject && isDir(resolved)) {
       const targetProjState = this.readProjectState(inferredProject);
@@ -39428,9 +40167,9 @@ var BuilderSuiteManager = class {
         return this.optReadRegistry(inferredProject);
       }
     }
-    fs2.mkdirSync(resolved, { recursive: true });
+    fs3.mkdirSync(resolved, { recursive: true });
     const projectKey = inferredProject ? this.projectScopeKey(inferredProject) : "";
-    const title = opts.label || path2.basename(resolved);
+    const title = opts.label || path3.basename(resolved);
     const entry = {
       dir: resolved,
       label: title,
@@ -39439,10 +40178,10 @@ var BuilderSuiteManager = class {
       updatedAt: utcNow()
     };
     if (inferredProject) {
-      const scopedFile = path2.join(this.projectDirForScope(inferredProject), "optimizer.json");
+      const scopedFile = path3.join(this.projectDirForScope(inferredProject), "optimizer.json");
       const prevScoped = readJson(scopedFile, { activeCampaignDir: "", recentCampaigns: [] });
       const prevList = (Array.isArray(prevScoped?.recentCampaigns) ? prevScoped.recentCampaigns : []).filter(
-        (c) => c && c.dir && path2.resolve(c.dir) !== resolved && isDir(c.dir)
+        (c) => c && c.dir && path3.resolve(c.dir) !== resolved && isDir(c.dir)
       );
       const updatedScoped = {
         activeCampaignDir: opts.setActive === false ? prevScoped?.activeCampaignDir || resolved : resolved,
@@ -39451,7 +40190,7 @@ var BuilderSuiteManager = class {
       writeJsonAtomic(scopedFile, updatedScoped);
     }
     const reg = this.optReadRegistry();
-    const existing = reg.recentCampaigns.filter((c) => path2.resolve(c.dir) !== resolved);
+    const existing = reg.recentCampaigns.filter((c) => path3.resolve(c.dir) !== resolved);
     const updatedGlobal = {
       activeCampaignDir: "",
       recentCampaigns: [entry, ...existing].slice(0, 16)
@@ -39467,15 +40206,15 @@ var BuilderSuiteManager = class {
   }
   optDiscoverCampaignForProject(projectScope) {
     if (!projectScope || !isDir(projectScope)) return "";
-    const root = path2.resolve(projectScope);
+    const root = path3.resolve(projectScope);
     const candidates = [
-      path2.join(root, ".dd-opt"),
-      path2.join(root, ".teamwork-rl-optimize"),
-      path2.join(root, ".builder-suite", "optimizer")
+      path3.join(root, ".dd-opt"),
+      path3.join(root, ".teamwork-rl-optimize"),
+      path3.join(root, ".builder-suite", "optimizer")
     ];
     for (const dir of candidates) {
       if (!isDir(dir)) continue;
-      if (isFile(path2.join(dir, "discovery_catalog.json")) || isFile(path2.join(dir, "research_dossier.json")) || isFile(path2.join(dir, "contract.json"))) {
+      if (isFile(path3.join(dir, "discovery_catalog.json")) || isFile(path3.join(dir, "research_dossier.json")) || isFile(path3.join(dir, "contract.json"))) {
         return dir;
       }
     }
@@ -39483,7 +40222,7 @@ var BuilderSuiteManager = class {
   }
   optResolveCampaignDir(explicitDir, projectScope = null) {
     if (explicitDir && String(explicitDir).trim()) {
-      const resolved = path2.resolve(String(explicitDir).trim());
+      const resolved = path3.resolve(String(explicitDir).trim());
       if (projectScope && String(projectScope).trim()) {
         const projState = this.readProjectState(projectScope);
         if (!this.optCampaignMatchesProject(resolved, projState)) {
@@ -39515,11 +40254,11 @@ var BuilderSuiteManager = class {
   }
   optReadThreadMessages(campaignDir) {
     if (!campaignDir) return [];
-    const raw = readJson(path2.join(campaignDir, "thread_messages.json"), []);
+    const raw = readJson(path3.join(campaignDir, "thread_messages.json"), []);
     return Array.isArray(raw) ? raw : [];
   }
   optAppendThreadMessage(campaignDir, author, text, kind = "note") {
-    const p2 = path2.join(campaignDir, "thread_messages.json");
+    const p2 = path3.join(campaignDir, "thread_messages.json");
     const list = this.optReadThreadMessages(campaignDir);
     const entry = {
       id: `msg_${crypto.randomBytes(4).toString("hex")}`,
@@ -39534,24 +40273,24 @@ var BuilderSuiteManager = class {
   }
   optCampaignMatchesProject(campaignDir, projectState) {
     if (!campaignDir || !isDir(campaignDir) || !projectState?.detected) return true;
-    const normCamp = path2.resolve(campaignDir);
-    const demoDir = path2.resolve(path2.join(this.dataDir, "demo"));
+    const normCamp = path3.resolve(campaignDir);
+    const demoDir = path3.resolve(path3.join(this.dataDir, "demo"));
     const isDemoCamp = normCamp.toLowerCase().startsWith(demoDir.toLowerCase());
     if (projectState.sourceType === "demo") return isDemoCamp;
     if (isDemoCamp) return false;
-    const contract = readJson(path2.join(campaignDir, "contract.json"), null);
-    const discovery = readJson(path2.join(campaignDir, "discovery_catalog.json"), null);
-    const dossier = readJson(path2.join(campaignDir, "research_dossier.json"), null);
+    const contract = readJson(path3.join(campaignDir, "contract.json"), null);
+    const discovery = readJson(path3.join(campaignDir, "discovery_catalog.json"), null);
+    const dossier = readJson(path3.join(campaignDir, "research_dossier.json"), null);
     const campRoot = contract?.repo_root || discovery?.repo_root || discovery?.project_path || "";
-    if (campRoot && projectState.localPath && path2.resolve(campRoot).toLowerCase() !== path2.resolve(projectState.localPath).toLowerCase()) {
+    if (campRoot && projectState.localPath && path3.resolve(campRoot).toLowerCase() !== path3.resolve(projectState.localPath).toLowerCase()) {
       return false;
     }
-    const normData = path2.resolve(this.dataDir);
+    const normData = path3.resolve(this.dataDir);
     if (projectState.localPath && !normCamp.toLowerCase().startsWith(normData.toLowerCase())) {
       const markerMatch = normCamp.match(/^(.*?)[\\/]\.(?:dd-opt|duodiscover|teamwork-rl-optimize|builder-suite)(?:[\\/]|$)/i);
       if (markerMatch && markerMatch[1]) {
-        const owningRoot = path2.resolve(markerMatch[1]);
-        if (owningRoot.toLowerCase() !== path2.resolve(projectState.localPath).toLowerCase()) {
+        const owningRoot = path3.resolve(markerMatch[1]);
+        if (owningRoot.toLowerCase() !== path3.resolve(projectState.localPath).toLowerCase()) {
           return false;
         }
       }
@@ -39562,6 +40301,57 @@ var BuilderSuiteManager = class {
       return false;
     }
     return true;
+  }
+  _optCampaignRecordedAt(campaignDir, stateObj = null) {
+    const candidates = [
+      stateObj?.research_dossier?.recorded_at,
+      stateObj?.research_dossier?.updated_at,
+      stateObj?.discovery?.recorded_at,
+      stateObj?.discovery?.created_at,
+      stateObj?.goals?.created_at,
+      stateObj?.contract?.created_at
+    ].filter(Boolean);
+    let bestMs = 0;
+    let bestIso = "";
+    for (const ts of candidates) {
+      const ms = Date.parse(String(ts));
+      if (!Number.isNaN(ms) && ms > bestMs) {
+        bestMs = ms;
+        bestIso = String(ts);
+      }
+    }
+    if (!bestIso && campaignDir && isDir(campaignDir)) {
+      for (const fname of ["discovery_catalog.json", "research_dossier.json", "goals.json", "contract.json"]) {
+        const fp = path3.join(campaignDir, fname);
+        if (isFile(fp)) {
+          try {
+            const mt = fs3.statSync(fp).mtimeMs;
+            if (mt > bestMs) {
+              bestMs = mt;
+              bestIso = new Date(mt).toISOString();
+            }
+          } catch {
+          }
+        }
+      }
+    }
+    return bestIso || stateObj?.updated_at || "";
+  }
+  optExportPdf({ projectScope = null, campaignDir = "", outputPath = "", openAfterExport = true } = {}) {
+    const payload = this.buildUnifiedPayload({
+      projectScope,
+      optOpts: { campaignDir: campaignDir || void 0 }
+    });
+    if (!payload.optimizer?.has_campaign) {
+      throw new Error("No optimization assessment found to export yet.");
+    }
+    return exportOptimizerReportPdf({
+      project: payload.project,
+      workflow: payload.workflow,
+      optimizer: payload.optimizer,
+      outputPath,
+      openAfterExport
+    });
   }
   optBuildState(explicitDir = "", projectScope = null) {
     const projState = this.readProjectState(projectScope);
@@ -39614,37 +40404,46 @@ var BuilderSuiteManager = class {
     }
     try {
       const py = resolvePythonCommand();
-      const out = execFileSync2(py.bin, [...py.prefix, this.optPmServerPy, "--campaign-dir", campaignDir, "--dump-state"], {
+      const out = execFileSync3(py.bin, [...py.prefix, this.optPmServerPy, "--campaign-dir", campaignDir, "--dump-state"], {
         encoding: "utf8",
         env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1" },
         maxBuffer: 8 * 1024 * 1024,
         timeout: 12e3
       });
       const state = JSON.parse(out);
+      const recordedAt = this._optCampaignRecordedAt(campaignDir, state);
       return {
         ...state,
         has_campaign: true,
+        campaign_label: path3.basename(campaignDir),
+        assessment_recorded_at: recordedAt,
         thread_messages: this.optReadThreadMessages(campaignDir),
         recent_campaigns: reg.recentCampaigns
       };
     } catch (err) {
-      const discovery = readJson(path2.join(campaignDir, "discovery_catalog.json"), { items: [], options: [] });
+      const discovery = readJson(path3.join(campaignDir, "discovery_catalog.json"), { items: [], options: [] });
+      const dossier = readJson(path3.join(campaignDir, "research_dossier.json"), null);
+      const goals = readJson(path3.join(campaignDir, "goals.json"), null);
+      const contract = readJson(path3.join(campaignDir, "contract.json"), null);
+      const recordedAt = this._optCampaignRecordedAt(campaignDir, { research_dossier: dossier, discovery, goals, contract });
       return {
         updated_at: utcNow(),
         campaign_dir: campaignDir,
+        campaign_label: path3.basename(campaignDir),
+        assessment_recorded_at: recordedAt,
         has_campaign: true,
         platform: discovery?.platform || this.readProjectState(projectScope).platform || "core",
         required_model: REQUIRED_OPTIMIZER_MODEL,
         workflow_stage: "select_scope",
         has_baselines_and_roi: false,
         discovery,
-        research_dossier: readJson(path2.join(campaignDir, "research_dossier.json"), null),
-        benchmark_scope: readJson(path2.join(campaignDir, "benchmark_scope.json"), null),
-        baseline_progress: readJson(path2.join(campaignDir, "baseline_progress.json"), null),
-        selection: readJson(path2.join(campaignDir, "user_selection.json"), null),
-        contract: readJson(path2.join(campaignDir, "contract.json"), null),
-        baseline_manifest: readJson(path2.join(campaignDir, "baseline_manifest.json"), null),
-        goals: readJson(path2.join(campaignDir, "goals.json"), null),
+        research_dossier: dossier,
+        benchmark_scope: readJson(path3.join(campaignDir, "benchmark_scope.json"), null),
+        baseline_progress: readJson(path3.join(campaignDir, "baseline_progress.json"), null),
+        selection: readJson(path3.join(campaignDir, "user_selection.json"), null),
+        contract,
+        baseline_manifest: readJson(path3.join(campaignDir, "baseline_manifest.json"), null),
+        goals,
         projects: discovery?.items || [],
         yardsticks: [],
         trajectory: [],
@@ -39665,7 +40464,7 @@ var BuilderSuiteManager = class {
   // ==========================================================================
   ecReadRegistry(projectScope = null) {
     if (projectScope && String(projectScope).trim()) {
-      const scoped = readJson(path2.join(this.projectDirForScope(projectScope), "error-checker.json"), null);
+      const scoped = readJson(path3.join(this.projectDirForScope(projectScope), "error-checker.json"), null);
       if (scoped) {
         return {
           activeTargetId: scoped.activeTargetId || null,
@@ -39688,7 +40487,7 @@ var BuilderSuiteManager = class {
     });
     const scope = projectScope || target.project || "";
     if (scope && String(scope).trim()) {
-      const scopedFile = path2.join(this.projectDirForScope(scope), "error-checker.json");
+      const scopedFile = path3.join(this.projectDirForScope(scope), "error-checker.json");
       const prevScoped = readJson(scopedFile, { activeTargetId: null, targets: [] });
       const prevTargets = (Array.isArray(prevScoped?.targets) ? prevScoped.targets : []).filter((t) => t.id !== target.id);
       writeJsonAtomic(scopedFile, {
@@ -39700,24 +40499,24 @@ var BuilderSuiteManager = class {
   ecDiscoverSessionsForProject(projectRoot) {
     const out = [];
     if (!projectRoot || !isDir(projectRoot)) return out;
-    const qaDir = path2.join(projectRoot, this.engines.ecProject.QA_DIR);
+    const qaDir = path3.join(projectRoot, this.engines.ecProject.QA_DIR);
     if (!isDir(qaDir)) return out;
-    const profile = readJson(path2.join(qaDir, "profile.json"), null);
-    const appName = profile?.app || path2.basename(projectRoot);
-    const hasActiveMarker = isFile(path2.join(qaDir, ".active-run"));
-    const runsDir = path2.join(qaDir, "runs");
+    const profile = readJson(path3.join(qaDir, "profile.json"), null);
+    const appName = profile?.app || path3.basename(projectRoot);
+    const hasActiveMarker = isFile(path3.join(qaDir, ".active-run"));
+    const runsDir = path3.join(qaDir, "runs");
     if (isDir(runsDir)) {
-      for (const ent of fs2.readdirSync(runsDir, { withFileTypes: true })) {
+      for (const ent of fs3.readdirSync(runsDir, { withFileTypes: true })) {
         if (!ent.isDirectory()) continue;
-        const abs = path2.join(runsDir, ent.name);
-        const isSession = isFile(path2.join(abs, "session.json")) || fs2.readdirSync(abs, { withFileTypes: true }).some(
-          (c) => c.isDirectory() && isFile(path2.join(abs, c.name, "ledger.jsonl"))
+        const abs = path3.join(runsDir, ent.name);
+        const isSession = isFile(path3.join(abs, "session.json")) || fs3.readdirSync(abs, { withFileTypes: true }).some(
+          (c) => c.isDirectory() && isFile(path3.join(abs, c.name, "ledger.jsonl"))
         );
-        const isSingle = isFile(path2.join(abs, "ledger.jsonl"));
+        const isSingle = isFile(path3.join(abs, "ledger.jsonl"));
         if (!isSession && !isSingle) continue;
         let mtime = 0;
         try {
-          mtime = fs2.statSync(abs).mtimeMs;
+          mtime = fs3.statSync(abs).mtimeMs;
         } catch {
           mtime = 0;
         }
@@ -39726,7 +40525,7 @@ var BuilderSuiteManager = class {
           label: `${appName} \xB7 ${ent.name}`,
           isDemo: abs.startsWith(this.ecDemoRoot),
           mode: isSession ? "session" : "single",
-          project: path2.resolve(projectRoot),
+          project: path3.resolve(projectRoot),
           session: isSession ? abs : null,
           run: isSingle ? abs : null,
           against: null,
@@ -39740,7 +40539,7 @@ var BuilderSuiteManager = class {
   ecListSessions({ rootPaths = [], projectScope = null } = {}) {
     const seen = /* @__PURE__ */ new Map();
     const cleanScope = projectScope && String(projectScope).trim() ? String(projectScope).trim() : "";
-    const resolvedScopeDir = cleanScope && isDir(cleanScope) ? path2.resolve(cleanScope) : "";
+    const resolvedScopeDir = cleanScope && isDir(cleanScope) ? path3.resolve(cleanScope) : "";
     const isDemoScope = Boolean(resolvedScopeDir && resolvedScopeDir.startsWith(this.ecDemoRoot));
     if (resolvedScopeDir) {
       for (const s of this.ecDiscoverSessionsForProject(resolvedScopeDir)) {
@@ -39749,7 +40548,7 @@ var BuilderSuiteManager = class {
       const scopedReg = this.ecReadRegistry(resolvedScopeDir);
       for (const t of scopedReg.targets) {
         if (!t?.id || seen.has(t.id)) continue;
-        if (t.project && path2.resolve(t.project) === resolvedScopeDir && isDir(t.project) && (t.session && isDir(t.session) || t.run && isDir(t.run))) {
+        if (t.project && path3.resolve(t.project) === resolvedScopeDir && isDir(t.project) && (t.session && isDir(t.session) || t.run && isDir(t.run))) {
           seen.set(t.id, t);
         }
       }
@@ -39791,20 +40590,20 @@ var BuilderSuiteManager = class {
   ecResolveTarget(opts = {}, rootPaths = [], projectScope = null) {
     const effScope = opts.project || projectScope || null;
     if (opts.project && (opts.session || opts.run)) {
-      const proj = path2.resolve(opts.project);
-      const sess = opts.session ? path2.resolve(opts.session) : null;
-      const run = opts.run ? path2.resolve(opts.run) : null;
-      const profile = readJson(path2.join(proj, this.engines.ecProject.QA_DIR, "profile.json"), null);
+      const proj = path3.resolve(opts.project);
+      const sess = opts.session ? path3.resolve(opts.session) : null;
+      const run = opts.run ? path3.resolve(opts.run) : null;
+      const profile = readJson(path3.join(proj, this.engines.ecProject.QA_DIR, "profile.json"), null);
       const target = {
         id: sha16(`${sess ? "session" : "run"}|${sess || run}`),
-        label: `${profile?.app || path2.basename(proj)} \xB7 ${path2.basename(sess || run)}`,
+        label: `${profile?.app || path3.basename(proj)} \xB7 ${path3.basename(sess || run)}`,
         isDemo: proj.startsWith(this.ecDemoRoot),
         mode: sess ? "session" : "single",
         project: proj,
         session: sess,
         run,
-        against: opts.against ? path2.resolve(opts.against) : null,
-        hasActiveMarker: isFile(path2.join(proj, this.engines.ecProject.QA_DIR, ".active-run"))
+        against: opts.against ? path3.resolve(opts.against) : null,
+        hasActiveMarker: isFile(path3.join(proj, this.engines.ecProject.QA_DIR, ".active-run"))
       };
       this.ecRememberTarget(target, proj);
       return { target, sessions: this.ecListSessions({ rootPaths, projectScope: proj }) };
@@ -39923,9 +40722,9 @@ var BuilderSuiteManager = class {
     const causeSegments = (cause) => String(cause || "").replace(/^CAUSE[-_]/i, "").toLowerCase().split(/[-_]+/).filter(Boolean);
     const roundDirs = [];
     if (target.session && isDir(target.session)) {
-      const entries = fs2.readdirSync(target.session, { withFileTypes: true }).filter((d2) => d2.isDirectory() && /^round-\d+$/.test(d2.name)).sort((a, b) => Number(a.name.slice(6)) - Number(b.name.slice(6)));
+      const entries = fs3.readdirSync(target.session, { withFileTypes: true }).filter((d2) => d2.isDirectory() && /^round-\d+$/.test(d2.name)).sort((a, b) => Number(a.name.slice(6)) - Number(b.name.slice(6)));
       for (const d2 of entries) {
-        roundDirs.push({ round: Number(d2.name.slice(6)), dir: path2.join(target.session, d2.name) });
+        roundDirs.push({ round: Number(d2.name.slice(6)), dir: path3.join(target.session, d2.name) });
       }
     } else if (target.run && isDir(target.run)) {
       roundDirs.push({ round: 0, dir: target.run });
@@ -40002,15 +40801,15 @@ var BuilderSuiteManager = class {
       });
     }
     for (const rd of roundDirs) {
-      const revPath = path2.join(rd.dir, "review.html");
+      const revPath = path3.join(rd.dir, "review.html");
       if (isFile(revPath)) latestReviewHtml = revPath;
-      const patchesDir = path2.join(rd.dir, "patches");
+      const patchesDir = path3.join(rd.dir, "patches");
       if (isDir(patchesDir)) {
         latestPatchesDir = patchesDir;
         try {
-          const pfiles = fs2.readdirSync(patchesDir).filter((f2) => f2.endsWith(".patch")).sort();
+          const pfiles = fs3.readdirSync(patchesDir).filter((f2) => f2.endsWith(".patch")).sort();
           for (const pf of pfiles) {
-            const full = path2.join(patchesDir, pf);
+            const full = path3.join(patchesDir, pf);
             if (/^ALL[-_]/i.test(pf)) {
               latestCombinedPatch = full;
             }
@@ -40019,11 +40818,11 @@ var BuilderSuiteManager = class {
         } catch {
         }
       }
-      const ledgerFile = path2.join(rd.dir, "ledger.jsonl");
+      const ledgerFile = path3.join(rd.dir, "ledger.jsonl");
       if (!isFile(ledgerFile)) continue;
       let lines = [];
       try {
-        lines = fs2.readFileSync(ledgerFile, "utf8").split("\n").filter((l) => l.trim());
+        lines = fs3.readFileSync(ledgerFile, "utf8").split("\n").filter((l) => l.trim());
       } catch {
         continue;
       }
@@ -40060,13 +40859,13 @@ var BuilderSuiteManager = class {
           if (accepted) {
             const prev = fixedMap.get(cause) || {};
             const meta3 = metaByCause.get(cause);
-            const patchPath = data.patch ? path2.resolve(rd.dir, String(data.patch)) : prev.patchPath || "";
+            const patchPath = data.patch ? path3.resolve(rd.dir, String(data.patch)) : prev.patchPath || "";
             if (patchPath && isFile(patchPath)) latestFallbackPatch = patchPath;
             fixedMap.set(cause, {
               cause,
               humanTitle: meta3?.title || prev.humanTitle || humanizeCause(cause),
               summary: data.summary || data.note || data.reason || prev.summary || "",
-              patchFile: data.patch ? path2.basename(String(data.patch)) : prev.patchFile || "",
+              patchFile: data.patch ? path3.basename(String(data.patch)) : prev.patchFile || "",
               patchPath,
               attempt: data.attempt || prev.attempt || 1,
               round: rd.round,
@@ -40120,7 +40919,7 @@ var BuilderSuiteManager = class {
     }
     if (latestPatchesDir && isDir(latestPatchesDir)) {
       try {
-        const files = fs2.readdirSync(latestPatchesDir).filter((f2) => /^CAUSE-.*\.patch$/i.test(f2)).sort();
+        const files = fs3.readdirSync(latestPatchesDir).filter((f2) => /^CAUSE-.*\.patch$/i.test(f2)).sort();
         for (const f2 of files) {
           const cause = f2.replace(/-a\d+\.patch$/i, "").replace(/\.patch$/i, "");
           if (!fixedMap.has(cause)) {
@@ -40129,7 +40928,7 @@ var BuilderSuiteManager = class {
               humanTitle: humanizeCause(cause),
               summary: `Audited patch exported in ${f2}`,
               patchFile: f2,
-              patchPath: path2.join(latestPatchesDir, f2),
+              patchPath: path3.join(latestPatchesDir, f2),
               attempt: 1,
               round: roundDirs.length ? roundDirs[roundDirs.length - 1].round : 0,
               blindAccepted: true,
@@ -40141,7 +40940,7 @@ var BuilderSuiteManager = class {
             const ex = fixedMap.get(cause);
             if (!ex.patchFile) {
               ex.patchFile = f2;
-              ex.patchPath = path2.join(latestPatchesDir, f2);
+              ex.patchPath = path3.join(latestPatchesDir, f2);
             }
           }
         }
@@ -40557,11 +41356,11 @@ var BuilderSuiteManager = class {
     if (preview || isText) {
       const readLen = Math.min(totalBytes, MAX_TEXT_PREVIEW_BYTES);
       const buf2 = Buffer.alloc(readLen);
-      const fd2 = fs2.openSync(entry.absPath, "r");
+      const fd2 = fs3.openSync(entry.absPath, "r");
       try {
-        fs2.readSync(fd2, buf2, 0, readLen, 0);
+        fs3.readSync(fd2, buf2, 0, readLen, 0);
       } finally {
-        fs2.closeSync(fd2);
+        fs3.closeSync(fd2);
       }
       return {
         token,
@@ -40576,7 +41375,7 @@ var BuilderSuiteManager = class {
       if (totalBytes > MAX_SCREENSHOT_BYTES) {
         throw new Error("Image exceeds 8 MiB MCP App payload limit.");
       }
-      const b64 = fs2.readFileSync(entry.absPath).toString("base64");
+      const b64 = fs3.readFileSync(entry.absPath).toString("base64");
       return {
         token,
         kind: "image",
@@ -40588,11 +41387,11 @@ var BuilderSuiteManager = class {
     const start = Math.max(0, Math.min(offset, totalBytes));
     const len = Math.max(0, Math.min(chunkBytes, totalBytes - start));
     const buf = Buffer.alloc(len);
-    const fd = fs2.openSync(entry.absPath, "r");
+    const fd = fs3.openSync(entry.absPath, "r");
     try {
-      fs2.readSync(fd, buf, 0, len, start);
+      fs3.readSync(fd, buf, 0, len, start);
     } finally {
-      fs2.closeSync(fd);
+      fs3.closeSync(fd);
     }
     return {
       token,
@@ -40610,12 +41409,12 @@ var BuilderSuiteManager = class {
   // ==========================================================================
   seedFullSuiteDemo() {
     this.clearActivity();
-    const sampleDir = path2.join(this.dataDir, "demo", "fb-shots");
-    const beforeShot = path2.join(sampleDir, "before_toolbar.png");
-    const afterShot = path2.join(sampleDir, "after_r2_toolbar.png");
+    const sampleDir = path3.join(this.dataDir, "demo", "fb-shots");
+    const beforeShot = path3.join(sampleDir, "before_toolbar.png");
+    const afterShot = path3.join(sampleDir, "after_r2_toolbar.png");
     makeDemoMockupPng(beforeShot, false);
     makeDemoMockupPng(afterShot, true);
-    const fbPath = path2.join(this.fbContractsDir, "kestrel-studio-demo.json");
+    const fbPath = path3.join(this.fbContractsDir, "kestrel-studio-demo.json");
     const fb = this.engines.fbLedger;
     fb.initLedger(fbPath, {
       title: "Kestrel Studio \u2014 Timeline Toolbar & Export Polish",
@@ -40729,14 +41528,14 @@ var BuilderSuiteManager = class {
       evidence: "Exercised Cmd+K search and timeline scrub interactively; identical responsiveness to baseline."
     });
     this.fbUpsertContract(fbPath, { id: "kestrel-studio-demo", setActive: true, projectScope: this.ecDemoRoot });
-    const optDemoDir = path2.join(this.dataDir, "demo", "kestrel-studio-opt");
-    if (isDir(optDemoDir)) fs2.rmSync(optDemoDir, { recursive: true, force: true });
-    fs2.mkdirSync(optDemoDir, { recursive: true });
-    const dummyRepo = path2.join(this.dataDir, "demo", "kestrel-studio-repo");
-    fs2.mkdirSync(path2.join(dummyRepo, "Sources", "Engine"), { recursive: true });
-    fs2.writeFileSync(path2.join(dummyRepo, "Sources", "Engine", "RenderLoop.swift"), "// baseline\n", "utf8");
+    const optDemoDir = path3.join(this.dataDir, "demo", "kestrel-studio-opt");
+    if (isDir(optDemoDir)) fs3.rmSync(optDemoDir, { recursive: true, force: true });
+    fs3.mkdirSync(optDemoDir, { recursive: true });
+    const dummyRepo = path3.join(this.dataDir, "demo", "kestrel-studio-repo");
+    fs3.mkdirSync(path3.join(dummyRepo, "Sources", "Engine"), { recursive: true });
+    fs3.writeFileSync(path3.join(dummyRepo, "Sources", "Engine", "RenderLoop.swift"), "// baseline\n", "utf8");
     const py = resolvePythonCommand();
-    const runDd = (args) => execFileSync2(py.bin, [...py.prefix, this.optDdCampaignPy, ...args], {
+    const runDd = (args) => execFileSync3(py.bin, [...py.prefix, this.optDdCampaignPy, ...args], {
       encoding: "utf8",
       env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1" }
     });
@@ -41177,8 +41976,8 @@ var BuilderSuiteManager = class {
       this.optSetActiveCampaign(optDemoDir, { label: "Kestrel Studio (Demo)", projectPath: this.ecDemoRoot, setActive: true });
     } catch {
     }
-    if (isDir(this.ecDemoRoot)) fs2.rmSync(this.ecDemoRoot, { recursive: true, force: true });
-    fs2.mkdirSync(this.ecDemoRoot, { recursive: true });
+    if (isDir(this.ecDemoRoot)) fs3.rmSync(this.ecDemoRoot, { recursive: true, force: true });
+    fs3.mkdirSync(this.ecDemoRoot, { recursive: true });
     const ecDemo = this.engines.ecDemo.createDemoSession(this.ecDemoRoot, { includeRound1: true });
     this.ecRememberTarget({
       id: sha16(`session|${ecDemo.sessionDir}`),
@@ -41265,7 +42064,25 @@ var BuilderSuiteManager = class {
       validRoots,
       resolvedScope
     );
-    if (activity?.active && activity.tool === "optimizer" && activity.kind === "launching" && optimizer?.has_campaign) {
+    if (optimizer?.has_campaign && project.sourceType !== "demo") {
+      const campTs = Date.parse(optimizer.assessment_recorded_at || "");
+      const wfTs = Date.parse(workflow.confirmedAt || "");
+      const actIsFreshOpt = Boolean(
+        activity?.active && activity.tool === "optimizer" && (activity.kind === "launching" || activity.kind === "discovering")
+      );
+      const actTs = actIsFreshOpt ? Date.parse(activity.startedAt || "") : NaN;
+      const olderThanFreshActivity = actIsFreshOpt && (Number.isNaN(campTs) || !Number.isNaN(actTs) && campTs < actTs - 5e3);
+      const olderThanConfirmedWorkflow = workflow.confirmed && workflow.tools.optimizer && workflow.assessmentDecision !== "reuse" && !Number.isNaN(wfTs) && (Number.isNaN(campTs) || campTs < wfTs - 15e3);
+      const olderThanHalfHourUnacked = workflow.assessmentDecision !== "reuse" && !Number.isNaN(campTs) && Date.now() - campTs > 30 * 60 * 1e3 && !(optimizer.wins && optimizer.wins.length > 0);
+      optimizer.fresh_assessment_running = Boolean(olderThanFreshActivity);
+      optimizer.is_previous_assessment = Boolean(
+        workflow.assessmentDecision !== "reuse" && (olderThanFreshActivity || olderThanConfirmedWorkflow || olderThanHalfHourUnacked)
+      );
+    } else if (optimizer) {
+      optimizer.fresh_assessment_running = false;
+      optimizer.is_previous_assessment = false;
+    }
+    if (activity?.active && activity.tool === "optimizer" && activity.kind === "launching" && optimizer?.has_campaign && !optimizer.is_previous_assessment) {
       activity = null;
     }
     if (activity?.active && activity.tool === "feature-builder" && activity.kind === "launching" && featureBuilder?.hasContract) {
@@ -41321,29 +42138,29 @@ var BuilderSuiteManager = class {
 
 // src/server.mjs
 var __filename = fileURLToPath(import.meta.url);
-var __dirname = path3.dirname(__filename);
+var __dirname = path4.dirname(__filename);
 var APP_URI = "ui://builder-suite/app.html";
 var MAX_TRAJECTORY_BYTES = 860 * 1024;
 function parseCliArgs(argv) {
-  let pluginRoot = process.env.BUILDER_SUITE_PLUGIN_ROOT || path3.resolve(__dirname, "..", "..");
+  let pluginRoot = process.env.BUILDER_SUITE_PLUGIN_ROOT || path4.resolve(__dirname, "..", "..");
   let dataDir = process.env.BUILDER_SUITE_DATA_DIR || "";
   for (let i = 0; i < argv.length; i++) {
     const tok = argv[i];
     if (tok === "--plugin-root" && argv[i + 1]) {
-      pluginRoot = path3.resolve(argv[++i]);
+      pluginRoot = path4.resolve(argv[++i]);
     } else if (tok.startsWith("--plugin-root=")) {
-      pluginRoot = path3.resolve(tok.slice("--plugin-root=".length));
+      pluginRoot = path4.resolve(tok.slice("--plugin-root=".length));
     } else if (tok === "--data-dir" && argv[i + 1]) {
-      dataDir = path3.resolve(argv[++i]);
+      dataDir = path4.resolve(argv[++i]);
     } else if (tok.startsWith("--data-dir=")) {
-      dataDir = path3.resolve(tok.slice("--data-dir=".length));
+      dataDir = path4.resolve(tok.slice("--data-dir=".length));
     }
   }
   if (!dataDir) {
-    dataDir = path3.join(pluginRoot, ".mcp-data");
+    dataDir = path4.join(pluginRoot, ".mcp-data");
   }
-  const appHtmlPath = process.env.BUILDER_SUITE_APP_HTML || path3.join(pluginRoot, "mcp-app", "dist", "app.html");
-  return { pluginRoot: path3.resolve(pluginRoot), dataDir: path3.resolve(dataDir), appHtmlPath };
+  const appHtmlPath = process.env.BUILDER_SUITE_APP_HTML || path4.join(pluginRoot, "mcp-app", "dist", "app.html");
+  return { pluginRoot: path4.resolve(pluginRoot), dataDir: path4.resolve(dataDir), appHtmlPath };
 }
 async function listAttachedRoots(mcpServer) {
   try {
@@ -41401,7 +42218,7 @@ function errorResult(err) {
     content: [{ type: "text", text: `Error: ${err instanceof Error ? err.message : String(err)}` }]
   };
 }
-function slugify3(str) {
+function slugify4(str) {
   return String(str || "contract").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 36) || "contract";
 }
 async function main() {
@@ -41425,7 +42242,7 @@ async function main() {
       _meta: { ui: { prefersBorder: false } }
     },
     async () => {
-      const html = fs3.existsSync(cfg.appHtmlPath) ? fs3.readFileSync(cfg.appHtmlPath, "utf8") : `<!doctype html><html><body><p>Build missing: run <code>npm run build</code> in <code>mcp-app/</code>.</p></body></html>`;
+      const html = fs4.existsSync(cfg.appHtmlPath) ? fs4.readFileSync(cfg.appHtmlPath, "utf8") : `<!doctype html><html><body><p>Build missing: run <code>npm run build</code> in <code>mcp-app/</code>.</p></body></html>`;
       return {
         contents: [
           {
@@ -41500,7 +42317,7 @@ async function main() {
         const isToolScreen = screen === "feature-builder" || screen === "optimizer" || screen === "error-checker";
         const priorSessionScope = !resolvedFolder && !githubUrl && !attachedRoots.length ? resolveEffectiveScope(extra, "", []) : "";
         const detectedProject = await manager.detectProject({
-          folderPath: resolvedFolder || (priorSessionScope && fs3.existsSync(priorSessionScope) ? priorSessionScope : ""),
+          folderPath: resolvedFolder || (priorSessionScope && fs4.existsSync(priorSessionScope) ? priorSessionScope : ""),
           githubUrl: githubUrl || (!resolvedFolder && priorSessionScope && priorSessionScope.startsWith("http") ? priorSessionScope : ""),
           attachedRoots,
           preserveConfirmed: true,
@@ -41640,6 +42457,7 @@ async function main() {
         branchStrategy: external_exports.enum(["new", "current", "existing"]).optional(),
         targetBranch: external_exports.string().optional(),
         orchestrationMode: external_exports.enum(["swarm-teamwork", "swarm", "teamwork", "single"]).optional(),
+        assessmentDecision: external_exports.enum(["fresh", "reuse"]).optional(),
         projectPath: external_exports.string().optional()
       },
       _meta: { ui: { visibility: ["model", "app"] } }
@@ -41864,8 +42682,8 @@ async function main() {
       try {
         const attachedRoots = await listAttachedRoots(server);
         const projectScope = resolveEffectiveScope(extra, projectPath || "", attachedRoots);
-        const id = `${slugify3(title)}-${crypto2.randomBytes(2).toString("hex")}`;
-        const filePath = contractPath?.trim() ? path3.resolve(contractPath.trim()) : path3.join(manager.fbContractsDir, `${id}.json`);
+        const id = `${slugify4(title)}-${crypto2.randomBytes(2).toString("hex")}`;
+        const filePath = contractPath?.trim() ? path4.resolve(contractPath.trim()) : path4.join(manager.fbContractsDir, `${id}.json`);
         engines.fbLedger.initLedger(filePath, { title, target });
         const entry = manager.fbUpsertContract(filePath, { id, setActive: true, projectScope });
         const payload = boundPayloadForTrajectory(
@@ -42193,9 +43011,9 @@ async function main() {
         );
         const fb = payload.featureBuilder;
         if (markdownPath?.trim()) {
-          const resolvedMd = path3.resolve(markdownPath.trim());
-          fs3.mkdirSync(path3.dirname(resolvedMd), { recursive: true });
-          fs3.writeFileSync(resolvedMd, fb.markdown, "utf8");
+          const resolvedMd = path4.resolve(markdownPath.trim());
+          fs4.mkdirSync(path4.dirname(resolvedMd), { recursive: true });
+          fs4.writeFileSync(resolvedMd, fb.markdown, "utf8");
         }
         const ev = fb.evaluation;
         const lines = [
@@ -42283,9 +43101,9 @@ async function main() {
         const projectScope = resolveEffectiveScope(extra, projectPath || "", attachedRoots);
         const resolved = manager.optResolveCampaignDir(campaignDir, projectScope);
         if (!resolved) throw new Error("No active Optimizer campaign directory.");
-        const goalsPath = path3.join(resolved, "goals.json");
-        if (!fs3.existsSync(goalsPath)) throw new Error("No goals.json recorded yet.");
-        const goals = JSON.parse(fs3.readFileSync(goalsPath, "utf8"));
+        const goalsPath = path4.join(resolved, "goals.json");
+        if (!fs4.existsSync(goalsPath)) throw new Error("No goals.json recorded yet.");
+        const goals = JSON.parse(fs4.readFileSync(goalsPath, "utf8"));
         if (choice === "custom") {
           if (custom_target === void 0 || Number.isNaN(custom_target)) {
             throw new Error("custom_target is required for custom goal.");
@@ -42303,8 +43121,8 @@ async function main() {
         }
         goals.selected_goal = choice;
         goals.selected_at = utcNow();
-        fs3.writeFileSync(goalsPath, JSON.stringify(goals, null, 2) + "\n", "utf8");
-        fs3.writeFileSync(path3.join(resolved, "goal_selected.flag"), `${choice}
+        fs4.writeFileSync(goalsPath, JSON.stringify(goals, null, 2) + "\n", "utf8");
+        fs4.writeFileSync(path4.join(resolved, "goal_selected.flag"), `${choice}
 `, "utf8");
         const payload = boundPayloadForTrajectory(
           manager.buildUnifiedPayload({
@@ -42342,8 +43160,8 @@ async function main() {
         const projectScope = resolveEffectiveScope(extra, projectPath || "", attachedRoots);
         const resolved = manager.optResolveCampaignDir(campaignDir, projectScope);
         if (!resolved) throw new Error("No active Optimizer campaign directory.");
-        const memPath = path3.join(resolved, "MEMORY.md");
-        const existing = fs3.existsSync(memPath) ? fs3.readFileSync(memPath, "utf8") : "# MEMORY\n\n## User Steering Notes\n";
+        const memPath = path4.join(resolved, "MEMORY.md");
+        const existing = fs4.existsSync(memPath) ? fs4.readFileSync(memPath, "utf8") : "# MEMORY\n\n## User Steering Notes\n";
         const line = `- [${utcNow()}] (${author}) ${note.trim()}
 `;
         const next = existing.includes("## User Steering Notes") ? `${existing.trimEnd()}
@@ -42351,7 +43169,7 @@ ${line}` : `${existing.trimEnd()}
 
 ## User Steering Notes
 ${line}`;
-        fs3.writeFileSync(memPath, next, "utf8");
+        fs4.writeFileSync(memPath, next, "utf8");
         manager.optAppendThreadMessage(resolved, author, note.trim(), "steering");
         const payload = boundPayloadForTrajectory(
           manager.buildUnifiedPayload({
@@ -42430,10 +43248,10 @@ ${line}`;
           optimize_everything: args.optimize_everything,
           selected_projects: args.selected_projects
         };
-        fs3.writeFileSync(path3.join(resolved, "benchmark_scope.json"), JSON.stringify(scopeRecord, null, 2) + "\n", "utf8");
+        fs4.writeFileSync(path4.join(resolved, "benchmark_scope.json"), JSON.stringify(scopeRecord, null, 2) + "\n", "utf8");
         const initStatuses = Object.fromEntries(args.selected_projects.map((p2) => [p2.id, "pending"]));
-        fs3.writeFileSync(
-          path3.join(resolved, "baseline_progress.json"),
+        fs4.writeFileSync(
+          path4.join(resolved, "baseline_progress.json"),
           JSON.stringify(
             {
               status: "starting",
@@ -42450,7 +43268,7 @@ ${line}`;
           ) + "\n",
           "utf8"
         );
-        fs3.writeFileSync(path3.join(resolved, "benchmark_scope_ready.flag"), utcNow() + "\n", "utf8");
+        fs4.writeFileSync(path4.join(resolved, "benchmark_scope_ready.flag"), utcNow() + "\n", "utf8");
         manager.optAppendThreadMessage(
           resolved,
           "user",
@@ -42467,6 +43285,98 @@ ${line}`;
         return {
           content: [{ type: "text", text: `Saved benchmark_scope.json (${args.selected_projects.length} targets).` }],
           structuredContent: payload
+        };
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+  server.registerTool(
+    "opt_set_assessment_choice",
+    {
+      title: "Optimizer: Choose Fresh Assessment vs. Reuse Previous Optimizations",
+      description: "Records whether the user wants to reuse an existing previous Optimizer assessment or start a fresh assessment.",
+      inputSchema: {
+        decision: external_exports.enum(["reuse", "fresh"]),
+        projectPath: external_exports.string().optional(),
+        campaignDir: external_exports.string().optional()
+      },
+      _meta: { ui: { visibility: ["model", "app"] } }
+    },
+    async ({ decision, projectPath, campaignDir }, extra) => {
+      try {
+        const attachedRoots = await listAttachedRoots(server);
+        const projectScope = resolveEffectiveScope(extra, projectPath || "", attachedRoots);
+        manager.saveWorkflowState({ assessmentDecision: decision }, projectScope || null);
+        if (decision === "reuse") {
+          const curAct = manager.readActivity(projectScope || null);
+          if (curAct?.active && curAct.tool === "optimizer" && (curAct.kind === "launching" || curAct.kind === "discovering")) {
+            manager.clearActivity(projectScope || null);
+          }
+        } else {
+          const proj = manager.readProjectState(projectScope || null);
+          manager.writeActivity({
+            tool: "optimizer",
+            kind: "discovering",
+            title: `Starting fresh optimization assessment on ${proj.projectName || "project"}\u2026`,
+            step: "Initializing fresh Phase 00A codebase survey & Phase 00B external research\u2026",
+            percent: 12,
+            projectPath: projectScope || proj.localPath || void 0
+          });
+        }
+        const payload = boundPayloadForTrajectory(
+          manager.buildUnifiedPayload({
+            attachedRoots,
+            projectScope,
+            focusScreen: "optimizer",
+            optOpts: { campaignDir: campaignDir || void 0 }
+          })
+        );
+        return {
+          content: [
+            {
+              type: "text",
+              text: decision === "reuse" ? "Confirmed reuse of existing Optimizer assessment." : "Marked Optimizer for a fresh assessment."
+            }
+          ],
+          structuredContent: payload
+        };
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+  server.registerTool(
+    "opt_export_pdf",
+    {
+      title: "Optimizer: Export Formatted Optimization Report PDF",
+      description: "Generates a Wildwood-styled vector PDF report of all researched optimizations, baselines, Performance Gains ROI table, Modest vs. Ambitious goals, and verified wins, saving to ~/Downloads.",
+      inputSchema: {
+        projectPath: external_exports.string().optional(),
+        campaignDir: external_exports.string().optional(),
+        outputPath: external_exports.string().optional(),
+        openAfterExport: external_exports.boolean().default(true)
+      },
+      _meta: { ui: { visibility: ["model", "app"] } }
+    },
+    async ({ projectPath, campaignDir, outputPath, openAfterExport }, extra) => {
+      try {
+        const attachedRoots = await listAttachedRoots(server);
+        const projectScope = resolveEffectiveScope(extra, projectPath || "", attachedRoots);
+        const result = manager.optExportPdf({
+          projectScope,
+          campaignDir: campaignDir || "",
+          outputPath: outputPath || "",
+          openAfterExport: openAfterExport !== false
+        });
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Exported formatted ${result.format.toUpperCase()} optimization report to ${result.filePath} (${Math.round(result.bytes / 1024)} KB).`
+            }
+          ],
+          structuredContent: result
         };
       } catch (err) {
         return errorResult(err);
@@ -42519,8 +43429,8 @@ ${line}`;
           caps: args.caps || {},
           totals
         };
-        fs3.writeFileSync(path3.join(resolved, "user_selection.json"), JSON.stringify(selRecord, null, 2) + "\n", "utf8");
-        fs3.writeFileSync(path3.join(resolved, "selection_ready.flag"), utcNow() + "\n", "utf8");
+        fs4.writeFileSync(path4.join(resolved, "user_selection.json"), JSON.stringify(selRecord, null, 2) + "\n", "utf8");
+        fs4.writeFileSync(path4.join(resolved, "selection_ready.flag"), utcNow() + "\n", "utf8");
         manager.optAppendThreadMessage(
           resolved,
           "user",

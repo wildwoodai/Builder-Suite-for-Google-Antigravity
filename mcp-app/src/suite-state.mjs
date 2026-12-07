@@ -25,6 +25,7 @@ import {
   inspectGitWorkspace,
   parseGitHubUrl,
 } from "./project-detector.mjs";
+import { exportOptimizerReportPdf } from "./pdf-exporter.mjs";
 
 export const REQUIRED_OPTIMIZER_MODEL = "Gemini 4 Neon";
 
@@ -704,6 +705,7 @@ export class BuilderSuiteManager {
       orchestrationMode: ["swarm-teamwork", "swarm", "teamwork", "single"].includes(raw?.orchestrationMode)
         ? raw.orchestrationMode
         : "swarm-teamwork",
+      assessmentDecision: raw?.assessmentDecision === "reuse" || raw?.assessmentDecision === "fresh" ? raw.assessmentDecision : null,
       activeStage: raw?.activeStage || order[0] || "feature-builder",
       stageStatus: raw?.stageStatus || {
         "feature-builder": "idle",
@@ -756,6 +758,12 @@ export class BuilderSuiteManager {
       )
         ? next.orchestrationMode || prev.orchestrationMode
         : "swarm-teamwork",
+      assessmentDecision:
+        next.assessmentDecision !== undefined
+          ? next.assessmentDecision === "reuse" || next.assessmentDecision === "fresh"
+            ? next.assessmentDecision
+            : null
+          : prev.assessmentDecision || null,
       updatedAt: utcNow(),
     };
     const scopedFile = this._workflowFileForScope(projectScope);
@@ -778,6 +786,7 @@ export class BuilderSuiteManager {
     branchStrategy,
     targetBranch,
     orchestrationMode,
+    assessmentDecision,
     projectPath,
   }) {
     const tools = {
@@ -841,6 +850,7 @@ export class BuilderSuiteManager {
         targetBranch: cleanTargetBranch,
         currentBranch,
         orchestrationMode: resolvedOrchestrationMode,
+        assessmentDecision: assessmentDecision === "reuse" ? "reuse" : "fresh",
         activeStage: order[0],
         stageStatus: {
           "feature-builder": tools.featureBuilder ? "active" : "disabled",
@@ -1497,6 +1507,60 @@ export class BuilderSuiteManager {
     return true;
   }
 
+  _optCampaignRecordedAt(campaignDir, stateObj = null) {
+    const candidates = [
+      stateObj?.research_dossier?.recorded_at,
+      stateObj?.research_dossier?.updated_at,
+      stateObj?.discovery?.recorded_at,
+      stateObj?.discovery?.created_at,
+      stateObj?.goals?.created_at,
+      stateObj?.contract?.created_at,
+    ].filter(Boolean);
+    let bestMs = 0;
+    let bestIso = "";
+    for (const ts of candidates) {
+      const ms = Date.parse(String(ts));
+      if (!Number.isNaN(ms) && ms > bestMs) {
+        bestMs = ms;
+        bestIso = String(ts);
+      }
+    }
+    if (!bestIso && campaignDir && isDir(campaignDir)) {
+      for (const fname of ["discovery_catalog.json", "research_dossier.json", "goals.json", "contract.json"]) {
+        const fp = path.join(campaignDir, fname);
+        if (isFile(fp)) {
+          try {
+            const mt = fs.statSync(fp).mtimeMs;
+            if (mt > bestMs) {
+              bestMs = mt;
+              bestIso = new Date(mt).toISOString();
+            }
+          } catch {
+            // ignore
+          }
+        }
+      }
+    }
+    return bestIso || stateObj?.updated_at || "";
+  }
+
+  optExportPdf({ projectScope = null, campaignDir = "", outputPath = "", openAfterExport = true } = {}) {
+    const payload = this.buildUnifiedPayload({
+      projectScope,
+      optOpts: { campaignDir: campaignDir || undefined },
+    });
+    if (!payload.optimizer?.has_campaign) {
+      throw new Error("No optimization assessment found to export yet.");
+    }
+    return exportOptimizerReportPdf({
+      project: payload.project,
+      workflow: payload.workflow,
+      optimizer: payload.optimizer,
+      outputPath,
+      openAfterExport,
+    });
+  }
+
   optBuildState(explicitDir = "", projectScope = null) {
     const projState = this.readProjectState(projectScope);
     let campaignDir = this.optResolveCampaignDir(explicitDir, projectScope);
@@ -1556,30 +1620,39 @@ export class BuilderSuiteManager {
         timeout: 12000,
       });
       const state = JSON.parse(out);
+      const recordedAt = this._optCampaignRecordedAt(campaignDir, state);
       return {
         ...state,
         has_campaign: true,
+        campaign_label: path.basename(campaignDir),
+        assessment_recorded_at: recordedAt,
         thread_messages: this.optReadThreadMessages(campaignDir),
         recent_campaigns: reg.recentCampaigns,
       };
     } catch (err) {
       const discovery = readJson(path.join(campaignDir, "discovery_catalog.json"), { items: [], options: [] });
+      const dossier = readJson(path.join(campaignDir, "research_dossier.json"), null);
+      const goals = readJson(path.join(campaignDir, "goals.json"), null);
+      const contract = readJson(path.join(campaignDir, "contract.json"), null);
+      const recordedAt = this._optCampaignRecordedAt(campaignDir, { research_dossier: dossier, discovery, goals, contract });
       return {
         updated_at: utcNow(),
         campaign_dir: campaignDir,
+        campaign_label: path.basename(campaignDir),
+        assessment_recorded_at: recordedAt,
         has_campaign: true,
         platform: discovery?.platform || this.readProjectState(projectScope).platform || "core",
         required_model: REQUIRED_OPTIMIZER_MODEL,
         workflow_stage: "select_scope",
         has_baselines_and_roi: false,
         discovery,
-        research_dossier: readJson(path.join(campaignDir, "research_dossier.json"), null),
+        research_dossier: dossier,
         benchmark_scope: readJson(path.join(campaignDir, "benchmark_scope.json"), null),
         baseline_progress: readJson(path.join(campaignDir, "baseline_progress.json"), null),
         selection: readJson(path.join(campaignDir, "user_selection.json"), null),
-        contract: readJson(path.join(campaignDir, "contract.json"), null),
+        contract,
         baseline_manifest: readJson(path.join(campaignDir, "baseline_manifest.json"), null),
-        goals: readJson(path.join(campaignDir, "goals.json"), null),
+        goals,
         projects: discovery?.items || [],
         yardsticks: [],
         trajectory: [],
@@ -3208,8 +3281,47 @@ export class BuilderSuiteManager {
       resolvedScope
     );
 
-    // Truthfulness guards: never show stale launching/running banners once real data or loop exit exists
-    if (activity?.active && activity.tool === "optimizer" && activity.kind === "launching" && optimizer?.has_campaign) {
+    // Truthfulness guards: detect when an OLDER Optimizer assessment is being displayed while a fresh run is underway or unconfirmed
+    if (optimizer?.has_campaign && project.sourceType !== "demo") {
+      const campTs = Date.parse(optimizer.assessment_recorded_at || "");
+      const wfTs = Date.parse(workflow.confirmedAt || "");
+      const actIsFreshOpt = Boolean(
+        activity?.active &&
+          activity.tool === "optimizer" &&
+          (activity.kind === "launching" || activity.kind === "discovering")
+      );
+      const actTs = actIsFreshOpt ? Date.parse(activity.startedAt || "") : NaN;
+      const olderThanFreshActivity = actIsFreshOpt && (Number.isNaN(campTs) || (!Number.isNaN(actTs) && campTs < actTs - 5000));
+      const olderThanConfirmedWorkflow =
+        workflow.confirmed &&
+        workflow.tools.optimizer &&
+        workflow.assessmentDecision !== "reuse" &&
+        !Number.isNaN(wfTs) &&
+        (Number.isNaN(campTs) || campTs < wfTs - 15000);
+      const olderThanHalfHourUnacked =
+        workflow.assessmentDecision !== "reuse" &&
+        !Number.isNaN(campTs) &&
+        Date.now() - campTs > 30 * 60 * 1000 &&
+        !(optimizer.wins && optimizer.wins.length > 0);
+
+      optimizer.fresh_assessment_running = Boolean(olderThanFreshActivity);
+      optimizer.is_previous_assessment = Boolean(
+        workflow.assessmentDecision !== "reuse" &&
+          (olderThanFreshActivity || olderThanConfirmedWorkflow || olderThanHalfHourUnacked)
+      );
+    } else if (optimizer) {
+      optimizer.fresh_assessment_running = false;
+      optimizer.is_previous_assessment = false;
+    }
+
+    // Only clear "launching" banner when a FRESH campaign (not an older pre-existing one) has arrived!
+    if (
+      activity?.active &&
+      activity.tool === "optimizer" &&
+      activity.kind === "launching" &&
+      optimizer?.has_campaign &&
+      !optimizer.is_previous_assessment
+    ) {
       activity = null;
     }
     if (activity?.active && activity.tool === "feature-builder" && activity.kind === "launching" && featureBuilder?.hasContract) {
