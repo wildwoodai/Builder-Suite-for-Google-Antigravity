@@ -67,11 +67,12 @@ export function renderFeatureBuilderWorkspace(
       const isStale = !actForFb && !doneForFb && !Number.isNaN(refTs) && Date.now() - refTs > 10 * 60 * 1000;
       return renderLaunchingCard({
         toolBadge: "1. Feature Builder",
-        title: `Starting Feature Builder on ${payload.project.projectName || "your project"}…`,
+        title: actForFb?.title || `Starting Feature Builder on ${payload.project.projectName || "your project"}…`,
         projectName: payload.project.projectName || "Project",
         platformLabel: payload.project.platformLabel || payload.project.platform,
         scopeLabel: "6-Gate Adherence",
         detail:
+          actForFb?.detail ||
           "Feature Builder is initializing your pre-change baseline and breaking requirements into atomic REQ items. The Kanban board will populate here automatically.",
         elapsed: fmtElapsed(actForFb?.startedAt || doneForFb?.completedAt || wf.confirmedAt),
         canMessage,
@@ -80,6 +81,10 @@ export function renderFeatureBuilderWorkspace(
         guard,
         lastSentNote,
         stale: isStale,
+        percent: typeof actForFb?.percent === "number" ? actForFb.percent : null,
+        step: actForFb?.step,
+        etaText: actForFb?.etaText,
+        steps: actForFb?.steps,
         completedBrief: doneForFb,
       });
     }

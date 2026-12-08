@@ -7,7 +7,17 @@ import type {
   TargetTradeoffOption,
   TradeoffPriority,
 } from "../types";
-import { type ActionGuardState, EMPTY_GUARD, esc, fmtElapsed, fmtTime, guardedBtn, renderLaunchingCard, renderLineChartSvg } from "../ui-helpers";
+import {
+  type ActionGuardState,
+  EMPTY_GUARD,
+  esc,
+  fmtElapsed,
+  fmtTime,
+  guardedBtn,
+  renderLaunchingCard,
+  renderLineChartSvg,
+  renderLiveProgressBar,
+} from "../ui-helpers";
 
 export interface OptCriteriaDraft {
   performance: boolean;
@@ -242,22 +252,22 @@ function renderActiveGoalsStrip(opt: any, ui: OptUiState): string {
         ${g.efficiency ? `<span class="mf-status-pill mf-pill-success">🔋 Efficiency</span>` : ""}
         ${g.cost ? `<span class="mf-status-pill mf-pill-warning">💰 Lower Costs</span>` : ""}
         ${count >= 2 ? `<span class="mf-status-pill">${esc(priorityLabel)}</span>` : ""}
+        ${notes ? `<span class="mf-goals-strip-note" title="${esc(notes)}">Constraint: ${esc(notes)}</span>` : ""}
+      </div>
+      <div class="mf-goals-strip-actions">
         ${
           g.cost
-            ? `<button type="button" class="mf-status-pill ${signedInCount > 0 ? "mf-pill-success" : "mf-pill-royal"}" data-opt-view="cloud" style="cursor:pointer;">
+            ? `<button type="button" class="mf-btn mf-btn-frosted mf-btn-compact" data-opt-view="cloud">
                 ${
                   baselineMode === "estimates-only"
-                    ? `☁ Estimates Mode (${activeProviders.length})`
+                    ? `☁ Estimates (${activeProviders.length})`
                     : signedInCount > 0
-                      ? `☁ ${signedInCount}/${activeProviders.length} Cloud Signed In`
-                      : `☁ Cloud Baselines (${activeProviders.length})`
+                      ? `☁ ${signedInCount}/${activeProviders.length} Signed In ✓`
+                      : `☁ Cloud (${activeProviders.length})`
                 }
               </button>`
             : ""
         }
-        ${notes ? `<span class="mf-goals-strip-note" title="${esc(notes)}">Constraint: ${esc(notes)}</span>` : ""}
-      </div>
-      <div class="mf-goals-strip-actions">
         <button type="button" class="mf-btn mf-btn-frosted mf-btn-compact" data-opt-view="criteria">
           Edit Goals
         </button>
@@ -773,14 +783,15 @@ function renderOptimizerCloudScreen(
 
       ${
         ui.cloudDetecting || ui.cloudCollecting
-          ? `<div class="mf-card-subtle" style="flex-direction:row;align-items:center;gap:12px;">
-              <span class="mf-spinner" style="color:var(--mf-royal-500);"></span>
-              <span style="font-size:12.5px;color:var(--mf-ink-primary);">${
-                ui.cloudCollecting
-                  ? "Running safe read-only cloud usage &amp; billing baseline queries on signed-in providers (zero secrets ever read)…"
-                  : "Scanning codebase manifests and checking read-only CLI sign-in status (zero secrets ever read)…"
-              }</span>
-            </div>`
+          ? renderLiveProgressBar({
+              label: ui.cloudCollecting
+                ? "Pulling read-only cloud usage baselines…"
+                : "Checking cloud CLI sign-in & detecting providers…",
+              detail: ui.cloudCollecting
+                ? "Running safe read-only cloud usage & billing baseline queries on signed-in providers (zero secrets ever read)…"
+                : "Scanning codebase manifests and checking read-only CLI sign-in status (zero secrets ever read)…",
+              indeterminate: true,
+            })
           : ""
       }
 
@@ -1236,11 +1247,12 @@ export function renderOptimizerWorkspace(
         ${renderActiveGoalsStrip(opt, ui)}
         ${renderLaunchingCard({
           toolBadge: "2. Optimizer",
-          title: `Studying Codebase & Researching Optimizations for ${payload.project.projectName || "your project"}…`,
+          title: actForOpt?.title || `Studying Codebase & Researching Optimizations for ${payload.project.projectName || "your project"}…`,
           projectName: payload.project.projectName || "Project",
           platformLabel: payload.project.platformLabel || payload.project.platform,
           scopeLabel,
           detail:
+            actForOpt?.detail ||
             "Phase 00A: Auditing your full scoped codebase → Phase 00B: Mandatory deep external research on SOTA lossless optimizations tailored to your selected goals (no files edited, no RL budget committed yet). Your Research Dossier & benchmarkable targets will appear here automatically.",
           elapsed: fmtElapsed(actForOpt?.startedAt || doneForOpt?.completedAt || wf.confirmedAt),
           canMessage,
@@ -1249,6 +1261,10 @@ export function renderOptimizerWorkspace(
           guard,
           lastSentNote,
           stale: isStale,
+          percent: typeof actForOpt?.percent === "number" ? actForOpt.percent : null,
+          step: actForOpt?.step,
+          etaText: actForOpt?.etaText,
+          steps: actForOpt?.steps,
           completedBrief: doneForOpt,
         })}
       `;
@@ -1363,7 +1379,7 @@ export function renderOptimizerWorkspace(
               <span class="mf-status-pill mf-pill-danger">⚠ Old Optimizations</span>
               ${
                 freshAssessmentRunning
-                  ? `<span class="mf-status-pill mf-pill-royal"><span class="mf-pulse-dot" aria-hidden="true"></span> Fresh Assessment Running…</span>`
+                  ? `<span class="mf-status-pill mf-pill-royal"><span class="mf-pulse-dot" aria-hidden="true" role="presentation"></span> Fresh Assessment Running…</span>`
                   : ""
               }
               ${opt.campaign_label ? `<span class="mf-status-pill mf-mono">${esc(opt.campaign_label)}</span>` : ""}
@@ -1380,6 +1396,29 @@ export function renderOptimizerWorkspace(
             </div>
           </div>
         </div>
+        ${
+          freshAssessmentRunning
+            ? renderLiveProgressBar({
+                label:
+                  optActivityActive && payload.activity?.step
+                    ? payload.activity.step
+                    : "Running fresh codebase study & SOTA optimization research…",
+                detail:
+                  optActivityActive && payload.activity?.detail
+                    ? payload.activity.detail
+                    : "New benchmarkable targets and Research Dossier will replace these older results automatically once complete.",
+                percent:
+                  optActivityActive && typeof payload.activity?.percent === "number"
+                    ? payload.activity.percent
+                    : null,
+                indeterminate: !(optActivityActive && typeof payload.activity?.percent === "number"),
+                elapsed: fmtElapsed(payload.activity?.startedAt || payload.activity?.updatedAt || wf.confirmedAt),
+                etaText: optActivityActive ? payload.activity?.etaText : undefined,
+                steps: optActivityActive ? payload.activity?.steps : undefined,
+                compact: true,
+              })
+            : ""
+        }
         <div class="mf-action-grid">
           <button type="button" class="mf-btn mf-btn-frosted ${useOldBtn.extraCls}" id="btn-opt-use-previous" ${useOldBtn.attrs}>
             ${useOldBtn.html}
@@ -1631,20 +1670,18 @@ export function renderOptimizerWorkspace(
     `;
   } else if (ui.view === "roi") {
     const bp = opt.baseline_progress;
+    const bpPct = bp?.total ? Math.round(((bp.completed || 0) / bp.total) * 100) : null;
     const progressHtml =
       bp && (bp.status === "starting" || bp.status === "running")
-        ? `
-        <div class="mf-activity-banner">
-          <div class="mf-section-head">
-            <strong style="font-size:13px;color:var(--mf-royal-600);">Running Untouched Baselines (${bp.completed || 0}/${bp.total || 0})…</strong>
-            <span class="mf-status-pill mf-pill-royal">${esc(bp.current_project || "")}</span>
-          </div>
-          <div style="font-size:12.5px;color:var(--mf-ink-primary);">${esc(bp.message || "")}</div>
-          <div class="mf-progress-track">
-            <div class="mf-progress-fill" style="width:${bp.total ? Math.round(((bp.completed || 0) / bp.total) * 100) : 15}%;"></div>
-          </div>
-        </div>
-      `
+        ? renderLiveProgressBar({
+            label: `Running Untouched Baselines (${bp.completed || 0}/${bp.total || 0})${bp.current_project ? ` · ${bp.current_project}` : ""}…`,
+            detail: bp.message || "Measuring untouched app performance and usage baselines before computing honest ROI.",
+            percent: bpPct,
+            indeterminate: bpPct === null,
+            elapsed: fmtElapsed(payload.activity?.startedAt || bp.started_at || wf.confirmedAt),
+            etaText: optActivityActive ? payload.activity?.etaText : undefined,
+            steps: optActivityActive ? payload.activity?.steps : undefined,
+          })
         : "";
 
     const goals = opt.goals;
@@ -2007,7 +2044,35 @@ export function renderOptimizerWorkspace(
       good: !t.disqualified,
     }));
 
+    const campaignActive = Boolean(
+      optActivityActive ||
+        baselinesRunning ||
+        opt.status === "running" ||
+        opt.campaign_status === "running"
+    );
+    const liveRunProgressHtml = campaignActive
+      ? renderLiveProgressBar({
+          label:
+            optActivityActive && payload.activity?.step
+              ? payload.activity.step
+              : "Running Clean-Room Lossless Optimization Campaign…",
+          detail:
+            optActivityActive && payload.activity?.detail
+              ? payload.activity.detail
+              : "Evaluating candidates through the 5-stage clean-room verification pipeline (audit, unit, surrounding features, UI parity, lossless quality).",
+          percent:
+            optActivityActive && typeof payload.activity?.percent === "number"
+              ? payload.activity.percent
+              : null,
+          indeterminate: !(optActivityActive && typeof payload.activity?.percent === "number"),
+          elapsed: fmtElapsed(payload.activity?.startedAt || payload.activity?.updatedAt || wf.confirmedAt),
+          etaText: optActivityActive ? payload.activity?.etaText : undefined,
+          steps: optActivityActive ? payload.activity?.steps : undefined,
+        })
+      : "";
+
     subHtml = `
+      ${liveRunProgressHtml}
       <div class="mf-card">
         <div class="mf-section-head">
           <div>
@@ -2150,7 +2215,7 @@ export function renderOptimizerWorkspace(
           : `Codebase Studied & Researched — ${items.length} Benchmarkable ${items.length === 1 ? "Opportunity" : "Opportunities"} Found`;
   const optStageSub =
     wins.length > 0
-      ? "Review the verified lossless speedups in '5. Wins' below, or proceed to 3. Error Checker for final sign-off."
+      ? "Review the verified lossless speedups in 'Wins' below, or proceed to 3. Error Checker for final sign-off."
       : baselinesRunning
         ? "Gemini is measuring untouched baseline metrics before computing honest Modest vs. Ambitious ROI."
         : opt.goals
@@ -2193,7 +2258,7 @@ export function renderOptimizerWorkspace(
     <div class="mf-status-hero mf-status-hero--${optStageTone}">
       <div class="mf-section-head">
         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-          ${baselinesRunning ? `<span class="mf-pulse-dot" aria-hidden="true"></span>` : ""}
+          ${baselinesRunning || optActivityActive ? `<span class="mf-pulse-dot" aria-hidden="true" role="presentation"></span>` : ""}
           <span class="mf-status-pill ${optStageBadgeCls}">${esc(optStageBadge)}</span>
           <span class="mf-status-pill">${esc(scopeLabel)}</span>
         </div>

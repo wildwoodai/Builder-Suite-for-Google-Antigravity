@@ -869,6 +869,15 @@ export function recordCheck(
   const req = ledger.requirements.find((r) => r.id === reqId);
   if (!req) fail(`Requirement ${reqId} not found in ledger.`);
 
+  if (cleanStatus === 'PASS') {
+    const alignStatus = ledger.alignment?.status || 'unset';
+    if (alignStatus !== 'clear' && alignStatus !== 'approved') {
+      fail(
+        `Cannot mark requirement PASS before alignment is clear (Gate G3; current status: "${alignStatus}"). Call fb_set_alignment({ status: 'clear' }) first.`
+      );
+    }
+  }
+
   const afterShots = splitCsv(afterScreenshots).map((p) => path.resolve(p));
   const shotErr = verifyExistingPaths(afterShots, 'After screenshot', { requireImage: true });
   if (shotErr) fail(shotErr);
@@ -1464,9 +1473,36 @@ async function runSelfTest() {
     addNote(ledgerPath, { id: 'REQ-01', note: 'Check flush-right alignment too', author: 'user' });
     assert(loadLedger(ledgerPath).requirements[0].notes.length === 1, 'must persist PM note');
 
+    // recordCheck(PASS) MUST fail while alignment is still unset or pending-user (Gate G3)
+    let passBeforeAlignBlocked = false;
+    try {
+      recordCheck(ledgerPath, {
+        id: 'REQ-01',
+        status: 'PASS',
+        evidence: 'Rebuilt & ran app; captured after_r2.png; recessed channel measured 32pt hugging 24pt buttons.',
+        afterScreenshots: [afterShot],
+      });
+    } catch (err) {
+      passBeforeAlignBlocked = String(err?.message || '').includes('alignment is clear');
+    }
+    assert(passBeforeAlignBlocked, 'recordCheck(PASS) must fail before alignment is clear/approved');
+
     setAlignment(ledgerPath, { status: 'pending-user', questions: 'Confirm 32pt height?' });
     g = evaluateGates(loadLedger(ledgerPath));
     assert(!g.passed && g.blockers.some((b) => b.includes('G2 [Alignment]')), 'pending-user must fail gate');
+
+    let passWhilePendingBlocked = false;
+    try {
+      recordCheck(ledgerPath, {
+        id: 'REQ-01',
+        status: 'PASS',
+        evidence: 'Rebuilt & ran app; captured after_r2.png; recessed channel measured 32pt hugging 24pt buttons.',
+        afterScreenshots: [afterShot],
+      });
+    } catch (err) {
+      passWhilePendingBlocked = String(err?.message || '').includes('alignment is clear');
+    }
+    assert(passWhilePendingBlocked, 'recordCheck(PASS) must fail while alignment is pending-user');
 
     setAlignment(ledgerPath, { status: 'approved', userFeedback: 'Yes, 32pt approved' });
 

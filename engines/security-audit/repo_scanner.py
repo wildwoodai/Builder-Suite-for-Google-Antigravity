@@ -1520,7 +1520,7 @@ class RepoScanner:
                                 asvs_5="V15.2",
                                 cwe="CWE-829",
                                 location=f"{rel}:{idx}",
-                                evidence=line.strip()[:120],
+                                evidence=redact_secret(line),
                                 attack_vector="Mutable tags (@v4, @main) can be silently retargeted if an upstream action maintainer's account is compromised.",
                                 remediation=f"Pin `{action_name}` to its immutable 40-character commit SHA (with a version comment like `# {ref}`).",
                                 hardening_phase="P2",
@@ -1544,7 +1544,7 @@ class RepoScanner:
                             asvs_5="V1.2",
                             cwe="CWE-78",
                             location=f"{rel}:{idx}",
-                            evidence=line.strip()[:120],
+                            evidence=redact_secret(line),
                             attack_vector="An attacker opening an issue, PR title, or branch name with shell metacharacters can execute arbitrary commands inside the CI runner.",
                             remediation="Pass untrusted `${{ github.event.* }}` fields via an intermediate `env:` variable and double-quote `$ENV_VAR` in shell commands.",
                             hardening_phase="P0",
@@ -1594,13 +1594,17 @@ class RepoScanner:
                                 asvs_5="V15.2",
                                 cwe="CWE-829",
                                 location=f"{rel}:{idx}",
-                                evidence=line.strip(),
+                                evidence=redact_secret(line),
                                 attack_vector="Unpinned `:latest` tags introduce non-reproducible builds and unexpected security regressions.",
                                 remediation="Pin base images to an explicit minor version and SHA256 digest (`FROM node:22-alpine@sha256:...`).",
                                 hardening_phase="P2",
                             )
                         )
-                    if re.match(r"^\s*(?:ENV|ARG)\s+[A-Z0-9_]*(?:SECRET|PASSWORD|TOKEN|API_KEY|PRIVATE_KEY)\s*=\s*\S+", line, re.IGNORECASE):
+                    if re.match(
+                        r"^\s*(?:ENV|ARG)\s+[A-Z0-9_]*(?:SECRET|PASSWORD|PASSWD|TOKEN|API_KEY|PRIVATE_KEY|SIGNING_KEY|ENCRYPTION_KEY)\s*(?:=\s*|\s+)(?!#)\S+",
+                        line,
+                        re.IGNORECASE,
+                    ):
                         self.findings.append(
                             Finding(
                                 rule_id="A04-DOCKER-SECRET-ENV",
@@ -1626,8 +1630,8 @@ class RepoScanner:
                     self._has_helmet_or_headers = True
 
     def _scan_file(self, fpath: Path, rules: List[StaticRule]) -> None:
-        ext = fpath.suffix.lower()
         name = fpath.name
+        ext = ".env" if (name == ".env" or name.startswith(".env.")) else fpath.suffix.lower()
         if ext not in CODE_EXTS and ext not in CONFIG_EXTS and name not in {"Dockerfile", "_headers", "Caddyfile"}:
             return
 
@@ -1743,21 +1747,36 @@ class RepoScanner:
 
         # Generic High-Entropy Hardcoded Secret Detector (skip tests/example files)
         if not is_test and ext in (CODE_EXTS | {".env", ".yaml", ".yml", ".toml", ".json", ".ini"}):
-            self._scan_high_entropy_secrets(rel, lines)
+            self._scan_high_entropy_secrets(rel, lines, ext=ext)
 
         # AI endpoint unbounded token check
         if self._has_ai_sdk and not is_test and ext in CODE_EXTS:
             self._scan_ai_unbounded_calls(rel, txt, lines)
 
-    def _scan_high_entropy_secrets(self, rel: str, lines: List[str]) -> None:
-        assign_re = re.compile(
-            r"""\b([A-Za-z0-9_]*(?:secret|api_?key|access_?token|auth_?token|private_?key|jwt_?secret|signing_?key|webhook_?secret|client_?secret|passwd|password)[A-Za-z0-9_]*)\s*[:=]\s*['"]([^'"\s]{16,120})['"]""",
+    def _scan_high_entropy_secrets(self, rel: str, lines: List[str], ext: str = "") -> None:
+        key_names = (
+            r"secret|api_?key|access_?token|auth_?token|private_?key|jwt_?secret|"
+            r"signing_?key|encryption_?key|webhook_?secret|client_?secret|passwd|password"
+        )
+        quoted_assign_re = re.compile(
+            rf"""\b([A-Za-z0-9_]*(?:{key_names})[A-Za-z0-9_]*)\s*[:=]\s*['"]([^'"\s]{{16,120}})['"]""",
+            re.IGNORECASE,
+        )
+        unquoted_assign_re = re.compile(
+            rf"""\b([A-Za-z0-9_]*(?:{key_names})[A-Za-z0-9_]*)\s*[:=]\s*([A-Za-z0-9_+/\-=.!]{{20,120}})(?=\s*(?:#|//|;|$))""",
             re.IGNORECASE,
         )
         for idx, line in enumerate(lines, 1):
             if _is_comment_line(line):
                 continue
-            m = assign_re.search(line)
+            m = quoted_assign_re.search(line)
+            if not m:
+                m_unq = unquoted_assign_re.search(line)
+                if m_unq and (
+                    ext in {".env", ".yaml", ".yml", ".ini", ".toml"}
+                    or any(ch.isdigit() for ch in m_unq.group(2))
+                ):
+                    m = m_unq
             if not m:
                 continue
             var_name, val = m.group(1), m.group(2)
@@ -1766,6 +1785,8 @@ class RepoScanner:
             if val.startswith(("http://", "https://", "/", "./", "../")):
                 continue
             if _shannon_entropy(val) >= 3.6 and len(val) >= 20:
+                # Directly mask matched secret value (m.group(2)) before redact_secret()
+                masked_line = line[: m.start(2)] + "***REDACTED***" + line[m.end(2) :]
                 self.findings.append(
                     Finding(
                         rule_id="A04-HIGH-ENTROPY-SECRET",
@@ -1778,7 +1799,7 @@ class RepoScanner:
                         asvs_5="V13.3",
                         cwe="CWE-798",
                         location=f"{rel}:{idx}",
-                        evidence=redact_secret(line),
+                        evidence=redact_secret(masked_line),
                         attack_vector=(
                             "Hardcoded high-entropy credentials can be leaked via source repositories, "
                             "client bundles, build artifacts, or developer laptops."

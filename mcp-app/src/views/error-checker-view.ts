@@ -1,5 +1,15 @@
 import type { EcView, SuitePayload } from "../types";
-import { type ActionGuardState, EMPTY_GUARD, esc, fmtElapsed, getPlatformToolCopy, guardedBtn, renderLaunchingCard, safeHex } from "../ui-helpers";
+import {
+  type ActionGuardState,
+  EMPTY_GUARD,
+  esc,
+  fmtElapsed,
+  getPlatformToolCopy,
+  guardedBtn,
+  renderLaunchingCard,
+  renderLiveProgressBar,
+  safeHex,
+} from "../ui-helpers";
 
 export interface EcUiState {
   view: EcView;
@@ -62,11 +72,11 @@ export function renderErrorCheckerWorkspace(
       const isStale = !actForEc && !doneForEc && !Number.isNaN(refTs) && Date.now() - refTs > 10 * 60 * 1000;
       return renderLaunchingCard({
         toolBadge: "3. Error Checker",
-        title: `Starting ${payload.project.platformLabel || platform} Error Checker on ${payload.project.projectName || "your project"}…`,
+        title: actForEc?.title || `Starting ${payload.project.platformLabel || platform} Error Checker on ${payload.project.projectName || "your project"}…`,
         projectName: payload.project.projectName || "Project",
         platformLabel: payload.project.platformLabel || platform,
         scopeLabel: `${scopeLabel} · ${wf.errorCheckerMode}`,
-        detail: copy.ecEmptyDesc,
+        detail: actForEc?.detail || copy.ecEmptyDesc,
         elapsed: fmtElapsed(actForEc?.startedAt || doneForEc?.completedAt || wf.confirmedAt),
         canMessage,
         resendBtnId: "btn-ec-start-qa",
@@ -74,6 +84,10 @@ export function renderErrorCheckerWorkspace(
         guard,
         lastSentNote,
         stale: isStale,
+        percent: typeof actForEc?.percent === "number" ? actForEc.percent : null,
+        step: actForEc?.step,
+        etaText: actForEc?.etaText,
+        steps: actForEc?.steps,
         completedBrief: doneForEc,
       });
     }
@@ -158,7 +172,17 @@ export function renderErrorCheckerWorkspace(
     return true;
   });
 
-  const heroTone = ts.tone === "success" ? "success" : ts.tone === "warning" ? "warning" : ts.tone === "royal" ? "royal" : "neutral";
+  const actForEc = payload.activity?.active && payload.activity.tool === "error-checker" ? payload.activity : null;
+  const isRunningState = Boolean(actForEc) || ts.state === "running";
+  const heroTone = isRunningState
+    ? "royal"
+    : ts.tone === "success"
+      ? "success"
+      : ts.tone === "warning"
+        ? "warning"
+        : ts.tone === "royal"
+          ? "royal"
+          : "neutral";
   const badgeCls =
     heroTone === "success"
       ? "mf-pill-success"
@@ -167,11 +191,39 @@ export function renderErrorCheckerWorkspace(
         : heroTone === "royal"
           ? "mf-pill-royal"
           : "";
+  const heroBadgeText = actForEc && ts.state !== "running" ? "Running Live" : ts.badgeText;
 
   const agentNote = payload.agentNote?.tool === "error-checker" || !payload.agentNote?.tool ? payload.agentNote : null;
   const lastCompleted = payload.lastCompletedActivity?.tool === "error-checker" ? payload.lastCompletedActivity : null;
 
-  const isRunningState = ts.state === "running";
+  const useLiveActivityHero = Boolean(actForEc && actForEc.title && actForEc.title.trim() !== "");
+  const heroHeadline = useLiveActivityHero ? actForEc!.title! : ts.headline;
+  const heroSubtext = useLiveActivityHero ? "" : ts.subtext;
+  const livePercent =
+    typeof actForEc?.percent === "number" && Number.isFinite(actForEc.percent)
+      ? actForEc.percent
+      : typeof ts.percentDisplay === "number" && Number.isFinite(ts.percentDisplay)
+        ? ts.percentDisplay
+        : null;
+  const liveProgressHtml = isRunningState
+    ? renderLiveProgressBar({
+        label: actForEc?.step || (ts.state === "running" ? ts.badgeText : "") || "Error Checker is running live…",
+        detail: actForEc?.detail || undefined,
+        percent: livePercent,
+        indeterminate: livePercent === null,
+        elapsed: fmtElapsed(actForEc?.startedAt || actForEc?.updatedAt || wf.confirmedAt),
+        etaText: actForEc?.etaText,
+        steps: actForEc?.steps,
+      })
+    : "";
+  const effectiveActionTitle =
+    actForEc && ts.state !== "running"
+      ? "Nothing needed from you right now — Gemini is running this check"
+      : ts.userActionTitle || "";
+  const effectiveActionText =
+    actForEc && ts.state !== "running"
+      ? "Live progress is streaming above. Updated findings, fix plans, and verification results will appear here automatically."
+      : ts.userActionText || "";
   const fixAllBtn = guardedBtn(
     "ec-fix-all",
     guard,
@@ -222,8 +274,8 @@ export function renderErrorCheckerWorkspace(
     <div class="mf-status-hero mf-status-hero--${heroTone}">
       <div class="mf-section-head" style="flex-wrap:wrap;align-items:center;">
         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-          ${heroTone === "royal" ? `<span class="mf-pulse-dot" aria-hidden="true"></span>` : ""}
-          <span class="mf-status-pill ${badgeCls}">${esc(ts.badgeText)}</span>
+          ${heroTone === "royal" ? `<span class="mf-pulse-dot" aria-hidden="true" role="presentation"></span>` : ""}
+          <span class="mf-status-pill ${badgeCls}">${esc(heroBadgeText)}</span>
           <span class="mf-status-pill">${esc(scopeLabel)} · Round ${hs?.latestRound ?? s.status.round ?? 0}</span>
           ${
             hs?.totalLedgerEntries
@@ -260,28 +312,32 @@ export function renderErrorCheckerWorkspace(
       </div>
 
       <div>
-        <h2 class="mf-hero-headline">${esc(ts.headline)}</h2>
-        ${ts.subtext ? `<p class="mf-hero-subtext">${esc(ts.subtext)}</p>` : ""}
+        <h2 class="mf-hero-headline">${esc(heroHeadline)}</h2>
+        ${heroSubtext ? `<p class="mf-hero-subtext">${esc(heroSubtext)}</p>` : ""}
       </div>
 
+      ${liveProgressHtml}
+
       ${
-        ts.userActionTitle || ts.userActionText
+        effectiveActionTitle || effectiveActionText
           ? `
           <div class="mf-action-now-box mf-action-now-box--${heroTone}">
             <div class="mf-action-now-label">What You Should Do Right Now</div>
-            <div class="mf-action-now-title">${esc(ts.userActionTitle || "")}</div>
-            ${ts.userActionText ? `<div class="mf-action-now-text">${esc(ts.userActionText)}</div>` : ""}
+            <div class="mf-action-now-title">${esc(effectiveActionTitle)}</div>
+            ${effectiveActionText ? `<div class="mf-action-now-text">${esc(effectiveActionText)}</div>` : ""}
           </div>
         `
           : ""
       }
 
       ${
-        agentNote?.note && agentNote.note !== ts.subtext
-          ? `<div class="mf-agent-note-box"><strong>Latest Gemini Summary:</strong> ${esc(agentNote.note)}</div>`
-          : lastCompleted?.detail && lastCompleted.detail !== ts.subtext
-            ? `<div class="mf-agent-note-box"><strong>Latest Gemini Summary:</strong> ${esc(lastCompleted.detail)}</div>`
-            : ""
+        !isRunningState
+          ? agentNote?.note && agentNote.note !== ts.subtext
+            ? `<div class="mf-agent-note-box"><strong>Latest Gemini Summary:</strong> ${esc(agentNote.note)}</div>`
+            : lastCompleted?.detail && lastCompleted.detail !== ts.subtext
+              ? `<div class="mf-agent-note-box"><strong>Latest Gemini Summary:</strong> ${esc(lastCompleted.detail)}</div>`
+              : ""
+          : ""
       }
 
       <div class="mf-hero-metrics">
@@ -289,11 +345,13 @@ export function renderErrorCheckerWorkspace(
           <span class="mf-hero-metric-lbl">Bugs To Fix</span>
           <span class="mf-hero-metric-val">${openRealIssues.length} bug${openRealIssues.length === 1 ? "" : "s"}</span>
           <span class="mf-hero-metric-sub">${
-            openRealIssues.length > 0
-              ? isRunningState
-                ? "Gemini is fixing these right now"
-                : "See Gemini's fix plan below"
-              : "Zero open real bugs ✓"
+            actForEc && ts.state !== "running"
+              ? "Live scan in progress…"
+              : openRealIssues.length > 0
+                ? isRunningState
+                  ? "Gemini is fixing these right now"
+                  : "See Gemini's fix plan below"
+                : "Zero open real bugs ✓"
           }</span>
         </div>
         <div class="mf-hero-metric ${fixedClusters.length > 0 ? "mf-hero-metric--ok" : ""}">
@@ -338,7 +396,13 @@ export function renderErrorCheckerWorkspace(
                   <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
                     <span class="mf-status-pill mf-pill-warning">${esc(dec.kind || "Decision")}</span>
                     <strong style="font-size:14px;color:var(--mf-ink-strong);">${esc(dec.title)}</strong>
-                    <span class="mf-mono" style="font-size:11px;color:var(--mf-ink-muted);">${esc(dec.cause)}</span>
+                    ${
+                      dec.cause &&
+                      String(dec.title || "").replace(/[\s_-]+/g, "").toLowerCase() !==
+                        String(dec.cause || "").replace(/[\s_-]+/g, "").toLowerCase()
+                        ? `<span class="mf-mono" style="font-size:11px;color:var(--mf-ink-muted);">${esc(dec.cause)}</span>`
+                        : ""
+                    }
                   </div>
                   <div style="font-size:13px;color:var(--mf-ink-primary);line-height:1.5;">${esc(dec.summary)}</div>
                   ${

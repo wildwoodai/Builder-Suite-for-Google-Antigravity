@@ -16,6 +16,7 @@ import {
   guardedBtn,
   ICONS,
   renderLaunchingCard,
+  renderLiveProgressBar,
 } from "../ui-helpers";
 
 export interface SecUiState {
@@ -23,6 +24,7 @@ export interface SecUiState {
   scope: SecScopeMode;
   liveUrl: string;
   extraUrlsText: string;
+  allowLocalDev: boolean;
   runExternalTools: boolean;
   skipTls: boolean;
   skipDns: boolean;
@@ -376,12 +378,22 @@ function renderScopeTab(
           ? `
           <div class="mf-scope-box">
             <div>
-              <label class="mf-label" for="sec-live-url">Live HTTPS URL <span style="font-weight:400;color:var(--mf-ink-muted);">(or http://localhost for local dev)</span></label>
-              <input type="url" class="mf-input" id="sec-live-url" placeholder="https://your-site.com" value="${esc(ui.liveUrl)}" />
+              <label class="mf-label" for="sec-live-url">Live HTTPS URL${
+                ui.allowLocalDev
+                  ? ` <span style="font-weight:400;color:var(--mf-ink-muted);">(local dev opt-in enabled: http://localhost / 127.0.0.1 allowed)</span>`
+                  : ` <span style="font-weight:400;color:var(--mf-ink-muted);">(public https:// required by default)</span>`
+              }</label>
+              <input type="url" class="mf-input" id="sec-live-url" placeholder="${
+                ui.allowLocalDev ? "https://your-site.com or http://localhost:3000" : "https://your-site.com"
+              }" value="${esc(ui.liveUrl)}" />
               <div style="font-size:11.5px;color:var(--mf-ink-secondary);margin-top:4px;">
                 Strictly passive GET/HEAD/TLS/DNS checks on your own domain. Cloud metadata and private SSRF targets are always blocked.
               </div>
             </div>
+            <label class="mf-sec-option-toggle" for="chk-sec-allow-local-dev">
+              <input type="checkbox" class="mf-checkbox" id="chk-sec-allow-local-dev" ${ui.allowLocalDev ? "checked" : ""} />
+              <span>Allow local dev server (<code>http://localhost</code> / <code>127.0.0.1</code>)</span>
+            </label>
             <div>
               <label class="mf-label" for="sec-extra-urls">Extra Same-Host Paths <span style="font-weight:400;color:var(--mf-ink-muted);">(Optional, up to 5 — one per line or comma-separated)</span></label>
               <textarea class="mf-textarea" id="sec-extra-urls" rows="2" placeholder="https://your-site.com/login&#10;https://your-site.com/api/health">${esc(ui.extraUrlsText)}</textarea>
@@ -407,6 +419,17 @@ function renderScopeTab(
             : ""
         }
       </div>
+
+      ${
+        ui.scanning
+          ? renderLiveProgressBar({
+              label: "Running strictly defensive OWASP 2025 / ASVS 5.0 security scan…",
+              detail:
+                "Mapping access points, checking redacted secret & configuration hygiene, and inspecting passive perimeter posture (zero exploit payloads or mutations).",
+              indeterminate: true,
+            })
+          : ""
+      }
 
       <div class="mf-card-footer">
         <button type="button" class="mf-btn mf-btn-frosted ${runScanBtn.extraCls}" id="btn-sec-run-scan" ${ui.scanning ? "disabled" : runScanBtn.attrs}>
@@ -436,17 +459,23 @@ function renderNoReportPlaceholder(
   if (actForSec || doneForSec) {
     return renderLaunchingCard({
       toolBadge: "4. Security Audit",
-      title: `Running Defensive 360° Security Audit on ${payload.project.projectName || "your web app"}…`,
+      title: actForSec?.title || `Running Defensive 360° Security Audit on ${payload.project.projectName || "your web app"}…`,
       projectName: payload.project.projectName || "Web App",
       platformLabel: payload.project.platformLabel || "Web App",
       scopeLabel: payload.securityAudit?.config?.scope || "repo-only",
-      detail: "Scanning codebase, mapping access points, evaluating OWASP 2025 & ASVS 5.0 controls, and building your phased P0–P3 hardening plan.",
+      detail:
+        actForSec?.detail ||
+        "Scanning codebase, mapping access points, evaluating OWASP 2025 & ASVS 5.0 controls, and building your phased P0–P3 hardening plan.",
       elapsed: fmtElapsed(actForSec?.startedAt || doneForSec?.completedAt || payload.workflow?.confirmedAt),
       canMessage,
       resendBtnId: "btn-sec-start-full-audit",
       copyBtnId: "btn-copy-launch-prompt",
       guard,
       lastSentNote,
+      percent: typeof actForSec?.percent === "number" ? actForSec.percent : null,
+      step: actForSec?.step,
+      etaText: actForSec?.etaText,
+      steps: actForSec?.steps,
       completedBrief: doneForSec,
     });
   }
@@ -631,7 +660,7 @@ function renderFindingsTab(
     <!-- Filter & Actions Bar -->
     <div class="mf-card-subtle">
       <div class="mf-section-head">
-        <div class="mf-pill-track" role="group" aria-label="Filter findings by severity">
+        <div class="mf-pill-track mf-sec-filter-group" role="group" aria-label="Filter findings by severity">
           ${(["ALL", "CRITICAL", "HIGH", "MEDIUM", "LOW"] as const)
             .map((sev) => {
               const label = sev === "ALL" ? "All" : sev[0] + sev.slice(1).toLowerCase();

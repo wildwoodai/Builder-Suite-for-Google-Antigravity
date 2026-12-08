@@ -22,11 +22,12 @@ import type {
   SecScopeMode,
   SecView,
   SecurityFinding,
+  SuiteModal,
   SuitePayload,
   TopScreen,
   TradeoffPriority,
 } from "./types";
-import { type ActionGuardState, esc, guardedBtn, ICONS, showToast } from "./ui-helpers";
+import { type ActionGuardState, esc, fmtElapsed, guardedBtn, ICONS, renderLiveProgressBar, showToast } from "./ui-helpers";
 import {
   isReadOnlyWorkflowDraft,
   renderSetupProjectScreen,
@@ -238,7 +239,7 @@ const uiState = {
     working?: boolean;
   },
   mobileDrawerOpen: false,
-  modal: null as null | "new-contract" | "new-req",
+  modal: null as SuiteModal,
   modalError: "",
 
   setup: {
@@ -337,6 +338,7 @@ const uiState = {
     scope: "repo-only" as SecScopeMode,
     liveUrl: "",
     extraUrlsText: "",
+    allowLocalDev: false,
     runExternalTools: false,
     skipTls: false,
     skipDns: false,
@@ -358,6 +360,7 @@ const PROJECT_SCOPED_TOOLS = new Set([
   "bs_get_context_map",
   "bs_confirm_workflow",
   "bs_update_progress",
+  "bs_reset_session",
   "fb_init_contract",
   "fb_switch_contract",
   "opt_select_goal",
@@ -882,6 +885,7 @@ function syncDraftsFromPayload(payload: SuitePayload, forceScreen = false, pinPr
           : "repo-only";
     uiState.sec.liveUrl = scfg?.liveUrl || wf.securityAuditUrl || "";
     uiState.sec.extraUrlsText = Array.isArray(scfg?.extraUrls) ? scfg.extraUrls.join("\n") : "";
+    uiState.sec.allowLocalDev = Boolean(scfg?.allowLocalDev);
     uiState.sec.runExternalTools = Boolean(scfg?.runExternalTools);
     uiState.sec.skipTls = Boolean(scfg?.skipTls);
     uiState.sec.skipDns = Boolean(scfg?.skipDns);
@@ -898,6 +902,7 @@ function syncDraftsFromPayload(payload: SuitePayload, forceScreen = false, pinPr
         : "repo-only";
     uiState.sec.liveUrl = sec.config.liveUrl || "";
     uiState.sec.extraUrlsText = Array.isArray(sec.config.extraUrls) ? sec.config.extraUrls.join("\n") : "";
+    uiState.sec.allowLocalDev = Boolean(sec.config.allowLocalDev);
     uiState.sec.runExternalTools = Boolean(sec.config.runExternalTools);
     uiState.sec.skipTls = Boolean(sec.config.skipTls);
     uiState.sec.skipDns = Boolean(sec.config.skipDns);
@@ -1084,6 +1089,7 @@ async function sendThreadMessage(text: string, groupKey?: string): Promise<SendO
 
 let pollTimer: number | null = null;
 let tickTimer: number | null = null;
+let pollInFlight = false;
 
 const STALE_LAUNCH_POLL_MS = 10 * 60 * 1000;
 
@@ -1112,7 +1118,8 @@ function syncLivePolling(): void {
 
   if (shouldPoll && pollTimer === null) {
     pollTimer = window.setInterval(async () => {
-      if (uiState.busy) return;
+      if (uiState.busy || pollInFlight) return;
+      pollInFlight = true;
       const epoch = projectPinEpoch;
       try {
         const res = await callServer("bs_get_state", { focusScreen: uiState.screen });
@@ -1146,6 +1153,8 @@ function syncLivePolling(): void {
         }
       } catch {
         // silent poll retry
+      } finally {
+        pollInFlight = false;
       }
     }, 2600);
   } else if (!shouldPoll && pollTimer !== null) {
@@ -1156,13 +1165,18 @@ function syncLivePolling(): void {
   if (shouldPoll && tickTimer === null) {
     tickTimer = window.setInterval(() => {
       if (uiState.payload?.activity?.active || wfLaunching) {
-        const badges = document.querySelectorAll('.mf-launch-card [data-live-elapsed="true"]');
+        const badges = document.querySelectorAll<HTMLElement>('[data-live-elapsed="true"]');
         if (badges.length > 0 && uiState.payload) {
-          const started = uiState.payload.activity?.startedAt || uiState.payload.workflow?.confirmedAt;
+          const started =
+            uiState.payload.activity?.startedAt ||
+            uiState.payload.activity?.updatedAt ||
+            uiState.payload.workflow?.confirmedAt;
           if (started) {
-            const ms = Math.max(0, Date.now() - Date.parse(started));
-            const s = Math.floor(ms / 1000);
-            badges[0].textContent = `Running · ${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+            const elapsedStr = fmtElapsed(started);
+            badges.forEach((badge) => {
+              const prefix = badge.dataset.elapsedPrefix ?? "Running · ";
+              badge.textContent = `${prefix}${elapsedStr}`;
+            });
           }
         }
       }
@@ -1365,6 +1379,13 @@ function renderNavContent(isMobileDrawer = false): string {
     </div>
 
     <div class="mf-sidebar-footer">
+      ${
+        isMobileDrawer
+          ? `<button type="button" class="mf-btn mf-btn-frosted" data-reset-suite="true" style="width:100%;">
+              ${ICONS.reset} Reset Builder Suite
+            </button>`
+          : ""
+      }
       <button type="button" class="mf-btn mf-btn-frosted" data-toggle-chrome="true" style="width:100%;">
         Chrome: ${uiState.chrome === "frost" ? "Frost Light" : "Smoked Navy"}
       </button>
@@ -1395,11 +1416,14 @@ function renderFloatingDock(guard: ActionGuardState): string {
 
   if (uiState.screen === "setup-project") {
     statText = `Step 1 of 2 · ${uiState.setup.projectName || "Pick a project"} · ${p.platforms.find((x) => x.id === uiState.setup.platform)?.shortLabel || uiState.setup.platform}`;
-    ctaId = "dock-confirm-project";
-    ctaLabel = "Confirm Project &amp; Platform →";
+    ctaId = "btn-confirm-project";
+    ctaLabel = uiState.setup.detecting ? "Detecting…" : "Confirm Project &amp; Platform →";
     actionKey = "confirm-project";
     busyText = "Confirming…";
     sentText = "Confirmed";
+    if (uiState.setup.detecting) {
+      ctaExtraAttrs = "disabled";
+    }
   } else if (uiState.screen === "setup-tools") {
     const count =
       (uiState.setup.featureBuilder ? 1 : 0) +
@@ -1740,14 +1764,21 @@ function renderActionFeedbackBanner(): string {
           ? "mf-pill-danger"
           : "mf-pill-success";
   return `
-    <div class="mf-action-feedback-bar ${barCls}" role="status" aria-live="polite">
+    <div class="mf-action-feedback-bar ${barCls}" role="status" aria-live="polite"${fb.working ? ' aria-busy="true"' : ""}>
       <div class="mf-action-feedback-body">
         <div class="mf-action-feedback-head">
-          ${fb.working ? `<span class="mf-pulse-dot" aria-hidden="true"></span>` : ""}
+          ${fb.working ? `<span class="mf-pulse-dot" aria-hidden="true" role="presentation"></span>` : ""}
           <span class="mf-status-pill ${pillCls}">${esc(fb.badge)}</span>
           <span class="mf-action-feedback-title">${esc(fb.title)}</span>
         </div>
         <div class="mf-action-feedback-detail">${esc(fb.detail)}</div>
+        ${
+          fb.working
+            ? `<div class="mf-progress-track mf-progress-track--live" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-busy="true" aria-label="${esc(fb.title)}" style="margin-top:6px;">
+                <div class="mf-progress-fill mf-progress-fill--indeterminate"></div>
+              </div>`
+            : ""
+        }
       </div>
       <button type="button" class="mf-icon-btn" id="btn-dismiss-feedback" aria-label="Dismiss status notice">✕</button>
     </div>
@@ -1759,11 +1790,18 @@ function renderActivityStrip(): string {
   const act = uiState.payload?.activity;
   if (!act || !act.active) return "";
   // Avoid duplicating status when Error Checker's own hero is already showing the live running state
-  if (uiState.screen === "error-checker" && uiState.payload?.errorChecker?.hasSession && uiState.payload.errorChecker.humanSummary?.truthfulStatus?.state === "running") {
+  if (
+    uiState.screen === "error-checker" &&
+    uiState.payload?.errorChecker?.hasSession &&
+    (act.tool === "error-checker" || uiState.payload.errorChecker.humanSummary?.truthfulStatus?.state === "running")
+  ) {
     return "";
   }
   const ageMin = act.updatedAt ? Math.floor(Math.max(0, Date.now() - Date.parse(act.updatedAt)) / 60000) : 0;
   const freshness = ageMin >= 5 ? `Last update ${ageMin}m ago — check chat or click Refresh` : ageMin >= 1 ? `Updated ${ageMin}m ago` : "Live now";
+  const elapsedStr = fmtElapsed(act.startedAt || act.updatedAt);
+  const hasPercent = typeof act.percent === "number" && Number.isFinite(act.percent);
+  const pct = hasPercent ? Math.max(0, Math.min(100, Math.round(act.percent!))) : null;
   const stepsHtml =
     Array.isArray(act.steps) && act.steps.length > 0
       ? `<div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:4px;">
@@ -1776,28 +1814,65 @@ function renderActivityStrip(): string {
         </div>`
       : "";
   return `
-    <div class="mf-activity-banner">
+    <div class="mf-activity-banner" role="status" aria-live="polite" aria-busy="true">
       <div class="mf-section-head">
         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-          <span class="mf-pulse-dot" aria-hidden="true"></span>
+          <span class="mf-pulse-dot" aria-hidden="true" role="presentation"></span>
           <strong style="font-size:13px;color:var(--mf-royal-600);">${esc(act.title || "Builder Suite is working…")}</strong>
         </div>
         <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+          <span class="mf-status-pill" data-live-elapsed="true" data-elapsed-prefix="Elapsed ">Elapsed ${esc(elapsedStr)}</span>
           <span class="mf-status-pill ${ageMin >= 5 ? "mf-pill-warning" : ""}">${esc(freshness)}</span>
           ${act.etaText ? `<span class="mf-status-pill">${esc(act.etaText)}</span>` : ""}
-          <span class="mf-status-pill mf-pill-royal">${act.percent ?? 15}%</span>
+          <span class="mf-status-pill mf-pill-royal">${pct !== null ? `${pct}%` : "Working…"}</span>
         </div>
       </div>
-      <div style="font-size:12.5px;color:var(--mf-ink-strong);font-weight:600;">${esc(act.step || "")}</div>
+      ${act.step ? `<div style="font-size:12.5px;color:var(--mf-ink-strong);font-weight:600;">${esc(act.step)}</div>` : ""}
       ${act.detail ? `<div style="font-size:12px;color:var(--mf-ink-secondary);">${esc(act.detail)}</div>` : ""}
       ${stepsHtml}
-      <div class="mf-progress-track"><div class="mf-progress-fill" style="width:${act.percent ?? 15}%;"></div></div>
+      <div class="mf-progress-track mf-progress-track--live" role="progressbar" aria-valuemin="0" aria-valuemax="100"${
+        pct !== null ? ` aria-valuenow="${pct}"` : ""
+      } aria-busy="true" aria-label="${esc(act.title || act.step || "Builder Suite activity")}">
+        ${
+          pct !== null
+            ? `<div class="mf-progress-fill mf-progress-fill--animated" style="width:${Math.max(4, pct)}%;"></div>`
+            : `<div class="mf-progress-fill mf-progress-fill--indeterminate"></div>`
+        }
+      </div>
     </div>
   `;
 }
 
 function renderModals(guard: ActionGuardState): string {
   if (!uiState.modal) return "";
+  if (uiState.modal === "confirm-reset") {
+    const confirmResetBtn = guardedBtn("confirm-reset-suite", guard, "Yes, Restart from Screen 1", {
+      busyText: "Restarting…",
+    });
+    return `
+      <div class="mf-modal-backdrop" id="modal-backdrop">
+        <div class="mf-modal" id="modal-confirm-reset" role="dialog" aria-modal="true" aria-labelledby="modal-reset-title">
+          <div class="mf-section-head">
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+              <span class="mf-status-pill mf-pill-warning">Restart Suite</span>
+              <h3 class="mf-section-title" id="modal-reset-title" style="margin:0;">Are you sure you want to restart?</h3>
+            </div>
+            <button type="button" class="mf-icon-btn" id="btn-close-modal" aria-label="Close dialog">✕</button>
+          </div>
+          ${uiState.modalError ? `<div class="mf-status-pill mf-pill-danger">${esc(uiState.modalError)}</div>` : ""}
+          <p class="mf-section-sub" style="margin:0;color:var(--mf-ink-primary);font-size:13px;line-height:1.55;">
+            This resets your Builder Suite setup and workflow confirmation and takes you back to Screen 1 (Project &amp; Platform) to start fresh. Your repository files, git branches, and saved reports on disk will not be deleted.
+          </p>
+          <div class="mf-card-footer">
+            <button type="button" class="mf-btn mf-btn-frosted" id="btn-cancel-modal">Cancel</button>
+            <button type="button" class="mf-btn mf-btn-primary ${confirmResetBtn.extraCls}" id="btn-confirm-reset-suite" ${confirmResetBtn.attrs}>
+              ${confirmResetBtn.html}
+            </button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
   if (uiState.modal === "new-contract") {
     const submitBtn = guardedBtn("submit-new-contract", guard, "Create Contract", { busyText: "Creating…" });
     return `
@@ -1895,12 +1970,20 @@ function render(): void {
   if (!uiState.payload) {
     root.innerHTML = `
       <div class="mf-stage mf-stage--app">
-        <div class="mf-ambient-stage"><div class="mf-ambient-orb mf-orb-1"></div><div class="mf-ambient-orb mf-orb-2"></div></div>
+        <div class="mf-ambient-stage" aria-hidden="true">
+          <div class="mf-ambient-orb mf-orb-1" aria-hidden="true"></div>
+          <div class="mf-ambient-orb mf-orb-2" aria-hidden="true"></div>
+        </div>
         <div class="mf-shell mf-shell--app" style="align-items:center;justify-content:center;padding:40px;">
-          <div class="mf-card" style="max-width:440px;text-align:center;align-items:center;">
+          <div class="mf-card" style="max-width:460px;width:100%;text-align:center;align-items:center;">
             <div class="mf-brand-mark">${ICONS.brand}</div>
             <h2 class="mf-section-title">Connecting Builder Suite…</h2>
             <p class="mf-section-sub">Checking attached folder, GitHub repo, and platform context.</p>
+            ${renderLiveProgressBar({
+              label: "Initializing workspace context…",
+              indeterminate: true,
+              compact: true,
+            })}
           </div>
         </div>
       </div>
@@ -1912,6 +1995,7 @@ function render(): void {
   const isWeb = p.project.platform === "web";
   const guard = getActionGuardState();
   const topRefreshBtn = guardedBtn("refresh-top", guard, `${ICONS.refresh} Refresh`, { busyText: "Refreshing…" });
+  const topResetBtn = guardedBtn("reset-suite", guard, `${ICONS.reset} Reset`, { busyText: "Restarting…" });
   const topDemoBtn = guardedBtn("load-demo", guard, "Demo", { busyText: "Loading…" });
   let mainContent = "";
   if (uiState.screen === "setup-project") {
@@ -1930,10 +2014,10 @@ function render(): void {
 
   root.innerHTML = `
     <div class="mf-stage mf-stage--app" data-chrome="${uiState.chrome}">
-      <div class="mf-ambient-stage">
-        <div class="mf-ambient-orb mf-orb-1"></div>
-        <div class="mf-ambient-orb mf-orb-2"></div>
-        <div class="mf-ambient-orb mf-orb-3"></div>
+      <div class="mf-ambient-stage" aria-hidden="true">
+        <div class="mf-ambient-orb mf-orb-1" aria-hidden="true"></div>
+        <div class="mf-ambient-orb mf-orb-2" aria-hidden="true"></div>
+        <div class="mf-ambient-orb mf-orb-3" aria-hidden="true"></div>
       </div>
 
       <!-- Sticky Mobile Header (<= 768px) -->
@@ -1942,7 +2026,10 @@ function render(): void {
           <button type="button" class="mf-icon-btn" id="btn-open-mobile-drawer" aria-label="Open menu">${ICONS.menu}</button>
           <h1 class="mf-mobile-header-title">${esc(screenTitle())}</h1>
         </div>
-        <button type="button" class="mf-icon-btn" id="btn-mobile-refresh" aria-label="Refresh">${ICONS.refresh}</button>
+        <div class="mf-mobile-header-actions">
+          <button type="button" class="mf-icon-btn" id="btn-mobile-refresh" aria-label="Refresh">${ICONS.refresh}</button>
+          <button type="button" class="mf-icon-btn" id="btn-mobile-reset" aria-label="Reset Builder Suite">${ICONS.reset}</button>
+        </div>
       </header>
 
       <div class="mf-shell mf-shell--app" data-chrome="${uiState.chrome}">
@@ -1967,6 +2054,9 @@ function render(): void {
             <div class="mf-toolbar-group">
               <button type="button" class="mf-btn mf-btn-frosted ${topRefreshBtn.extraCls}" id="btn-refresh-suite" ${topRefreshBtn.attrs}>
                 ${topRefreshBtn.html}
+              </button>
+              <button type="button" class="mf-btn mf-btn-frosted ${topResetBtn.extraCls}" id="btn-reset-suite" ${topResetBtn.attrs}>
+                ${topResetBtn.html}
               </button>
               <button type="button" class="mf-btn mf-btn-frosted ${topDemoBtn.extraCls}" id="btn-top-demo" ${topDemoBtn.attrs}>
                 ${topDemoBtn.html}
@@ -2085,7 +2175,7 @@ async function handleConfirmProject(): Promise<void> {
       try {
         const res = await callServer("bs_confirm_project", {
           projectName: projectName || "Project",
-          sourceType: isDemo ? "demo" : uiState.setup.sourceTab,
+          sourceType: isDemo ? undefined : uiState.setup.sourceTab,
           localPath: localPath || undefined,
           githubUrl: githubUrl || undefined,
           platform: uiState.setup.platform,
@@ -2378,6 +2468,18 @@ function bindEvents(): void {
   document.getElementById("btn-mobile-refresh")?.addEventListener("click", () => doRefresh("refresh-top"));
   document.getElementById("btn-launch-refresh")?.addEventListener("click", () => doRefresh("refresh-launch"));
 
+  const openResetConfirmModal = () => {
+    uiState.mobileDrawerOpen = false;
+    uiState.modal = "confirm-reset";
+    uiState.modalError = "";
+    render();
+  };
+  document.getElementById("btn-reset-suite")?.addEventListener("click", openResetConfirmModal);
+  document.getElementById("btn-mobile-reset")?.addEventListener("click", openResetConfirmModal);
+  document.querySelectorAll<HTMLElement>("[data-reset-suite]").forEach((btn) => {
+    btn.addEventListener("click", openResetConfirmModal);
+  });
+
   document.getElementById("btn-copy-launch-prompt")?.addEventListener("click", async () => {
     const p = uiState.payload!;
     const fallback = `Start Builder Suite on ${p.project.projectName} (${p.project.platformLabel}) for ${uiState.screen}.`;
@@ -2572,7 +2674,6 @@ function bindEvents(): void {
   });
 
   document.getElementById("btn-confirm-project")?.addEventListener("click", handleConfirmProject);
-  document.getElementById("dock-confirm-project")?.addEventListener("click", handleConfirmProject);
 
   // ── SCREEN 2 EVENTS ───────────────────────────────────────────────────────
   const syncAutoBranchDefault = (wasReadOnly: boolean) => {
@@ -3202,6 +3303,91 @@ function bindEvents(): void {
   document.getElementById("modal-backdrop")?.addEventListener("click", (e) => {
     if (e.target === e.currentTarget) closeModal();
   });
+  document.getElementById("btn-confirm-reset-suite")?.addEventListener("click", () =>
+    runGuardedAction(
+      "confirm-reset-suite",
+      async () => {
+        const projectPath = uiState.pinnedProjectPath || uiState.payload?.project.localPath || undefined;
+        let serverPayload: SuitePayload | null = null;
+        if (uiState.canServerTools) {
+          try {
+            const res = await callServer("bs_reset_session", projectPath ? { projectPath } : {});
+            if (res && typeof res === "object") {
+              serverPayload = res as SuitePayload;
+            }
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            uiState.modalError = msg || "Could not restart Builder Suite session.";
+            showToast(uiState.modalError, "error");
+            return false;
+          }
+        }
+
+        // Invalidate any in-flight background poll so stale responses cannot overwrite Screen 1
+        projectPinEpoch++;
+        uiState.modal = null;
+        uiState.modalError = "";
+        uiState.mobileDrawerOpen = false;
+        uiState.feedbackBanner = null;
+        uiState.lastLaunchPrompt = "";
+        uiState.lastSentNote = "";
+        uiState.fb.drawerReqId = null;
+        uiState.fb.composerDraft = "";
+        uiState.fb.alignFeedbackDraft = "";
+        uiState.ec.drawerCauseId = null;
+        uiState.sec.drawerFingerprint = null;
+        uiState.sec.configDirty = false;
+        uiState.sec.errorMessage = "";
+        uiState.sec.scanning = false;
+        uiState.sec.allowLocalDev = false;
+        uiState.opt.steeringDraft = "";
+        uiState.opt.criteriaDirty = false;
+        uiState.opt.cloudDirty = false;
+        uiState.opt.scopeDirtyForRerun = false;
+        uiState.opt.freshAssessmentPending = false;
+        uiState.setup.blockerMessage = "";
+        uiState.setup.branchTouched = false;
+        uiState.setup.sourceExpanded = null;
+        uiState.setup.platformExpanded = null;
+        uiState.setup.taskBrief = "";
+        uiState.setup.customFocusArea = "";
+        recentSentPrompts.clear();
+        recentSentGroups.clear();
+        actionCooldownUntil.clear();
+
+        if (serverPayload) {
+          syncDraftsFromPayload(serverPayload, true, true);
+        } else if (!uiState.canServerTools && uiState.payload) {
+          uiState.payload = {
+            ...uiState.payload,
+            project: {
+              ...uiState.payload.project,
+              confirmed: false,
+              confirmedAt: null,
+            },
+            workflow: {
+              ...uiState.payload.workflow,
+              confirmed: false,
+              confirmedAt: null,
+              taskBrief: "",
+              customFocusArea: "",
+              stageStatus: {},
+            },
+            activity: null,
+            lastCompletedActivity: null,
+            agentNote: null,
+            focusScreen: "setup-project",
+          };
+          lastPollFingerprint = computePayloadFingerprint(uiState.payload);
+        }
+
+        uiState.screen = "setup-project";
+        showToast("Restarted Builder Suite from Screen 1 ✓", "success");
+        return true;
+      },
+      { cooldownMs: 1200, setGlobalBusy: true }
+    )
+  );
   document.getElementById("btn-submit-new-contract")?.addEventListener("click", () => {
     const title = (document.getElementById("m-contract-title") as HTMLInputElement)?.value.trim();
     const target = (document.getElementById("m-contract-target") as HTMLInputElement)?.value.trim();
@@ -4676,6 +4862,13 @@ function bindEvents(): void {
     uiState.sec.errorMessage = "";
   });
 
+  document.getElementById("chk-sec-allow-local-dev")?.addEventListener("change", (e) => {
+    uiState.sec.allowLocalDev = (e.target as HTMLInputElement).checked;
+    uiState.sec.configDirty = true;
+    uiState.sec.errorMessage = "";
+    render();
+  });
+
   document.getElementById("chk-sec-ext-tools")?.addEventListener("change", (e) => {
     uiState.sec.runExternalTools = (e.target as HTMLInputElement).checked;
     uiState.sec.configDirty = true;
@@ -4686,6 +4879,21 @@ function bindEvents(): void {
     uiState.sec.configDirty = true;
   });
 
+  const validateSecLiveUrlInput = (liveUrl: string): string => {
+    if (!liveUrl) {
+      return uiState.sec.allowLocalDev
+        ? "Enter an https:// URL (or http://localhost / 127.0.0.1) before scanning, or switch to Local Codebase Only."
+        : "Enter a public https:// URL before scanning (or check 'Allow local dev server' for http://localhost / 127.0.0.1, or switch to Local Codebase Only).";
+    }
+    if (!uiState.sec.allowLocalDev && !/^https:\/\//i.test(liveUrl)) {
+      return "Live URL must start with https:// by default. Check 'Allow local dev server (http://localhost / 127.0.0.1)' to audit a local dev server.";
+    }
+    if (uiState.sec.allowLocalDev && !/^https?:\/\//i.test(liveUrl)) {
+      return "Enter a valid https:// URL or http://localhost / http://127.0.0.1 local dev URL.";
+    }
+    return "";
+  };
+
   const handleSecRunScan = () => {
     const p = uiState.payload;
     if (!p || p.project.platform !== "web") {
@@ -4694,11 +4902,14 @@ function bindEvents(): void {
     }
     const needsUrl = uiState.sec.scope === "repo-and-url" || uiState.sec.scope === "url-only";
     const liveUrl = uiState.sec.liveUrl.trim();
-    if (needsUrl && !liveUrl) {
-      uiState.sec.errorMessage = "Enter a Live HTTPS URL (or http://localhost for local dev) before scanning, or switch to Local Codebase Only.";
-      render();
-      document.getElementById("sec-live-url")?.focus();
-      return;
+    if (needsUrl) {
+      const urlErr = validateSecLiveUrlInput(liveUrl);
+      if (urlErr) {
+        uiState.sec.errorMessage = urlErr;
+        render();
+        document.getElementById("sec-live-url")?.focus();
+        return;
+      }
     }
     const extraUrls = needsUrl ? parseSecExtraUrls(uiState.sec.extraUrlsText) : [];
     return runGuardedAction(
@@ -4718,6 +4929,7 @@ function bindEvents(): void {
             scanRepo: uiState.sec.scope !== "url-only",
             liveUrl: needsUrl ? liveUrl : undefined,
             extraUrls: extraUrls.length > 0 ? extraUrls : undefined,
+            allowLocalDev: uiState.sec.allowLocalDev,
             runExternalTools: uiState.sec.runExternalTools,
             skipTls: uiState.sec.skipTls,
             skipDns: uiState.sec.skipDns,
@@ -4763,11 +4975,14 @@ function bindEvents(): void {
     }
     const needsUrl = uiState.sec.scope === "repo-and-url" || uiState.sec.scope === "url-only";
     const liveUrl = uiState.sec.liveUrl.trim();
-    if (needsUrl && !liveUrl) {
-      uiState.sec.errorMessage = "Enter a Live HTTPS URL (or http://localhost for local dev) before starting the audit, or switch to Local Codebase Only.";
-      render();
-      document.getElementById("sec-live-url")?.focus();
-      return;
+    if (needsUrl) {
+      const urlErr = validateSecLiveUrlInput(liveUrl);
+      if (urlErr) {
+        uiState.sec.errorMessage = urlErr;
+        render();
+        document.getElementById("sec-live-url")?.focus();
+        return;
+      }
     }
     const extraUrls = needsUrl ? parseSecExtraUrls(uiState.sec.extraUrlsText) : [];
     return runGuardedAction(
@@ -4790,11 +5005,13 @@ function bindEvents(): void {
 
         const promptLines = [
           `Start **4. Security Audit (Web Apps Only)** on **${p.project.projectName}** (${p.project.platformLabel}) using the \`security-audit\` skill — strictly defensive, non-exploitative 6-phase 360° wrap-around:`,
-          p.localPath ? `- Local Folder: \`${p.localPath}\`` : null,
+          p.project.localPath ? `- Local Folder: \`${p.project.localPath}\`` : null,
           `- Scope: **${scopeLabel}**`,
           needsUrl ? `- Live URL: ${liveUrl}` : null,
           extraUrls.length > 0 ? `- Extra Same-Host Paths: ${extraUrls.join(", ")}` : null,
-          `- Options: read-only npm audit=${uiState.sec.runExternalTools ? "ON" : "OFF"}, baseline comparison=${uiState.sec.useBaseline ? "ON" : "OFF"}`,
+          `- Options: read-only npm audit=${uiState.sec.runExternalTools ? "ON" : "OFF"}, baseline comparison=${uiState.sec.useBaseline ? "ON" : "OFF"}${
+            needsUrl ? `, allowLocalDev=${uiState.sec.allowLocalDev ? "ON" : "OFF"}` : ""
+          }`,
           `- Run Phase 2 deterministic scan via \`sec_run_audit\`, then perform Phase 3 deep agentic access-point, BOLA/BFLA, auth, SSRF, API/LLM & business-logic review (promoting confirmed findings via \`sec_record_finding\`), update live progress via \`bs_update_progress\`, and open the results with \`open_builder_suite(screen="security-audit", subview="findings")\`. Never attack, exploit, fuzz, or expose raw secrets.`,
         ]
           .filter(Boolean)
@@ -5015,6 +5232,14 @@ function bindEvents(): void {
 // SEP-1865 MCP APP HANDSHAKE & STANDALONE PREVIEW BOOTSTRAP
 // ============================================================================
 async function boot(): Promise<void> {
+  window.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && uiState.modal) {
+      uiState.modal = null;
+      uiState.modalError = "";
+      render();
+    }
+  });
+
   // Support direct static visual QA / screenshot rendering with injected state
   const previewPayload = (window as any).__BUILDER_SUITE_INITIAL_STATE__ as SuitePayload | undefined;
   if (previewPayload) {

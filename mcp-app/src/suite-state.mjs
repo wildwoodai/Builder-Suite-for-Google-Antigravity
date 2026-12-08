@@ -119,6 +119,7 @@ function defaultSecurityAuditConfig() {
     scope: "repo-only",
     liveUrl: "",
     extraUrls: [],
+    allowLocalDev: false,
     runExternalTools: false,
     skipTls: false,
     skipDns: false,
@@ -955,8 +956,6 @@ export class BuilderSuiteManager {
       return this._normalizeProjectRecord(null, recent);
     }
 
-    const raw = readJson(this.projectFile, null);
-    if (raw) return this._normalizeProjectRecord(raw, recent);
     if (recent.length > 0) {
       const topScope = recent[0].localPath || recent[0].githubSlug || recent[0].githubUrl || "";
       if (topScope) {
@@ -964,6 +963,8 @@ export class BuilderSuiteManager {
         if (topScoped) return this._normalizeProjectRecord(topScoped, recent);
       }
     }
+    const raw = readJson(this.projectFile, null);
+    if (raw) return this._normalizeProjectRecord(raw, recent);
     return this._normalizeProjectRecord(null, recent);
   }
 
@@ -1088,14 +1089,29 @@ export class BuilderSuiteManager {
     const targetScope = cleanLocal || (parsedGh ? parsedGh.slug || parsedGh.url : "") || "";
     const prev = targetScope ? this.readProjectState(targetScope) : this.readProjectState();
     const resolvedPlatform = VALID_PLATFORM_IDS.has(platform) ? platform : prev.platform || "web";
+    // Demo records are created strictly by seedFullSuiteDemo(); coerce/ignore any external sourceType: "demo",
+    // while preserving an existing verified demo project strictly on ecDemoRoot across Reset -> Confirm.
+    const rawSource = typeof sourceType === "string" ? sourceType.trim().toLowerCase() : "";
+    const isVerifiedDemo = Boolean(
+      prev.sourceType === "demo" && cleanLocal && sameCanonicalPath(cleanLocal, this.ecDemoRoot)
+    );
+    const sanitizedSource =
+      rawSource === "github"
+        ? "github"
+        : rawSource === "folder" || rawSource === "local"
+          ? "folder"
+          : "";
+    const prevNonDemoSource = prev.sourceType === "github" || prev.sourceType === "folder" ? prev.sourceType : "";
     const resolvedSource =
-      sourceType || (cleanLocal ? "folder" : parsedGh ? "github" : prev.sourceType || "folder");
+      isVerifiedDemo && rawSource !== "github"
+        ? "demo"
+        : sanitizedSource || (cleanLocal ? "folder" : parsedGh ? "github" : prevNonDemoSource || "folder");
     const cleanName =
       String(projectName || "").trim() ||
       prev.projectName ||
       (parsedGh ? parsedGh.repo : cleanLocal ? path.basename(cleanLocal) : "Untitled Project");
 
-    if (!cleanLocal && !parsedGh && resolvedSource !== "demo") {
+    if (!cleanLocal && !parsedGh) {
       throw new Error("Please select a local project folder or paste a GitHub repository URL before confirming.");
     }
 
@@ -1278,31 +1294,33 @@ export class BuilderSuiteManager {
 
   readWorkflowState(projectScope = null) {
     const cleanScope = projectScope && String(projectScope).trim() ? String(projectScope).trim() : "";
+    const effScope = cleanScope || this._resolveEffectiveProjectScope(null);
     let raw = null;
-    if (cleanScope) {
-      const key = this.projectScopeKey(cleanScope);
-      raw = readJson(path.join(this.projectDirForScope(cleanScope), "workflow.json"), null);
+    if (effScope) {
+      const scopeKey = this.projectScopeKey(effScope);
+      raw = readJson(path.join(this.projectDirForScope(effScope), "workflow.json"), null);
       if (!raw) {
-        // Only read legacy global workflow.json if it explicitly carries THIS project's key
-        // (or is a true pre-upgrade file with no projectKey whose legacy project.json matches THIS project)
+        // Legacy global workflow.json fallback ONLY if its projectKey strictly matches scopeKey
+        // (or is a true pre-upgrade file with no projectKey whose legacy project.json matches scopeKey)
         const legacyWf = readJson(this.workflowFile, null);
         if (legacyWf) {
           if (legacyWf.projectKey) {
-            if (legacyWf.projectKey === key) raw = legacyWf;
+            if (legacyWf.projectKey === scopeKey) raw = legacyWf;
           } else {
             const legacyProj = readJson(this.projectFile, null);
             const legacyScope =
               legacyProj?.localPath || legacyProj?.githubSlug || legacyProj?.githubUrl || legacyProj?.projectName || "";
-            if (legacyScope && this.projectScopeKey(legacyScope) === key) {
+            if (legacyScope && this.projectScopeKey(legacyScope) === scopeKey) {
               raw = legacyWf;
             }
           }
         }
       }
     } else {
-      const p = this.readProjectState();
-      const scope = p.localPath || p.githubSlug || p.githubUrl || p.projectName || "";
-      raw = (scope ? readJson(path.join(this.projectDirForScope(scope), "workflow.json"), null) : null) || readJson(this.workflowFile, null);
+      const legacyWf = readJson(this.workflowFile, null);
+      if (legacyWf && !legacyWf.projectKey) {
+        raw = legacyWf;
+      }
     }
 
     const defaults = defaultWorkflowState();
@@ -1672,19 +1690,20 @@ export class BuilderSuiteManager {
   }
 
   readRawActivity(projectPathOrName = null) {
-    const cleanScope = projectPathOrName && String(projectPathOrName).trim() ? String(projectPathOrName).trim() : "";
-    const scoped = readJson(this.activityFileForProject(cleanScope || null), null);
+    const effScope = this._resolveEffectiveProjectScope(projectPathOrName);
+    const scoped = readJson(this.activityFileForProject(effScope || null), null);
     if (scoped) return scoped;
-    // Fallback to legacy global activity.json ONLY if its projectKey explicitly matches scopeKey
+    // Fallback to legacy global activity.json ONLY if its projectKey strictly matches scopeKey
     const legacy = readJson(this.activityFile, null);
     if (!legacy) return null;
-    if (cleanScope) {
-      const scopeKey = this.projectScopeKey(cleanScope);
+    if (effScope) {
+      const scopeKey = this.projectScopeKey(effScope);
       if (!legacy.projectKey || legacy.projectKey !== scopeKey) {
         return null;
       }
       return legacy;
     }
+    if (legacy.projectKey) return null;
     return legacy;
   }
 
@@ -1722,11 +1741,41 @@ export class BuilderSuiteManager {
   readAgentNote(projectPathOrName = null) {
     const raw = readJson(this.agentNoteFile, null);
     if (!raw) return null;
-    const cleanScope = projectPathOrName && String(projectPathOrName).trim() ? String(projectPathOrName).trim() : "";
-    const key = this.projectScopeKey(cleanScope || null);
+    const effScope = this._resolveEffectiveProjectScope(projectPathOrName);
+    const key = this.projectScopeKey(effScope || null);
     if (raw.byProject && raw.byProject[key]?.note) return raw.byProject[key];
-    if (raw.note && (raw.projectKey === key || (!cleanScope && !raw.projectKey))) return raw;
+    if (raw.note && (raw.projectKey === key || (!effScope && !raw.projectKey))) return raw;
     return null;
+  }
+
+  clearAgentNote(projectPathOrName = null) {
+    const raw = readJson(this.agentNoteFile, null);
+    if (!raw || typeof raw !== "object") return;
+    const effScope = this._resolveEffectiveProjectScope(projectPathOrName);
+    const key = this.projectScopeKey(effScope || null);
+    const byProject = raw.byProject && typeof raw.byProject === "object" ? { ...raw.byProject } : {};
+    let changed = false;
+    if (key in byProject) {
+      delete byProject[key];
+      changed = true;
+    }
+    const next = {
+      latestKey: raw.latestKey === key ? null : raw.latestKey || null,
+      byProject,
+    };
+    if (raw.note) {
+      if (raw.projectKey === key || (!effScope && !raw.projectKey)) {
+        changed = true;
+      } else {
+        next.note = raw.note;
+        if (raw.projectKey) next.projectKey = raw.projectKey;
+        if (raw.tool) next.tool = raw.tool;
+        if (raw.updatedAt) next.updatedAt = raw.updatedAt;
+      }
+    }
+    if (changed) {
+      writeJsonAtomic(this.agentNoteFile, next);
+    }
   }
 
   writeActivity(patch) {
@@ -1855,7 +1904,11 @@ export class BuilderSuiteManager {
       path.join(this.dataDir, "projects", scopeKey),
       path.join(this.dataDir, "feature-builder", "contracts", scopeKey),
     ];
-    if (projState?.sourceType === "demo") {
+    if (
+      projState?.sourceType === "demo" &&
+      projState.localPath &&
+      sameCanonicalPath(projState.localPath, this.ecDemoRoot)
+    ) {
       allowedRoots.push(this.demoDir);
     }
     const projRoot =
@@ -1888,8 +1941,12 @@ export class BuilderSuiteManager {
     if (projRoot) {
       roots.push(projRoot);
     }
-    if (projState?.sourceType === "demo") {
-      roots.push(this.demoDir, os.tmpdir());
+    if (
+      projState?.sourceType === "demo" &&
+      projState.localPath &&
+      sameCanonicalPath(projState.localPath, this.ecDemoRoot)
+    ) {
+      roots.push(path.join(this.demoDir, "fb-shots"));
     }
     return roots;
   }
@@ -3151,13 +3208,14 @@ export class BuilderSuiteManager {
   ecReadRegistry(projectScope = null) {
     const scopeStr = this._resolveEffectiveProjectScope(projectScope);
     if (!scopeStr) {
-      return { activeTargetId: null, targets: [] };
+      return { activeTargetId: null, pinnedByUser: false, targets: [] };
     }
     const scopedFile = path.join(this.projectDirForScope(scopeStr), "error-checker.json");
     const scoped = readJson(scopedFile, null);
     if (scoped) {
       return {
         activeTargetId: scoped.activeTargetId || null,
+        pinnedByUser: Boolean(scoped.pinnedByUser),
         targets: Array.isArray(scoped.targets) ? scoped.targets : [],
       };
     }
@@ -3185,7 +3243,7 @@ export class BuilderSuiteManager {
           legacy?.activeTargetId && migrated.some((t) => t.id === legacy.activeTargetId)
             ? legacy.activeTargetId
             : migrated[0].id;
-        const migratedReg = { activeTargetId: activeId, targets: migrated.slice(0, 10) };
+        const migratedReg = { activeTargetId: activeId, pinnedByUser: false, targets: migrated.slice(0, 10) };
         writeJsonAtomic(scopedFile, migratedReg);
         if (legacy && legacy.activeTargetId !== null) {
           writeJsonAtomic(this.ecRegistryFile, {
@@ -3197,10 +3255,10 @@ export class BuilderSuiteManager {
       }
     }
     // Never fall back to another project's legacy global error-checker/sessions.json!
-    return { activeTargetId: null, targets: [] };
+    return { activeTargetId: null, pinnedByUser: false, targets: [] };
   }
 
-  ecRememberTarget(target, projectScope = null) {
+  ecRememberTarget(target, projectScope = null, { pinnedByUser = false } = {}) {
     if (!target || !target.id) return;
     const scope = projectScope || target.project || "";
     if (scope && String(scope).trim()) {
@@ -3211,10 +3269,11 @@ export class BuilderSuiteManager {
         if (target.run && !this._ecPathAllowedForProject(target.run, scopeStr)) return;
       }
       const scopedFile = path.join(this.projectDirForScope(scopeStr), "error-checker.json");
-      const prevScoped = readJson(scopedFile, { activeTargetId: null, targets: [] });
+      const prevScoped = readJson(scopedFile, { activeTargetId: null, pinnedByUser: false, targets: [] });
       const prevTargets = (Array.isArray(prevScoped?.targets) ? prevScoped.targets : []).filter((t) => t.id !== target.id);
       writeJsonAtomic(scopedFile, {
         activeTargetId: target.id,
+        pinnedByUser: Boolean(pinnedByUser),
         targets: [target, ...prevTargets].slice(0, 10),
       });
     }
@@ -3228,6 +3287,97 @@ export class BuilderSuiteManager {
     });
   }
 
+  _ecSessionFreshnessMtime(absDir, isSession) {
+    let maxMtime = 0;
+    const ignorableFsCodes = new Set(["ENOENT", "EACCES", "EPERM", "ENOTDIR"]);
+    const bump = (p) => {
+      if (!p || !fs.existsSync(p)) return;
+      try {
+        const st = fs.statSync(p);
+        if (Number.isFinite(st.mtimeMs) && st.mtimeMs > maxMtime) {
+          maxMtime = st.mtimeMs;
+        }
+      } catch (err) {
+        if (!ignorableFsCodes.has(err?.code)) throw err;
+      }
+    };
+    bump(absDir);
+    if (isSession) {
+      const sessionJson = path.join(absDir, "session.json");
+      if (isFile(sessionJson)) bump(sessionJson);
+      if (isDir(absDir)) {
+        let entries = [];
+        try {
+          entries = fs.readdirSync(absDir, { withFileTypes: true });
+        } catch (err) {
+          if (!ignorableFsCodes.has(err?.code)) throw err;
+        }
+        for (const child of entries) {
+          if (!child.isDirectory()) continue;
+          const childDir = path.join(absDir, child.name);
+          const ledgerPath = path.join(childDir, "ledger.jsonl");
+          if (isFile(ledgerPath)) {
+            bump(childDir);
+            bump(ledgerPath);
+          }
+        }
+      }
+    } else {
+      const singleLedger = path.join(absDir, "ledger.jsonl");
+      if (isFile(singleLedger)) bump(singleLedger);
+    }
+    return maxMtime;
+  }
+
+  _ecReadActiveRunMarker(canonProject) {
+    if (!canonProject || !isDir(canonProject)) return { exists: false, activePath: "", mtimeMs: 0 };
+    const qaDir = path.join(canonProject, this.engines.ecProject.QA_DIR);
+    const markerPath = path.join(qaDir, ".active-run");
+    if (!isFile(markerPath)) return { exists: false, activePath: "", mtimeMs: 0 };
+    const ignorableFsCodes = new Set(["ENOENT", "EACCES", "EPERM", "ENOTDIR"]);
+    let mtimeMs = 0;
+    let rawText = "";
+    try {
+      mtimeMs = fs.statSync(markerPath).mtimeMs || 0;
+      rawText = fs.readFileSync(markerPath, "utf8").trim();
+    } catch (err) {
+      if (!ignorableFsCodes.has(err?.code)) throw err;
+      return { exists: true, activePath: "", mtimeMs };
+    }
+    if (!rawText) return { exists: true, activePath: "", mtimeMs };
+    let rawCandidate = "";
+    if (rawText.startsWith("{")) {
+      try {
+        const parsed = JSON.parse(rawText);
+        rawCandidate = String(
+          parsed?.session || parsed?.sessionDir || parsed?.run || parsed?.runDir || parsed?.path || parsed?.dir || ""
+        ).trim();
+      } catch (err) {
+        if (!(err instanceof SyntaxError)) throw err;
+        return { exists: true, activePath: "", mtimeMs };
+      }
+    } else {
+      rawCandidate = rawText.split(/\r?\n/).map((l) => l.trim()).find(Boolean) || "";
+    }
+    if (!rawCandidate || rawCandidate.includes("\0")) {
+      return { exists: true, activePath: "", mtimeMs };
+    }
+    const candidates = path.isAbsolute(rawCandidate)
+      ? [rawCandidate]
+      : [
+          path.resolve(canonProject, rawCandidate),
+          path.resolve(qaDir, rawCandidate),
+          path.resolve(qaDir, "runs", rawCandidate),
+        ];
+    for (const cand of candidates) {
+      const canon = canonicalPath(cand);
+      if (canon && isDir(canon) && this._ecPathAllowedForProject(canon, canonProject)) {
+        return { exists: true, activePath: canon, mtimeMs };
+      }
+    }
+    return { exists: true, activePath: "", mtimeMs };
+  }
+
   ecDiscoverSessionsForProject(projectRoot) {
     const out = [];
     if (!projectRoot || !isDir(projectRoot)) return out;
@@ -3237,7 +3387,7 @@ export class BuilderSuiteManager {
 
     const profile = readJson(path.join(qaDir, "profile.json"), null);
     const appName = profile?.app || path.basename(canonProject);
-    const hasActiveMarker = isFile(path.join(qaDir, ".active-run"));
+    const activeMarker = this._ecReadActiveRunMarker(canonProject);
 
     const runsDir = path.join(qaDir, "runs");
     if (isDir(runsDir)) {
@@ -3252,11 +3402,13 @@ export class BuilderSuiteManager {
           );
         const isSingle = isFile(path.join(abs, "ledger.jsonl"));
         if (!isSession && !isSingle) continue;
-        let mtime = 0;
-        try {
-          mtime = fs.statSync(abs).mtimeMs;
-        } catch {
-          mtime = 0;
+        const isActiveRun = Boolean(
+          activeMarker.activePath &&
+            (sameCanonicalPath(abs, activeMarker.activePath) || isInsideRoot(activeMarker.activePath, abs))
+        );
+        let mtime = this._ecSessionFreshnessMtime(abs, isSession);
+        if (isActiveRun && activeMarker.mtimeMs > mtime) {
+          mtime = activeMarker.mtimeMs;
         }
         out.push({
           id: sha16(`${isSession ? "session" : "run"}|${abs}`),
@@ -3267,7 +3419,8 @@ export class BuilderSuiteManager {
           session: isSession ? abs : null,
           run: isSingle ? abs : null,
           against: null,
-          hasActiveMarker,
+          isActiveRun,
+          hasActiveMarker: activeMarker.activePath ? isActiveRun : activeMarker.exists,
           mtime,
         });
       }
@@ -3302,11 +3455,14 @@ export class BuilderSuiteManager {
           ((t.session && isDir(t.session) && this._ecPathAllowedForProject(t.session, resolvedScopeDir)) ||
             (t.run && isDir(t.run) && this._ecPathAllowedForProject(t.run, resolvedScopeDir)))
         ) {
+          const canonSess = t.session ? canonicalPath(t.session) : null;
+          const canonRun = t.run ? canonicalPath(t.run) : null;
           seen.set(t.id, {
             ...t,
             project: canonicalPath(t.project),
-            session: t.session ? canonicalPath(t.session) : null,
-            run: t.run ? canonicalPath(t.run) : null,
+            session: canonSess,
+            run: canonRun,
+            mtime: this._ecSessionFreshnessMtime(canonSess || canonRun, Boolean(canonSess)),
           });
         }
       }
@@ -3353,11 +3509,14 @@ export class BuilderSuiteManager {
           ((t.session && isDir(t.session) && this._ecPathAllowedForProject(t.session, proj)) ||
             (t.run && isDir(t.run) && this._ecPathAllowedForProject(t.run, proj)))
         ) {
+          const canonSess = t.session ? canonicalPath(t.session) : null;
+          const canonRun = t.run ? canonicalPath(t.run) : null;
           seen.set(t.id, {
             ...t,
             project: canonicalPath(t.project),
-            session: t.session ? canonicalPath(t.session) : null,
-            run: t.run ? canonicalPath(t.run) : null,
+            session: canonSess,
+            run: canonRun,
+            mtime: this._ecSessionFreshnessMtime(canonSess || canonRun, Boolean(canonSess)),
           });
         }
       }
@@ -3408,7 +3567,7 @@ export class BuilderSuiteManager {
           against,
           hasActiveMarker: isFile(path.join(scopedLocal, this.engines.ecProject.QA_DIR, ".active-run")),
         };
-        this.ecRememberTarget(target, scopedLocal);
+        this.ecRememberTarget(target, scopedLocal, { pinnedByUser: true });
         return { target, sessions: this.ecListSessions({ rootPaths, projectScope: scopedLocal }) };
       }
     }
@@ -3417,19 +3576,64 @@ export class BuilderSuiteManager {
     if (safeOpts.targetId) {
       const found = sessions.find((s) => s.id === safeOpts.targetId);
       if (found) {
-        this.ecRememberTarget(found, scopedLocal || effScope);
+        this.ecRememberTarget(found, scopedLocal || effScope, { pinnedByUser: true });
         return { target: found, sessions };
       }
     }
 
     const reg = this.ecReadRegistry(scopedLocal || effScope);
     const activeId = reg.activeTargetId;
-    if (activeId) {
-      const found = sessions.find((s) => s.id === activeId);
-      if (found) return { target: found, sessions };
+    const pinnedByUser = Boolean(reg.pinnedByUser);
+    const cachedTarget = activeId ? sessions.find((s) => s.id === activeId) : null;
+    const realSessions = sessions.filter((s) => !s.isDemo);
+    const candidatePool = realSessions.length > 0 ? realSessions : sessions;
+    const freshestSession =
+      candidatePool
+        .slice()
+        .sort((a, b) => (Number(b.mtime) || 0) - (Number(a.mtime) || 0))[0] || null;
+    const activeRunSession = candidatePool.find((s) => s.isActiveRun) || sessions.find((s) => s.isActiveRun) || null;
+
+    // 1. If `.active-run` points to a valid active session:
+    //    - Respect an explicit user pin unless `.active-run` points to a strictly newer active run.
+    //    - Otherwise prefer the active run (or an even newer non-demo session on disk).
+    if (activeRunSession) {
+      const activeMtime = Number(activeRunSession.mtime) || 0;
+      const cachedMtime = Number(cachedTarget?.mtime) || 0;
+      const freshestMtime = Number(freshestSession?.mtime) || 0;
+      if (cachedTarget && pinnedByUser) {
+        if (activeRunSession.id !== cachedTarget.id && activeMtime > cachedMtime) {
+          this.ecRememberTarget(activeRunSession, scopedLocal || effScope, { pinnedByUser: false });
+          return { target: activeRunSession, sessions };
+        }
+        return { target: cachedTarget, sessions };
+      }
+      const preferred =
+        freshestSession && freshestSession.id !== activeRunSession.id && freshestMtime > activeMtime
+          ? freshestSession
+          : activeRunSession;
+      if (!cachedTarget || preferred.id !== cachedTarget.id) {
+        this.ecRememberTarget(preferred, scopedLocal || effScope, { pinnedByUser: false });
+      }
+      return { target: preferred, sessions };
     }
 
-    const realFirst = sessions.find((s) => !s.isDemo) || sessions[0] || null;
+    // 2. If a cached target exists:
+    //    - Keep explicit user pins (`pinnedByUser: true`) unless overridden above by a newer `.active-run`.
+    //    - Otherwise auto-upgrade to any strictly newer discovered session on disk.
+    if (cachedTarget) {
+      if (pinnedByUser) {
+        return { target: cachedTarget, sessions };
+      }
+      const cachedMtime = Number(cachedTarget.mtime) || 0;
+      const freshestMtime = Number(freshestSession?.mtime) || 0;
+      if (freshestSession && freshestSession.id !== cachedTarget.id && freshestMtime > cachedMtime) {
+        this.ecRememberTarget(freshestSession, scopedLocal || effScope, { pinnedByUser: false });
+        return { target: freshestSession, sessions };
+      }
+      return { target: cachedTarget, sessions };
+    }
+
+    const realFirst = freshestSession || sessions.find((s) => !s.isDemo) || sessions[0] || null;
     return { target: realFirst, sessions };
   }
 
@@ -4426,6 +4630,7 @@ export class BuilderSuiteManager {
       scope: VALID_SEC_AUDIT_SCOPES.has(raw.scope) ? raw.scope : defaults.scope,
       liveUrl: typeof raw.liveUrl === "string" ? raw.liveUrl.trim() : "",
       extraUrls: rawExtra,
+      allowLocalDev: Boolean(raw.allowLocalDev),
       runExternalTools: Boolean(raw.runExternalTools),
       skipTls: Boolean(raw.skipTls),
       skipDns: Boolean(raw.skipDns),
@@ -4436,23 +4641,27 @@ export class BuilderSuiteManager {
   }
 
   secSaveConfig(input = {}, projectScope = null) {
-    const dir = this.secAuditDirFor(projectScope);
-    const prev = this.secReadConfig(projectScope);
+    const { effScope, dir } = this._secRequireWebProject(projectScope);
+    const prev = this.secReadConfig(effScope);
 
     const nextScope = VALID_SEC_AUDIT_SCOPES.has(input.scope) ? input.scope : prev.scope;
+    const allowLocalDev =
+      input.allowLocalDev !== undefined ? Boolean(input.allowLocalDev) : Boolean(prev.allowLocalDev);
+    const urlOpts = { allowLocalDev };
     const rawLiveUrl = input.liveUrl !== undefined ? String(input.liveUrl || "").trim() : prev.liveUrl;
-    const cleanLiveUrl = rawLiveUrl ? validateAuditUrl(rawLiveUrl) : "";
+    const cleanLiveUrl = rawLiveUrl ? validateAuditUrl(rawLiveUrl, urlOpts) : "";
 
     const rawExtras = input.extraUrls !== undefined ? input.extraUrls : prev.extraUrls;
     let cleanExtras = [];
     if (Array.isArray(rawExtras) && rawExtras.some((u) => typeof u === "string" && u.trim())) {
-      cleanExtras = validateExtraUrls(cleanLiveUrl, rawExtras);
+      cleanExtras = validateExtraUrls(cleanLiveUrl, rawExtras, urlOpts);
     }
 
     const merged = {
       scope: nextScope,
       liveUrl: cleanLiveUrl,
       extraUrls: cleanExtras,
+      allowLocalDev,
       runExternalTools:
         input.runExternalTools !== undefined ? Boolean(input.runExternalTools) : prev.runExternalTools,
       skipTls: input.skipTls !== undefined ? Boolean(input.skipTls) : prev.skipTls,
@@ -4741,21 +4950,34 @@ export class BuilderSuiteManager {
 
     const shouldScanRepo = opts.scanRepo !== undefined ? Boolean(opts.scanRepo) : effScopeMode !== "url-only";
     const shouldScanUrl = effScopeMode === "repo-and-url" || effScopeMode === "url-only";
+    const effAllowLocalDev = Boolean(opts.allowLocalDev);
+    const urlOpts = { allowLocalDev: effAllowLocalDev };
 
     let validatedLiveUrl = "";
     let validatedExtraUrls = [];
     if (shouldScanUrl) {
       if (!rawLiveUrl) {
         throw new Error(
-          `A valid liveUrl (https://... or http://localhost:...) is required for "${effScopeMode}" Security Audit scope.`
+          `A valid liveUrl (https://... or http://localhost:... with allowLocalDev: true) is required for "${effScopeMode}" Security Audit scope.`
         );
       }
-      validatedLiveUrl = validateAuditUrl(rawLiveUrl);
-      validatedExtraUrls = validateExtraUrls(validatedLiveUrl, rawExtraUrls);
+      validatedLiveUrl = validateAuditUrl(rawLiveUrl, urlOpts);
+      validatedExtraUrls = validateExtraUrls(validatedLiveUrl, rawExtraUrls, urlOpts);
     } else if (rawLiveUrl) {
-      // Validate even when stored for later so unsafe/SSRF URLs are never persisted in config.json
-      validatedLiveUrl = validateAuditUrl(rawLiveUrl);
-      validatedExtraUrls = validateExtraUrls(validatedLiveUrl, rawExtraUrls);
+      if (opts.liveUrl !== undefined) {
+        // Validate explicitly supplied URL even in repo-only mode so unsafe/SSRF URLs are never persisted
+        validatedLiveUrl = validateAuditUrl(rawLiveUrl, urlOpts);
+        validatedExtraUrls = validateExtraUrls(validatedLiveUrl, rawExtraUrls, urlOpts);
+      } else {
+        // Previously stored URL (e.g. from an earlier allowLocalDev run): preserve only if valid under current policy
+        try {
+          validatedLiveUrl = validateAuditUrl(rawLiveUrl, urlOpts);
+          validatedExtraUrls = validateExtraUrls(validatedLiveUrl, rawExtraUrls, urlOpts);
+        } catch {
+          validatedLiveUrl = "";
+          validatedExtraUrls = [];
+        }
+      }
     }
 
     const repoPath = shouldScanRepo ? localRepoDir : "";
@@ -4779,6 +5001,7 @@ export class BuilderSuiteManager {
         scope: effScopeMode,
         liveUrl: validatedLiveUrl,
         extraUrls: validatedExtraUrls,
+        allowLocalDev: effAllowLocalDev,
         runExternalTools: effRunExternal,
         skipTls: effSkipTls,
         skipDns: effSkipDns,
@@ -4796,6 +5019,7 @@ export class BuilderSuiteManager {
       repoPath,
       liveUrl: shouldScanUrl ? validatedLiveUrl : "",
       extraUrls: shouldScanUrl ? validatedExtraUrls : [],
+      allowLocalDev: effAllowLocalDev,
       outDir: dir,
       baselinePath,
       saveBaseline: Boolean(opts.saveBaseline),
@@ -5625,7 +5849,55 @@ export class BuilderSuiteManager {
   }
 
   // ==========================================================================
-  // 8. UNIFIED SUITE PAYLOAD (for open_builder_suite & bs_get_state — Strictly Scoped!)
+  // 8. SESSION RESET (Non-Destructive Return to Screen 1 — Scoped Per Project!)
+  // ==========================================================================
+  resetSession(projectScope = null, { attachedRoots = [] } = {}) {
+    const validRoots = (attachedRoots || []).filter((r) => isDir(r));
+    const effScope = this._resolveEffectiveProjectScope(projectScope || validRoots[0] || null);
+    if (effScope) {
+      const prevProj = this.readProjectState(effScope);
+      if (prevProj.detected) {
+        this.saveProjectState(
+          {
+            ...prevProj,
+            confirmed: false,
+            confirmedAt: null,
+          },
+          { addToRecent: false, updateLastActive: false }
+        );
+        // Keep legacy global project.json consistent if it happens to belong to this exact scope
+        const legacyProj = readJson(this.projectFile, null);
+        if (legacyProj) {
+          const legacyScope =
+            legacyProj.localPath || legacyProj.githubSlug || legacyProj.githubUrl || legacyProj.projectName || "";
+          if (legacyScope && this.projectScopeKey(legacyScope) === this.projectScopeKey(effScope)) {
+            writeJsonAtomic(this.projectFile, {
+              ...legacyProj,
+              confirmed: false,
+              confirmedAt: null,
+              updatedAt: utcNow(),
+            });
+          }
+        }
+      }
+      this.saveWorkflowState(defaultWorkflowState(), effScope);
+      this.clearActivity(effScope);
+      this.clearAgentNote(effScope);
+    } else {
+      this.clearActivity(null);
+      this.clearAgentNote(null);
+    }
+
+    return this.buildUnifiedPayload({
+      attachedRoots: validRoots,
+      projectScope: effScope || null,
+      focusScreen: "setup-project",
+      reset: true,
+    });
+  }
+
+  // ==========================================================================
+  // 9. UNIFIED SUITE PAYLOAD (for open_builder_suite & bs_get_state — Strictly Scoped!)
   // ==========================================================================
   buildUnifiedPayload({
     attachedRoots = [],
@@ -5635,6 +5907,7 @@ export class BuilderSuiteManager {
     focusId = null,
     optOpts = {},
     ecOpts = {},
+    reset = false,
   } = {}) {
     const validRoots = (attachedRoots || []).filter((r) => isDir(r));
     const effectiveScope =
@@ -5802,6 +6075,7 @@ export class BuilderSuiteManager {
       optimizer,
       errorChecker,
       securityAudit,
+      ...(reset ? { reset: true } : {}),
     };
   }
 }

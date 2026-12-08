@@ -242,6 +242,98 @@ export function guardedBtn(
   };
 }
 
+export function renderLiveProgressBar(opts: {
+  label?: string;
+  detail?: string;
+  percent?: number | null;
+  indeterminate?: boolean;
+  elapsed?: string;
+  etaText?: string;
+  steps?: Array<{ label: string; status: string }>;
+  compact?: boolean;
+  tone?: "royal" | "warning" | "danger";
+}): string {
+  const hasPercent =
+    !opts.indeterminate && typeof opts.percent === "number" && Number.isFinite(opts.percent);
+  const clampedPct = hasPercent ? Math.max(0, Math.min(100, Math.round(opts.percent!))) : null;
+  const tone = opts.tone || "royal";
+  const boxToneCls =
+    tone === "warning"
+      ? " mf-wait-progress-box--warning"
+      : tone === "danger"
+        ? " mf-wait-progress-box--danger"
+        : "";
+  const fillToneCls =
+    tone === "warning"
+      ? " mf-progress-fill--warning"
+      : tone === "danger"
+        ? " mf-progress-fill--danger"
+        : "";
+  const pillToneCls =
+    tone === "warning" ? "mf-pill-warning" : tone === "danger" ? "mf-pill-danger" : "mf-pill-royal";
+  const ariaLabel = opts.label || "Operation in progress";
+
+  const stepsHtml =
+    Array.isArray(opts.steps) && opts.steps.length > 0
+      ? `<div class="mf-wait-progress-steps">
+          ${opts.steps
+            .map((s) => {
+              const cls =
+                s.status === "done"
+                  ? "mf-pill-success"
+                  : s.status === "active"
+                    ? "mf-pill-royal"
+                    : "";
+              const glyph = s.status === "done" ? "✓" : s.status === "active" ? "●" : "○";
+              return `<span class="mf-status-pill ${cls}">${glyph} ${esc(s.label)}</span>`;
+            })
+            .join("")}
+        </div>`
+      : "";
+
+  const metaPills: string[] = [];
+  if (opts.elapsed) {
+    metaPills.push(
+      `<span class="mf-status-pill" data-live-elapsed="true" data-elapsed-prefix="Elapsed ">Elapsed ${esc(opts.elapsed)}</span>`
+    );
+  }
+  if (opts.etaText) {
+    metaPills.push(`<span class="mf-status-pill">${esc(opts.etaText)}</span>`);
+  }
+  if (clampedPct !== null) {
+    metaPills.push(`<span class="mf-status-pill ${pillToneCls}">${clampedPct}%</span>`);
+  } else {
+    metaPills.push(`<span class="mf-status-pill ${pillToneCls}">Working…</span>`);
+  }
+
+  return `
+    <div class="mf-wait-progress-box${opts.compact ? " mf-wait-progress-box--compact" : ""}${boxToneCls}" role="status" aria-live="polite" aria-busy="true">
+      ${
+        opts.label || metaPills.length > 0
+          ? `<div class="mf-wait-progress-head">
+              <div class="mf-wait-progress-title-wrap">
+                <span class="mf-pulse-dot" aria-hidden="true" role="presentation"></span>
+                ${opts.label ? `<span class="mf-wait-progress-label">${esc(opts.label)}</span>` : ""}
+              </div>
+              ${metaPills.length > 0 ? `<div class="mf-wait-progress-meta">${metaPills.join("")}</div>` : ""}
+            </div>`
+          : ""
+      }
+      ${opts.detail ? `<div class="mf-wait-progress-detail">${esc(opts.detail)}</div>` : ""}
+      ${stepsHtml}
+      <div class="mf-progress-track mf-progress-track--live" role="progressbar" aria-valuemin="0" aria-valuemax="100"${
+        clampedPct !== null ? ` aria-valuenow="${clampedPct}"` : ""
+      } aria-busy="true" aria-label="${esc(ariaLabel)}">
+        ${
+          clampedPct !== null
+            ? `<div class="mf-progress-fill mf-progress-fill--animated${fillToneCls}" style="width:${Math.max(4, clampedPct)}%;"></div>`
+            : `<div class="mf-progress-fill mf-progress-fill--indeterminate${fillToneCls}"></div>`
+        }
+      </div>
+    </div>
+  `;
+}
+
 export function renderLaunchingCard(opts: {
   toolBadge: string;
   title: string;
@@ -256,6 +348,10 @@ export function renderLaunchingCard(opts: {
   guard: ActionGuardState;
   lastSentNote: string;
   stale?: boolean;
+  percent?: number | null;
+  step?: string;
+  etaText?: string;
+  steps?: Array<{ label: string; status: string }>;
   completedBrief?: {
     title?: string;
     step?: string;
@@ -285,7 +381,7 @@ export function renderLaunchingCard(opts: {
     ? `<span class="mf-status-pill mf-pill-warning">Agent Finished · Sync Needed</span>`
     : isIdleStale
       ? `<span class="mf-status-pill mf-pill-warning">Waiting · No live update (${esc(opts.elapsed)})</span>`
-      : `<span class="mf-status-pill mf-pill-success" data-live-elapsed="true">Running · ${esc(opts.elapsed)}</span>`;
+      : `<span class="mf-status-pill mf-pill-success" data-live-elapsed="true" data-elapsed-prefix="Running · ">Running · ${esc(opts.elapsed)}</span>`;
 
   const headline = hasDoneBrief
     ? opts.completedBrief?.title || `${opts.toolBadge} Finished on ${opts.projectName}`
@@ -322,7 +418,7 @@ export function renderLaunchingCard(opts: {
     <div class="mf-launch-card">
       <div class="mf-section-head">
         <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
-          ${isActivelyRunning ? `<span class="mf-pulse-dot" aria-hidden="true"></span>` : ""}
+          ${isActivelyRunning ? `<span class="mf-pulse-dot" aria-hidden="true" role="presentation"></span>` : ""}
           <span class="mf-status-pill mf-pill-royal">${esc(opts.toolBadge)}</span>
           <span class="mf-status-pill">${esc(opts.scopeLabel)}</span>
           ${statusPillHtml}
@@ -336,6 +432,19 @@ export function renderLaunchingCard(opts: {
         <h3 class="mf-section-title" style="font-size:16.5px;">${esc(headline)}</h3>
         <p class="mf-section-sub">${esc(subDetail)}</p>
       </div>
+
+      ${
+        isActivelyRunning
+          ? renderLiveProgressBar({
+              label: opts.step || `${opts.toolBadge} is running live…`,
+              percent: typeof opts.percent === "number" && Number.isFinite(opts.percent) ? opts.percent : null,
+              indeterminate: !(typeof opts.percent === "number" && Number.isFinite(opts.percent)),
+              elapsed: opts.elapsed,
+              etaText: opts.etaText,
+              steps: opts.steps,
+            })
+          : ""
+      }
 
       <div class="mf-action-now-box ${actionTone}">
         <div class="mf-action-now-label">What You Should Do Right Now</div>
@@ -414,6 +523,7 @@ export const ICONS = {
   menu: `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>`,
   close: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>`,
   refresh: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>`,
+  reset: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="1 4 1 10 7 10"/><path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10"/></svg>`,
 };
 
 /**

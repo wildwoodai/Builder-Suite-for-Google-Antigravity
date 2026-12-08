@@ -3,10 +3,11 @@
  *
  * Bridges Builder Suite's `4. Security Audit (Web Apps Only)` module to the bundled
  * Python `audit_website.py` engine with:
- *  - Strict URL validation (`https:` only for remote targets; `http:` strictly for
- *    `localhost` / `127.0.0.1` local dev servers; cloud metadata, link-local, RFC1918
- *    private networks, non-localhost loopback, credentials, and control chars blocked)
- *  - Exact same-host enforcement for up to 5 `extraUrls`
+ *  - Strict URL validation (`https:` only for remote targets; loopback `localhost` /
+ *    `127.0.0.1` rejected by default unless `{ allowLocalDev: true }` is explicitly
+ *    passed; obfuscated IPv4, non-RFC1123 hostnames, cloud metadata, link-local,
+ *    RFC1918, CGNAT, ULA/NAT64/IPv4-mapped IPv6, credentials, and control chars blocked)
+ *  - Exact same-origin (scheme + host + port) enforcement for up to 5 `extraUrls`
  *  - Zero shell interpolation (`execFileSync` with `shell: false`)
  *  - Atomic file staging strictly inside `outDir` (`projects/<scopeKey>/security-audit/`)
  *  - Exact `models.py` parity scoring, grading, and secret redaction helpers
@@ -48,6 +49,10 @@ const SEVERITY_RANK = Object.fromEntries(SEVERITY_ORDER.map((s, i) => [s, i]));
 const CONFIDENCE_RANK = { HIGH: 0, MEDIUM: 1, LOW: 2 };
 
 const BLOCKED_EXACT_HOSTS = new Set([
+  "localhost",
+  "127.0.0.1",
+  "ip6-localhost",
+  "ip6-loopback",
   "metadata.google.internal",
   "metadata.goog",
   "metadata.azure.internal",
@@ -62,6 +67,12 @@ const BLOCKED_EXACT_HOSTS = new Set([
   "::1",
   "localhost.localdomain",
 ]);
+
+const RFC1123_HOSTNAME_RE =
+  /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$/;
+
+const IPV4_NUMBER_PART_RE = /^(?:0x[0-9a-f]*|\d+)$/i;
+const CANONICAL_IPV4_OCTET_RE = /^(?:0|[1-9]\d{0,2})$/;
 
 const BLOCKED_HOST_SUFFIXES = [
   ".metadata.google.internal",
@@ -189,6 +200,9 @@ function isBlockedIpv4(ip) {
   if (a === 192 && b === 168) return true; // 192.168.0.0/16 RFC1918
   if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 CGNAT & Alibaba metadata 100.100.100.200
   if (a === 192 && b === 0 && c === 0) return true; // 192.0.0.0/24 IETF protocol assignments
+  if (a === 192 && b === 0 && c === 2) return true; // 192.0.2.0/24 TEST-NET-1 (RFC 5737)
+  if (a === 198 && b === 51 && c === 100) return true; // 198.51.100.0/24 TEST-NET-2 (RFC 5737)
+  if (a === 203 && b === 0 && c === 113) return true; // 203.0.113.0/24 TEST-NET-3 (RFC 5737)
   if (a === 198 && (b === 18 || b === 19)) return true; // 198.18.0.0/15 benchmark
   if (a >= 224) return true; // multicast & reserved
   return false;
@@ -237,12 +251,15 @@ function isBlockedIpv6(ip) {
   const firstSevenZero = g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0 && g[6] === 0;
   if (firstSevenZero && (g[7] === 0 || g[7] === 1)) return true;
 
-  // IPv4-mapped IPv6 ::ffff:0:0/96
+  // IPv4-mapped IPv6 ::ffff:0:0/96 & SIIT IPv4-translated ::ffff:0:0:0/96
   const isV4Mapped = g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0xffff;
-  if (isV4Mapped) {
-    const v4 = `${(g[6] >> 8) & 0xff}.${g[6] & 0xff}.${(g[7] >> 8) & 0xff}.${g[7] & 0xff}`;
-    return isBlockedIpv4(v4);
+  const isV4Translated = g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0xffff && g[5] === 0;
+  if (isV4Mapped || isV4Translated) {
+    return true;
   }
+
+  // 6to4 (2002::/16) and Teredo (2001:0000::/32) tunneling prefixes
+  if (g[0] === 0x2002 || (g[0] === 0x2001 && g[1] === 0)) return true;
 
   // IPv4-compatible IPv6 ::/96
   const isV4Compat = g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0;
@@ -253,6 +270,9 @@ function isBlockedIpv6(ip) {
 
   // Discard prefix 100::/64
   if (g[0] === 0x0100 && g[1] === 0 && g[2] === 0 && g[3] === 0) return true;
+
+  // Documentation prefix 2001:db8::/32
+  if (g[0] === 0x2001 && g[1] === 0x0db8) return true;
 
   // Unique local addresses fc00::/7 (includes AWS IPv6 IMDS fd00:ec2::254)
   if ((g[0] & 0xfe00) === 0xfc00) return true;
@@ -266,20 +286,129 @@ function isBlockedIpv6(ip) {
   return false;
 }
 
+function isCanonicalIpv4Literal(host) {
+  if (!host || host.endsWith(".")) return false;
+  const parts = host.split(".");
+  if (parts.length !== 4) return false;
+  return parts.every((p) => {
+    if (!CANONICAL_IPV4_OCTET_RE.test(p)) return false;
+    const n = Number(p);
+    return Number.isInteger(n) && n >= 0 && n <= 255;
+  });
+}
+
+function isObfuscatedOrNonCanonicalIpv4(rawHost) {
+  if (!rawHost) return false;
+  const hadTrailingDot = rawHost.endsWith(".");
+  const stripped = hadTrailingDot ? rawHost.slice(0, -1) : rawHost;
+  if (!stripped || stripped.endsWith(".")) return false;
+
+  const parts = stripped.split(".");
+  if (parts.length < 1 || parts.length > 4) return false;
+  // Every label is decimal, octal (leading zero), or hex (0x...) — WHATWG/inet_aton IPv4 syntax
+  if (!parts.every((p) => IPV4_NUMBER_PART_RE.test(p))) {
+    return false;
+  }
+  // Only canonical dotted-quad without trailing dot or leading zeros is non-obfuscated
+  if (hadTrailingDot) return true;
+  return !isCanonicalIpv4Literal(stripped);
+}
+
 /**
- * Strictly validate a target audit URL against SSRF, unsafe schemes, credentials,
- * control characters, cloud metadata endpoints, and private/link-local addresses.
+ * Extract the raw authority host substring directly from `trimmed` BEFORE `new URL()`
+ * normalizes decimal/hex/octal/short IPv4, percent-encoding, or Unicode NFKC forms.
+ */
+function parseRawAuthorityHost(trimmed) {
+  const schemeMatch = /^([a-zA-Z][a-zA-Z0-9+.-]*):\/\/(.*)$/.exec(trimmed);
+  if (!schemeMatch) {
+    throw new Error(`Invalid audit URL format: "${trimmed.slice(0, 120)}".`);
+  }
+  const rawScheme = schemeMatch[1].toLowerCase();
+  if (rawScheme !== "http" && rawScheme !== "https") {
+    throw new Error(
+      `Disallowed URL scheme "${rawScheme}:". Only https:// (or http://localhost / http://127.0.0.1 when allowLocalDev is enabled) is permitted.`
+    );
+  }
+
+  const rest = schemeMatch[2];
+  const authEnd = /[/?#\\]/.exec(rest);
+  if (authEnd && rest[authEnd.index] === "\\") {
+    throw new Error("Audit URL must not contain backslashes in the authority section.");
+  }
+  const rawAuthority = authEnd ? rest.slice(0, authEnd.index) : rest;
+  if (!rawAuthority) {
+    throw new Error("Audit URL is missing a valid hostname.");
+  }
+  if (rawAuthority.includes("@")) {
+    throw new Error("Audit URL must not contain embedded username or password credentials.");
+  }
+  if (rawAuthority.includes("%")) {
+    throw new Error("Audit URL hostname must not contain percent-encoded characters.");
+  }
+
+  if (rawAuthority.startsWith("[")) {
+    const closeIdx = rawAuthority.indexOf("]");
+    if (closeIdx < 0) {
+      throw new Error(`Invalid IPv6 host literal in audit URL: "${trimmed.slice(0, 120)}".`);
+    }
+    const ipv6Host = rawAuthority.slice(1, closeIdx).toLowerCase();
+    const afterBracket = rawAuthority.slice(closeIdx + 1);
+    if (afterBracket !== "") {
+      if (!/^:[0-9]{1,5}$/.test(afterBracket)) {
+        throw new Error(`Invalid port syntax in audit URL: "${trimmed.slice(0, 120)}".`);
+      }
+      const portStr = afterBracket.slice(1);
+      const portNum = Number(portStr);
+      if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+        throw new Error(`Port out of range in audit URL: "${portStr}".`);
+      }
+    }
+    return { rawScheme, rawHost: ipv6Host, isBracketedIpv6: true };
+  }
+
+  const colonIdx = rawAuthority.indexOf(":");
+  let rawHost = rawAuthority;
+  if (colonIdx >= 0) {
+    if (rawAuthority.indexOf(":", colonIdx + 1) >= 0) {
+      throw new Error(`Invalid unbracketed colon in audit URL host: "${trimmed.slice(0, 120)}".`);
+    }
+    const portStr = rawAuthority.slice(colonIdx + 1);
+    if (portStr !== "" && !/^[0-9]{1,5}$/.test(portStr)) {
+      throw new Error(`Invalid port in audit URL: "${trimmed.slice(0, 120)}".`);
+    }
+    if (portStr !== "") {
+      const portNum = Number(portStr);
+      if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+        throw new Error(`Port out of range in audit URL: "${portStr}".`);
+      }
+    }
+    rawHost = rawAuthority.slice(0, colonIdx);
+  }
+
+  if (!rawHost) {
+    throw new Error("Audit URL is missing a valid hostname.");
+  }
+  return { rawScheme, rawHost: rawHost.toLowerCase(), isBracketedIpv6: false };
+}
+
+/**
+ * Strictly validate a target audit URL against SSRF, unsafe schemes, obfuscated IPv4,
+ * non-RFC1123 hostnames (preventing `dig` argument injection), credentials, control
+ * characters, cloud metadata endpoints, and private/link-local/loopback addresses.
  *
- * Allows:
- *  - `https://` for public hosts (and `localhost` / `127.0.0.1`)
- *  - `http://` strictly for `localhost` or `127.0.0.1` local dev servers
+ * By default (`opts.allowLocalDev` defaults to `false`), ALL loopback/private/link-local/
+ * CGNAT/ULA/NAT64/IPv4-mapped targets and `http://` URLs are rejected.
+ * Only when `opts.allowLocalDev === true` are strictly canonical literal `localhost` or
+ * `127.0.0.1` targets permitted over `http://` or `https://` (obfuscated IPv4 and
+ * trailing-dot aliases like `127.0.0.1.` / `localhost.` remain strictly rejected).
  *
  * Returns a clean normalized URL string or throws a descriptive Error.
  */
-export function validateAuditUrl(rawUrl) {
+export function validateAuditUrl(rawUrl, opts = {}) {
   if (typeof rawUrl !== "string") {
     throw new Error("Audit URL must be a string.");
   }
+  const allowLocalDev = Boolean(opts && opts.allowLocalDev === true);
   const trimmed = rawUrl.trim();
   if (!trimmed) {
     throw new Error("Audit URL cannot be empty.");
@@ -289,6 +418,40 @@ export function validateAuditUrl(rawUrl) {
   }
   if (/[\x00-\x1f\x7f\s]/.test(trimmed)) {
     throw new Error("Audit URL must not contain whitespace, NUL bytes, or control characters.");
+  }
+
+  // Parse and validate raw authority BEFORE `new URL()` normalizes obfuscated hosts
+  const { rawScheme, rawHost, isBracketedIpv6 } = parseRawAuthorityHost(trimmed);
+
+  if (rawHost.startsWith("-") || rawHost.startsWith("+") || rawHost.startsWith("@")) {
+    throw new Error(`Invalid audit hostname starting with disallowed character: "${rawHost}".`);
+  }
+
+  if (isBracketedIpv6) {
+    if (!net.isIPv6(rawHost)) {
+      throw new Error(`Invalid IPv6 address in audit URL: "${rawHost}".`);
+    }
+    if (isBlockedIpv6(rawHost)) {
+      throw new Error(`Blocked private, link-local, loopback, IPv4-mapped, NAT64, or reserved IPv6 target: "${rawHost}".`);
+    }
+  } else {
+    // Reject trailing-dot localhost or IPv4 aliases (e.g. `127.0.0.1.`, `localhost.`)
+    const hadTrailingDot = rawHost.endsWith(".");
+    const hostNoDot = hadTrailingDot ? rawHost.slice(0, -1) : rawHost;
+    if (!hostNoDot || hostNoDot.endsWith(".")) {
+      throw new Error(`Invalid hostname syntax: "${rawHost}".`);
+    }
+    if (hadTrailingDot && (hostNoDot === "localhost" || isCanonicalIpv4Literal(hostNoDot) || net.isIPv4(hostNoDot))) {
+      throw new Error(`Blocked trailing-dot loopback or IPv4 alias: "${rawHost}".`);
+    }
+    if (isObfuscatedOrNonCanonicalIpv4(rawHost)) {
+      throw new Error(`Blocked obfuscated or non-canonical IPv4 host: "${rawHost}".`);
+    }
+    if (!isCanonicalIpv4Literal(rawHost)) {
+      if (hostNoDot.length > 253 || !RFC1123_HOSTNAME_RE.test(hostNoDot)) {
+        throw new Error(`Invalid non-RFC1123 hostname in audit URL: "${rawHost}".`);
+      }
+    }
   }
 
   let parsed;
@@ -302,45 +465,52 @@ export function validateAuditUrl(rawUrl) {
     throw new Error("Audit URL must not contain embedded username or password credentials.");
   }
 
-  const rawHost = (parsed.hostname || "").toLowerCase();
-  const hostNoDot = rawHost.replace(/\.+$/, "");
-  const hostClean = hostNoDot.replace(/^\[|\]$/g, "");
-  if (!hostClean) {
+  const parsedHost = (parsed.hostname || "").toLowerCase();
+  const parsedHostClean = parsedHost.replace(/^\[|\]$/g, "");
+  const hostNoDot = parsedHostClean.replace(/\.+$/, "");
+  if (!hostNoDot) {
     throw new Error("Audit URL is missing a valid hostname.");
   }
 
-  const isLocalDev = hostClean === "localhost" || hostClean === "127.0.0.1";
+  // Catch any residual WHATWG IPv4 normalization discrepancy
+  if (!isBracketedIpv6 && net.isIPv4(parsedHostClean) && rawHost !== parsedHostClean) {
+    throw new Error(`Blocked obfuscated or non-canonical IPv4 host: "${rawHost}".`);
+  }
 
-  if (parsed.protocol === "http:") {
-    if (!isLocalDev) {
+  const isExactCanonicalLocalDev =
+    !isBracketedIpv6 && (rawHost === "localhost" || rawHost === "127.0.0.1");
+  const isAllowedLocalDev = allowLocalDev && isExactCanonicalLocalDev;
+
+  if (rawScheme === "http" || parsed.protocol === "http:") {
+    if (!isAllowedLocalDev) {
       throw new Error(
-        `Insecure scheme "http:" is blocked for "${hostClean}". Use https:// for remote websites (http:// is allowed only for localhost or 127.0.0.1 local dev servers).`
+        `Insecure scheme "http:" is blocked for "${rawHost}". Use https:// for remote websites (http:// requires allowLocalDev: true with strictly canonical localhost or 127.0.0.1).`
       );
     }
   } else if (parsed.protocol !== "https:") {
     throw new Error(
-      `Disallowed URL scheme "${parsed.protocol}". Only https:// (or http://localhost / http://127.0.0.1) is permitted.`
+      `Disallowed URL scheme "${parsed.protocol}". Only https:// (or http://localhost / http://127.0.0.1 when allowLocalDev is enabled) is permitted.`
     );
   }
 
-  if (!isLocalDev) {
-    if (BLOCKED_EXACT_HOSTS.has(hostClean)) {
-      throw new Error(`Blocked SSRF / metadata / reserved host: "${hostClean}".`);
+  if (!isAllowedLocalDev) {
+    if (BLOCKED_EXACT_HOSTS.has(hostNoDot) || BLOCKED_EXACT_HOSTS.has(rawHost)) {
+      throw new Error(`Blocked SSRF / loopback / metadata / reserved host: "${rawHost}".`);
     }
-    if (BLOCKED_HOST_SUFFIXES.some((sfx) => hostClean.endsWith(sfx))) {
-      throw new Error(`Blocked internal/local hostname suffix: "${hostClean}".`);
+    if (BLOCKED_HOST_SUFFIXES.some((sfx) => hostNoDot.endsWith(sfx))) {
+      throw new Error(`Blocked internal/local hostname suffix: "${rawHost}".`);
     }
 
-    if (net.isIPv4(hostClean)) {
-      if (isBlockedIpv4(hostClean)) {
-        throw new Error(`Blocked private, link-local, loopback, or reserved IPv4 target: "${hostClean}".`);
+    if (net.isIPv4(parsedHostClean)) {
+      if (isBlockedIpv4(parsedHostClean)) {
+        throw new Error(`Blocked private, link-local, loopback, or reserved IPv4 target: "${parsedHostClean}".`);
       }
-    } else if (net.isIPv6(hostClean)) {
-      if (isBlockedIpv6(hostClean)) {
-        throw new Error(`Blocked private, link-local, loopback, or reserved IPv6 target: "${hostClean}".`);
+    } else if (net.isIPv6(parsedHostClean)) {
+      if (isBlockedIpv6(parsedHostClean)) {
+        throw new Error(`Blocked private, link-local, loopback, or reserved IPv6 target: "${parsedHostClean}".`);
       }
-    } else if (!hostClean.includes(".")) {
-      throw new Error(`Blocked single-label internal hostname: "${hostClean}". Provide a full domain name or localhost.`);
+    } else if (!hostNoDot.includes(".")) {
+      throw new Error(`Blocked single-label internal hostname: "${rawHost}". Provide a full domain name.`);
     }
   }
 
@@ -349,10 +519,10 @@ export function validateAuditUrl(rawUrl) {
 }
 
 /**
- * Validate up to 5 additional same-host URLs against `baseUrl`.
- * Every extra URL must pass `validateAuditUrl` and match `baseUrl`'s exact `host` (hostname + port).
+ * Validate up to 5 additional same-origin URLs against `baseUrl`.
+ * Every extra URL must pass `validateAuditUrl` and match `baseUrl`'s exact scheme + host + port.
  */
-export function validateExtraUrls(baseUrl, extraUrls) {
+export function validateExtraUrls(baseUrl, extraUrls, opts = {}) {
   if (extraUrls === undefined || extraUrls === null) return [];
   if (!Array.isArray(extraUrls)) {
     throw new Error("extraUrls must be an array of URL strings.");
@@ -369,18 +539,20 @@ export function validateExtraUrls(baseUrl, extraUrls) {
     throw new Error("A primary liveUrl is required when extraUrls are supplied.");
   }
 
-  const validBase = validateAuditUrl(baseUrl);
+  const urlOpts = { allowLocalDev: Boolean(opts && opts.allowLocalDev === true) };
+  const validBase = validateAuditUrl(baseUrl, urlOpts);
   const baseParsed = new URL(validBase);
   const baseHost = baseParsed.host.toLowerCase();
+  const baseProtocol = baseParsed.protocol.toLowerCase();
 
   const seen = new Set([validBase]);
   const out = [];
   for (const raw of nonEmpty) {
-    const clean = validateAuditUrl(raw);
+    const clean = validateAuditUrl(raw, urlOpts);
     const parsed = new URL(clean);
-    if (parsed.host.toLowerCase() !== baseHost) {
+    if (parsed.protocol.toLowerCase() !== baseProtocol || parsed.host.toLowerCase() !== baseHost) {
       throw new Error(
-        `Extra URL host "${parsed.host}" does not match primary liveUrl host "${baseParsed.host}". All extraUrls must stay on the exact same host.`
+        `Extra URL origin "${parsed.protocol}//${parsed.host}" does not match primary liveUrl origin "${baseParsed.protocol}//${baseParsed.host}". All extraUrls must stay on the exact same scheme, host, and port.`
       );
     }
     if (!seen.has(clean)) {
@@ -420,18 +592,35 @@ export function resolveAuditEngineScript(pluginRoot) {
  */
 export function redactSecurityEvidence(raw, maxLen = 400) {
   let text = String(raw ?? "")
-    .replace(/-----BEGIN [A-Z0-9 ]+PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]+PRIVATE KEY-----/gi, "[REDACTED_PRIVATE_KEY]")
-    .replace(/(AKIA[0-9A-Z]{4})[0-9A-Z]{12}/g, "$1***REDACTED***")
+    .replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/gi, "[REDACTED_PRIVATE_KEY]")
+    .replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/gi, "[REDACTED_PRIVATE_KEY]")
+    .replace(/\b(Bearer\s+)(?!(?:token|auth|header|string|value|prefix)\b)[A-Za-z0-9._~+/-]{4,}=*/gi, "$1***REDACTED***")
+    .replace(/((?:AKIA|ASIA)[0-9A-Z]{4})[0-9A-Z]{12}/g, "$1***REDACTED***")
     .replace(/(sk_(?:live|test)_[0-9a-zA-Z]{4})[0-9a-zA-Z]{8,}/g, "$1***REDACTED***")
     .replace(/(rk_(?:live|test)_[0-9a-zA-Z]{4})[0-9a-zA-Z]{8,}/g, "$1***REDACTED***")
     .replace(/(gh[pousr]_[0-9a-zA-Z]{4})[0-9a-zA-Z]{10,}/g, "$1***REDACTED***")
     .replace(/(github_pat_[0-9a-zA-Z_]{4})[0-9a-zA-Z_]{16,}/g, "$1***REDACTED***")
+    .replace(/(SG\.[0-9a-zA-Z_.-]{4})[0-9a-zA-Z_.-]{12,}/g, "$1***REDACTED***")
     .replace(/(AIza[0-9A-Za-z_-]{4})[0-9A-Za-z_-]{20,}/g, "$1***REDACTED***")
     .replace(/(xox[baprs]-[0-9a-zA-Z]{4})[0-9a-zA-Z-]{8,}/g, "$1***REDACTED***")
     .replace(/(sk-[a-zA-Z0-9_-]{6})[a-zA-Z0-9_-]{14,}/g, "$1***REDACTED***")
     .replace(/(eyJ[a-zA-Z0-9_-]{6})[a-zA-Z0-9._-]{15,}/g, "$1***REDACTED***")
-    .replace(/\b(Bearer\s+)[A-Za-z0-9._~+/-]{12,}\b/gi, "$1***REDACTED***")
-    .replace(/((?:password|passwd|secret|token|api_?key|private_?key)\s*[:=]\s*['"])([^'"]{6,})(['"])/gi, "$1***REDACTED***$3")
+    .replace(
+      /([A-Za-z0-9_]*(?:signing_?key|encryption_?key|webhook_?secret|client_?secret|auth_?token|private_?key|access_?token|api_?key|jwt_?secret|admin_?key|service_?role|password|passwd|secret|token)[A-Za-z0-9_]*['"]?\s*[:=]\s*['"])([^'"]{6,})(['"])/gi,
+      "$1***REDACTED***$3"
+    )
+    .replace(
+      /((?:^|[\n\r])\s*(?:ENV|ARG)\s+[A-Za-z_][A-Za-z0-9_]*\s*(?:=\s*|\s+))(?!['"])(?!\*{3}REDACTED\*{3})([^\s'"#]+)/gim,
+      "$1***REDACTED***"
+    )
+    .replace(
+      /((?:^|[\n\r])\s*(?:ENV|ARG)\s+[A-Za-z_][A-Za-z0-9_]*\s*(?:=\s*|\s+)['"])(?!\*{3}REDACTED\*{3})([^'"]{4,})(['"])/gim,
+      "$1***REDACTED***$3"
+    )
+    .replace(
+      /((?:^|[\s;,{(])(?:export\s+)?[A-Za-z0-9_]*(?:signing_?key|encryption_?key|webhook_?secret|client_?secret|auth_?token|private_?key|access_?token|api_?key|jwt_?secret|admin_?key|service_?role|password|passwd|secret|token|_key)\s*[:=]\s*)(?!['"])(?!\*{3}REDACTED\*{3})(?!(?:true|false|null|none|undefined|process\.env|os\.environ)\b)([^\s'"`,;}\])#]{6,})/gim,
+      "$1***REDACTED***"
+    )
     .replace(/(:\/\/[^:/\s]+:)([^@\s]{4,})(@)/g, "$1***REDACTED***$3")
     .trim();
 
@@ -575,6 +764,7 @@ export function runWebsiteSecurityAudit({
   skipTls = false,
   skipDns = false,
   timeoutSec = 10,
+  allowLocalDev = false,
 } = {}) {
   const scriptPath = resolveAuditEngineScript(pluginRoot);
   if (!scriptPath) {
@@ -604,11 +794,12 @@ export function runWebsiteSecurityAudit({
     }
   }
 
+  const urlOpts = { allowLocalDev: Boolean(allowLocalDev) };
   let validatedLiveUrl = "";
   let validatedExtraUrls = [];
   if (liveUrl && String(liveUrl).trim()) {
-    validatedLiveUrl = validateAuditUrl(liveUrl);
-    validatedExtraUrls = validateExtraUrls(validatedLiveUrl, extraUrls);
+    validatedLiveUrl = validateAuditUrl(liveUrl, urlOpts);
+    validatedExtraUrls = validateExtraUrls(validatedLiveUrl, extraUrls, urlOpts);
   } else if (Array.isArray(extraUrls) && extraUrls.some((u) => typeof u === "string" && u.trim())) {
     throw new Error("A primary liveUrl is required when extraUrls are provided.");
   }
@@ -654,6 +845,9 @@ export function runWebsiteSecurityAudit({
     argv.push("--url", validatedLiveUrl);
     if (validatedExtraUrls.length > 0) {
       argv.push("--extra-urls", ...validatedExtraUrls);
+    }
+    if (urlOpts.allowLocalDev) {
+      argv.push("--allow-local-dev");
     }
   }
   argv.push("--out-json", tmpJsonPath);
@@ -701,6 +895,25 @@ export function runWebsiteSecurityAudit({
     const report = JSON.parse(rawJson);
     if (!report || typeof report !== "object") {
       throw new Error("Security audit produced an invalid JSON payload.");
+    }
+
+    // Defense-in-depth: re-run secret redaction over every finding's evidence & warnings
+    if (Array.isArray(report.findings)) {
+      for (const finding of report.findings) {
+        if (finding && typeof finding === "object" && typeof finding.evidence === "string") {
+          finding.evidence = redactSecurityEvidence(finding.evidence, 400);
+        }
+      }
+    }
+    if (Array.isArray(report.warnings)) {
+      report.warnings = report.warnings.map((w) =>
+        typeof w === "string" ? redactSecurityEvidence(w, 400) : w
+      );
+    }
+    const sanitizedJson = JSON.stringify(report, null, 2);
+    fs.writeFileSync(tmpJsonPath, sanitizedJson, "utf8");
+    if (saveBaseline && fs.existsSync(tmpBasePath)) {
+      fs.writeFileSync(tmpBasePath, sanitizedJson, "utf8");
     }
 
     try {

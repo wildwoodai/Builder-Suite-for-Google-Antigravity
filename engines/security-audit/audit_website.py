@@ -40,6 +40,7 @@ def run_audit(
     timeout: int = 10,
     run_external_tools: bool = False,
     baseline_path: Optional[str] = None,
+    allow_local_dev: bool = False,
 ) -> AuditReport:
     ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     report = AuditReport(
@@ -68,6 +69,7 @@ def run_audit(
             skip_tls=skip_tls,
             skip_dns=skip_dns,
             timeout=timeout,
+            allow_local_dev=allow_local_dev,
         )
         ps.scan()
         report.passive_requests_made = ps.requests_made
@@ -110,6 +112,11 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--run-external-tools", action="store_true", help="Optionally run read-only local dependency audit (e.g. npm audit --omit=dev).")
     parser.add_argument("--skip-tls", action="store_true", help="Skip TLS handshake inspection.")
     parser.add_argument("--skip-dns", action="store_true", help="Skip DNS CAA/SPF/DMARC/DNSSEC checks.")
+    parser.add_argument(
+        "--allow-local-dev",
+        action="store_true",
+        help="Explicitly allow passive HTTP/HTTPS checks against canonical localhost or 127.0.0.1 local dev servers.",
+    )
     parser.add_argument("--timeout", type=int, default=10, help="HTTP/TLS timeout in seconds (default: 10).")
     parser.add_argument(
         "--fail-on",
@@ -132,6 +139,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         timeout=args.timeout,
         run_external_tools=args.run_external_tools,
         baseline_path=args.baseline,
+        allow_local_dev=args.allow_local_dev,
     )
 
     md_text = render_markdown(report)

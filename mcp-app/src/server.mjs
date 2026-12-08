@@ -32,6 +32,7 @@ import {
   REQUIRED_OPTIMIZER_MODEL,
   canonicalPath,
   estimateSelectionTotals,
+  isInsideRoot,
   loadEngines,
   sameCanonicalPath,
   utcNow,
@@ -233,26 +234,75 @@ async function main() {
       "";
     return sid ? String(sid).trim() : "";
   };
-  const rememberSessionProject = (extra, projectScope) => {
+  const sessionScopeBucket = (extra, attachedRoots = []) => {
     const sk = extractSessionKey(extra);
-    if (sk && projectScope && String(projectScope).trim()) {
-      sessionProjectMap.set(sk, String(projectScope).trim());
+    if (sk) return sk;
+    const canonRoots = (attachedRoots || [])
+      .filter((r) => typeof r === "string" && r.trim())
+      .map((r) => canonicalPath(r))
+      .filter(Boolean);
+    if (canonRoots.length > 0) {
+      return `roots:${canonRoots.map((r) => r.toLowerCase()).sort().join("|")}`;
+    }
+    return "";
+  };
+  const rememberSessionProject = (extra, projectScope, attachedRoots = []) => {
+    const bucket = sessionScopeBucket(extra, attachedRoots);
+    if (bucket && projectScope && String(projectScope).trim()) {
+      sessionProjectMap.set(bucket, String(projectScope).trim());
     }
   };
-  const resolveEffectiveScope = (extra, explicitScope, attachedRoots = []) => {
+  const isRemoteScopeString = (s) => /^(?:https?:\/\/|git@)/i.test(String(s || "").trim());
+  const scopeMatchesAllowed = (candidate, allowed) => {
+    const c = String(candidate || "").trim();
+    const a = String(allowed || "").trim();
+    if (!c || !a) return false;
+    if (isRemoteScopeString(c) || isRemoteScopeString(a)) {
+      return c.replace(/\/+$/, "").toLowerCase() === a.replace(/\/+$/, "").toLowerCase();
+    }
+    return sameCanonicalPath(c, a) || isInsideRoot(c, a);
+  };
+  const resolveEffectiveScope = (extra, explicitScope, attachedRoots = [], { allowSwitchProject = false } = {}) => {
+    const validRoots = (attachedRoots || []).filter((r) => typeof r === "string" && r.trim());
+    const bucket = sessionScopeBucket(extra, validRoots);
+    const remembered = bucket && sessionProjectMap.has(bucket) ? sessionProjectMap.get(bucket) : "";
+
     if (explicitScope && String(explicitScope).trim()) {
       const clean = String(explicitScope).trim();
-      rememberSessionProject(extra, clean);
+      const matchesDemo = Boolean(
+        manager.ecDemoRoot &&
+          !isRemoteScopeString(clean) &&
+          (sameCanonicalPath(clean, manager.ecDemoRoot) || isInsideRoot(clean, manager.ecDemoRoot))
+      );
+      if (!allowSwitchProject && validRoots.length > 0) {
+        const matchesRoot = validRoots.some((root) => scopeMatchesAllowed(clean, root));
+        const matchesRemembered = Boolean(remembered && scopeMatchesAllowed(clean, remembered));
+        if (!matchesRoot && !matchesRemembered && !matchesDemo) {
+          throw new Error(
+            `Forbidden: cross-project scope mismatch — "${clean}" does not match the attached workspace roots or this conversation's confirmed project.`
+          );
+        }
+      } else if (!allowSwitchProject && validRoots.length === 0 && remembered) {
+        const matchesRemembered = scopeMatchesAllowed(clean, remembered);
+        if (!matchesRemembered && !matchesDemo) {
+          throw new Error(
+            `Forbidden: cross-project scope mismatch — "${clean}" does not match this conversation's confirmed project.`
+          );
+        }
+      }
+      if (allowSwitchProject || (validRoots.length === 0 && !remembered)) {
+        rememberSessionProject(extra, clean, validRoots);
+      }
       return clean;
     }
-    const validRoots = (attachedRoots || []).filter((r) => typeof r === "string" && r.trim());
     if (validRoots.length > 0) {
-      rememberSessionProject(extra, validRoots[0]);
+      if (!remembered) {
+        rememberSessionProject(extra, validRoots[0], validRoots);
+      }
       return validRoots[0];
     }
-    const sk = extractSessionKey(extra);
-    if (sk && sessionProjectMap.has(sk)) {
-      return sessionProjectMap.get(sk);
+    if (remembered) {
+      return remembered;
     }
     return null;
   };
@@ -323,6 +373,9 @@ async function main() {
           screen === "optimizer" ||
           screen === "error-checker" ||
           screen === "security-audit";
+        if (isToolScreen && (resolvedFolder || githubUrl)) {
+          resolveEffectiveScope(extra, resolvedFolder || githubUrl, attachedRoots, { allowSwitchProject: false });
+        }
         const priorSessionScope = !resolvedFolder && !githubUrl && !attachedRoots.length ? resolveEffectiveScope(extra, "", []) : "";
         const detectedProject = await manager.detectProject({
           folderPath: resolvedFolder || (priorSessionScope && fs.existsSync(priorSessionScope) ? priorSessionScope : ""),
@@ -335,7 +388,8 @@ async function main() {
           resolveEffectiveScope(
             extra,
             detectedProject?.localPath || detectedProject?.githubUrl || resolvedFolder || githubUrl || "",
-            attachedRoots
+            attachedRoots,
+            { allowSwitchProject: !isToolScreen }
           ) || "";
         if (campaignDir) {
           try {
@@ -405,7 +459,8 @@ async function main() {
         const projectScope = resolveEffectiveScope(
           extra,
           detected?.localPath || detected?.githubUrl || folderPath || githubUrl || "",
-          attachedRoots
+          attachedRoots,
+          { allowSwitchProject: true }
         );
         const payload = boundPayloadForTrajectory(
           manager.buildUnifiedPayload({ attachedRoots, projectScope, focusScreen: "setup-project" })
@@ -428,7 +483,7 @@ async function main() {
         "Confirms the project name, folder or GitHub repository source, and platform on Screen 1 and advances to Screen 2 (Tool & Scope Selection).",
       inputSchema: {
         projectName: z.string().min(1),
-        sourceType: z.enum(["folder", "github", "demo"]).optional(),
+        sourceType: z.enum(["folder", "local", "github"]).optional(),
         localPath: z.string().optional(),
         githubUrl: z.string().optional(),
         platform: z.enum(["macos", "web", "ios", "windows", "backend"]),
@@ -442,7 +497,8 @@ async function main() {
         const projectScope = resolveEffectiveScope(
           extra,
           confirmed?.localPath || confirmed?.githubUrl || args.localPath || args.githubUrl || "",
-          attachedRoots
+          attachedRoots,
+          { allowSwitchProject: true }
         );
         const payload = boundPayloadForTrajectory(
           manager.buildUnifiedPayload({ attachedRoots, projectScope, focusScreen: "setup-tools" })
@@ -706,7 +762,7 @@ async function main() {
         }
         const attachedRoots = await listAttachedRoots(server);
         await manager.detectProject({ folderPath: picked.path, attachedRoots, preserveConfirmed: false });
-        const projectScope = resolveEffectiveScope(extra, picked.path, attachedRoots);
+        const projectScope = resolveEffectiveScope(extra, picked.path, attachedRoots, { allowSwitchProject: true });
         const payload = manager.buildUnifiedPayload({ attachedRoots, projectScope, focusScreen: "setup-project" });
         return {
           content: [{ type: "text", text: `Picked folder: ${picked.path}` }],
@@ -731,7 +787,7 @@ async function main() {
       try {
         const attachedRoots = await listAttachedRoots(server);
         manager.seedFullSuiteDemo();
-        const projectScope = resolveEffectiveScope(extra, manager.ecDemoRoot, attachedRoots);
+        const projectScope = resolveEffectiveScope(extra, manager.ecDemoRoot, attachedRoots, { allowSwitchProject: true });
         const payload = manager.buildUnifiedPayload({
           attachedRoots,
           projectScope,
@@ -739,6 +795,42 @@ async function main() {
         });
         return {
           content: [{ type: "text", text: "Loaded anonymized Kestrel Studio (Demo) across all 3 Builder Suite tools." }],
+          structuredContent: payload,
+        };
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+
+  server.registerTool(
+    "bs_reset_session",
+    {
+      title: "Reset Builder Suite Session to Screen 1",
+      description:
+        "Safely resets Builder Suite setup confirmation, workflow selection, live activity, and agent summary back to Screen 1 (Project & Platform) for the active project scope without deleting any repository files, git branches, or saved audit/QA history on disk.",
+      inputSchema: {
+        projectPath: z.string().optional().describe("Optional local project folder path or scope to reset."),
+      },
+      _meta: { ui: { visibility: ["app", "model"] } },
+    },
+    async ({ projectPath } = {}, extra) => {
+      try {
+        const attachedRoots = await listAttachedRoots(server);
+        const projectScope = resolveEffectiveScope(extra, projectPath || "", attachedRoots);
+        const payload = boundPayloadForTrajectory(
+          manager.resetSession(projectScope, { attachedRoots })
+        );
+        return {
+          content: [
+            {
+              type: "text",
+              text: summarizeSuite(
+                payload,
+                "Reset Builder Suite session to Screen 1 (repository files and saved history untouched)."
+              ),
+            },
+          ],
           structuredContent: payload,
         };
       } catch (err) {
@@ -1883,6 +1975,11 @@ async function main() {
         const attachedRoots = await listAttachedRoots(server);
         const projectScope = resolveEffectiveScope(extra, projectPath || "", attachedRoots);
         const resolved = manager.optResolveCampaignDir(campaignDir, projectScope);
+        if (!resolved) {
+          throw new Error(
+            `Forbidden or invalid Optimizer campaign directory "${campaignDir}": campaign does not belong to the active project scope or could not be resolved.`
+          );
+        }
         const payload = manager.buildUnifiedPayload({
           attachedRoots,
           projectScope,
@@ -1890,7 +1987,7 @@ async function main() {
           optOpts: { campaignDir: resolved },
         });
         return {
-          content: [{ type: "text", text: `Switched Optimizer campaign to ${campaignDir}.` }],
+          content: [{ type: "text", text: `Switched Optimizer campaign to ${resolved}.` }],
           structuredContent: payload,
         };
       } catch (err) {
@@ -2014,7 +2111,11 @@ async function main() {
         liveUrl: z
           .string()
           .optional()
-          .describe("Optional live website URL (https:// or http://localhost / http://127.0.0.1 for local dev preview)."),
+          .describe("Optional live website URL (https:// for public sites; http://localhost or http://127.0.0.1 requires allowLocalDev: true)."),
+        allowLocalDev: z
+          .boolean()
+          .optional()
+          .describe("Explicit opt-in to allow http://localhost or http://127.0.0.1 local dev preview URLs (default false)."),
         extraUrls: z
           .array(z.string())
           .max(5)
@@ -2035,7 +2136,10 @@ async function main() {
       try {
         const attachedRoots = await listAttachedRoots(server);
         const projectScope = resolveEffectiveScope(extra, args?.projectPath || "", attachedRoots);
-        const result = manager.secRunAudit(args, projectScope);
+        const result = manager.secRunAudit(
+          { ...args, allowLocalDev: Boolean(args?.allowLocalDev) },
+          projectScope
+        );
         const payload = boundPayloadForTrajectory(
           manager.buildUnifiedPayload({
             attachedRoots,

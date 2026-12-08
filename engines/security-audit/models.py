@@ -241,24 +241,88 @@ def redact_secret(text: str, max_len: int = 120) -> str:
     import re
 
     redacted = text.strip()
+
+    # PEM private key blocks and standalone headers
+    redacted = re.sub(
+        r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
+        "[REDACTED_PRIVATE_KEY]",
+        redacted,
+        flags=re.IGNORECASE,
+    )
+    redacted = re.sub(
+        r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----",
+        "[REDACTED_PRIVATE_KEY]",
+        redacted,
+        flags=re.IGNORECASE,
+    )
+
+    # Bearer tokens (run before prefix-preserving token masks to avoid double-redaction)
+    redacted = re.sub(
+        r"\b(Bearer\s+)(?!(?:token|auth|header|string|value|prefix)\b)[A-Za-z0-9\-._~+/]{4,}=*",
+        r"\1***REDACTED***",
+        redacted,
+        flags=re.IGNORECASE,
+    )
+
     # Redact common secret prefixes / long token runs
-    patterns = [
-        r"(AKIA[0-9A-Z]{4})[0-9A-Z]{12}",
+    prefix_patterns = [
+        r"((?:AKIA|ASIA)[0-9A-Z]{4})[0-9A-Z]{12}",
         r"(sk_(?:live|test)_[0-9a-zA-Z]{4})[0-9a-zA-Z]{8,}",
         r"(rk_(?:live|test)_[0-9a-zA-Z]{4})[0-9a-zA-Z]{8,}",
         r"(gh[pousr]_[0-9a-zA-Z]{4})[0-9a-zA-Z]{10,}",
+        r"(github_pat_[A-Za-z0-9_]{4})[A-Za-z0-9_]{16,}",
+        r"(SG\.[A-Za-z0-9_.\-]{4})[A-Za-z0-9_.\-]{12,}",
         r"(AIza[0-9A-Za-z_-]{4})[0-9A-Za-z_-]{20,}",
         r"(xox[baprs]-[0-9a-zA-Z]{4})[0-9a-zA-Z-]{8,}",
         r"(sk-[a-zA-Z0-9_-]{6})[a-zA-Z0-9_-]{14,}",
         r"(eyJ[a-zA-Z0-9_-]{6})[a-zA-Z0-9._-]{15,}",
-        r"((?:password|passwd|secret|token|api_?key|private_?key)\s*[:=]\s*['\"])([^'\"]{6,})(['\"])",
-        r"(://[^:/\s]+:)([^@\s]{4,})(@)",
     ]
-    for pat in patterns:
-        if "(://" in pat or "password" in pat:
-            redacted = re.sub(pat, r"\1***REDACTED***\3", redacted, flags=re.IGNORECASE)
-        else:
-            redacted = re.sub(pat, r"\1***REDACTED***", redacted)
+    for pat in prefix_patterns:
+        redacted = re.sub(pat, r"\1***REDACTED***", redacted)
+
+    secret_key_names = (
+        r"signing_?key|encryption_?key|webhook_?secret|client_?secret|auth_?token|"
+        r"private_?key|access_?token|api_?key|jwt_?secret|admin_?key|service_?role|"
+        r"password|passwd|secret|token"
+    )
+
+    # Quoted secret assignments (supports JS/TS/Python/YAML AND JSON quoted keys like {"NEXT_PUBLIC_STRIPE_SECRET": "..."})
+    redacted = re.sub(
+        rf"([A-Za-z0-9_]*(?:{secret_key_names})[A-Za-z0-9_]*['\"]?\s*[:=]\s*['\"])([^'\"]{{6,}})(['\"])",
+        r"\1***REDACTED***\3",
+        redacted,
+        flags=re.IGNORECASE,
+    )
+
+    # Unquoted and quoted Dockerfile/shell ENV/ARG KEY=VALUE, ENV KEY VALUE, and ENV KEY "VALUE"
+    redacted = re.sub(
+        r"((?:^|[\n\r])\s*(?:ENV|ARG)\s+[A-Za-z_][A-Za-z0-9_]*\s*(?:=\s*|\s+))(?!['\"])(?!\*{3}REDACTED\*{3})([^\s'\"#]+)",
+        r"\1***REDACTED***",
+        redacted,
+        flags=re.IGNORECASE,
+    )
+    redacted = re.sub(
+        r"((?:^|[\n\r])\s*(?:ENV|ARG)\s+[A-Za-z_][A-Za-z0-9_]*\s*(?:=\s*|\s+)['\"])(?!\*{3}REDACTED\*{3})([^'\"]{4,})(['\"])",
+        r"\1***REDACTED***\3",
+        redacted,
+        flags=re.IGNORECASE,
+    )
+
+    # Unquoted KEY=VALUE / KEY: VALUE assignments for secret-named identifiers
+    redacted = re.sub(
+        rf"((?:^|[\s;,{{(])(?:export\s+)?[A-Za-z0-9_]*(?:{secret_key_names}|_key)\s*[:=]\s*)(?!['\"])(?!\*{3}REDACTED\*{3})(?!(?:true|false|null|none|undefined|process\.env|os\.environ)\b)([^\s'\"`,;}}\])#]{{6,}})",
+        r"\1***REDACTED***",
+        redacted,
+        flags=re.IGNORECASE,
+    )
+
+    # Embedded URI credentials (e.g. postgres://user:pass@host)
+    redacted = re.sub(
+        r"(://[^:/\s]+:)([^@\s]{4,})(@)",
+        r"\1***REDACTED***\3",
+        redacted,
+        flags=re.IGNORECASE,
+    )
 
     if len(redacted) > max_len:
         redacted = redacted[: max_len - 3] + "..."

@@ -38399,7 +38399,6 @@ async function pickFolderNative() {
 
 // src/suite-state.mjs
 import fs7 from "node:fs";
-import os3 from "node:os";
 import path7 from "node:path";
 import crypto3 from "node:crypto";
 import zlib from "node:zlib";
@@ -42159,6 +42158,10 @@ var DOMAIN_LABELS = {
 var SEVERITY_RANK = Object.fromEntries(SEVERITY_ORDER.map((s, i) => [s, i]));
 var CONFIDENCE_RANK = { HIGH: 0, MEDIUM: 1, LOW: 2 };
 var BLOCKED_EXACT_HOSTS = /* @__PURE__ */ new Set([
+  "localhost",
+  "127.0.0.1",
+  "ip6-localhost",
+  "ip6-loopback",
   "metadata.google.internal",
   "metadata.goog",
   "metadata.azure.internal",
@@ -42173,6 +42176,9 @@ var BLOCKED_EXACT_HOSTS = /* @__PURE__ */ new Set([
   "::1",
   "localhost.localdomain"
 ]);
+var RFC1123_HOSTNAME_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$/;
+var IPV4_NUMBER_PART_RE = /^(?:0x[0-9a-f]*|\d+)$/i;
+var CANONICAL_IPV4_OCTET_RE = /^(?:0|[1-9]\d{0,2})$/;
 var BLOCKED_HOST_SUFFIXES = [
   ".metadata.google.internal",
   ".metadata.azure.internal",
@@ -42282,6 +42288,9 @@ function isBlockedIpv4(ip) {
   if (a === 192 && b === 168) return true;
   if (a === 100 && b >= 64 && b <= 127) return true;
   if (a === 192 && b === 0 && c === 0) return true;
+  if (a === 192 && b === 0 && c === 2) return true;
+  if (a === 198 && b === 51 && c === 100) return true;
+  if (a === 203 && b === 0 && c === 113) return true;
   if (a === 198 && (b === 18 || b === 19)) return true;
   if (a >= 224) return true;
   return false;
@@ -42321,23 +42330,117 @@ function isBlockedIpv6(ip) {
   const firstSevenZero = g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0 && g[6] === 0;
   if (firstSevenZero && (g[7] === 0 || g[7] === 1)) return true;
   const isV4Mapped = g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 65535;
-  if (isV4Mapped) {
-    const v4 = `${g[6] >> 8 & 255}.${g[6] & 255}.${g[7] >> 8 & 255}.${g[7] & 255}`;
-    return isBlockedIpv4(v4);
+  const isV4Translated = g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 65535 && g[5] === 0;
+  if (isV4Mapped || isV4Translated) {
+    return true;
   }
+  if (g[0] === 8194 || g[0] === 8193 && g[1] === 0) return true;
   const isV4Compat = g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0;
   if (isV4Compat) return true;
   if (g[0] === 100 && g[1] === 65435) return true;
   if (g[0] === 256 && g[1] === 0 && g[2] === 0 && g[3] === 0) return true;
+  if (g[0] === 8193 && g[1] === 3512) return true;
   if ((g[0] & 65024) === 64512) return true;
   if ((g[0] & 65472) === 65152 || (g[0] & 65472) === 65216) return true;
   if ((g[0] & 65280) === 65280) return true;
   return false;
 }
-function validateAuditUrl(rawUrl) {
+function isCanonicalIpv4Literal(host) {
+  if (!host || host.endsWith(".")) return false;
+  const parts = host.split(".");
+  if (parts.length !== 4) return false;
+  return parts.every((p2) => {
+    if (!CANONICAL_IPV4_OCTET_RE.test(p2)) return false;
+    const n = Number(p2);
+    return Number.isInteger(n) && n >= 0 && n <= 255;
+  });
+}
+function isObfuscatedOrNonCanonicalIpv4(rawHost) {
+  if (!rawHost) return false;
+  const hadTrailingDot = rawHost.endsWith(".");
+  const stripped = hadTrailingDot ? rawHost.slice(0, -1) : rawHost;
+  if (!stripped || stripped.endsWith(".")) return false;
+  const parts = stripped.split(".");
+  if (parts.length < 1 || parts.length > 4) return false;
+  if (!parts.every((p2) => IPV4_NUMBER_PART_RE.test(p2))) {
+    return false;
+  }
+  if (hadTrailingDot) return true;
+  return !isCanonicalIpv4Literal(stripped);
+}
+function parseRawAuthorityHost(trimmed) {
+  const schemeMatch = /^([a-zA-Z][a-zA-Z0-9+.-]*):\/\/(.*)$/.exec(trimmed);
+  if (!schemeMatch) {
+    throw new Error(`Invalid audit URL format: "${trimmed.slice(0, 120)}".`);
+  }
+  const rawScheme = schemeMatch[1].toLowerCase();
+  if (rawScheme !== "http" && rawScheme !== "https") {
+    throw new Error(
+      `Disallowed URL scheme "${rawScheme}:". Only https:// (or http://localhost / http://127.0.0.1 when allowLocalDev is enabled) is permitted.`
+    );
+  }
+  const rest = schemeMatch[2];
+  const authEnd = /[/?#\\]/.exec(rest);
+  if (authEnd && rest[authEnd.index] === "\\") {
+    throw new Error("Audit URL must not contain backslashes in the authority section.");
+  }
+  const rawAuthority = authEnd ? rest.slice(0, authEnd.index) : rest;
+  if (!rawAuthority) {
+    throw new Error("Audit URL is missing a valid hostname.");
+  }
+  if (rawAuthority.includes("@")) {
+    throw new Error("Audit URL must not contain embedded username or password credentials.");
+  }
+  if (rawAuthority.includes("%")) {
+    throw new Error("Audit URL hostname must not contain percent-encoded characters.");
+  }
+  if (rawAuthority.startsWith("[")) {
+    const closeIdx = rawAuthority.indexOf("]");
+    if (closeIdx < 0) {
+      throw new Error(`Invalid IPv6 host literal in audit URL: "${trimmed.slice(0, 120)}".`);
+    }
+    const ipv6Host = rawAuthority.slice(1, closeIdx).toLowerCase();
+    const afterBracket = rawAuthority.slice(closeIdx + 1);
+    if (afterBracket !== "") {
+      if (!/^:[0-9]{1,5}$/.test(afterBracket)) {
+        throw new Error(`Invalid port syntax in audit URL: "${trimmed.slice(0, 120)}".`);
+      }
+      const portStr = afterBracket.slice(1);
+      const portNum = Number(portStr);
+      if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+        throw new Error(`Port out of range in audit URL: "${portStr}".`);
+      }
+    }
+    return { rawScheme, rawHost: ipv6Host, isBracketedIpv6: true };
+  }
+  const colonIdx = rawAuthority.indexOf(":");
+  let rawHost = rawAuthority;
+  if (colonIdx >= 0) {
+    if (rawAuthority.indexOf(":", colonIdx + 1) >= 0) {
+      throw new Error(`Invalid unbracketed colon in audit URL host: "${trimmed.slice(0, 120)}".`);
+    }
+    const portStr = rawAuthority.slice(colonIdx + 1);
+    if (portStr !== "" && !/^[0-9]{1,5}$/.test(portStr)) {
+      throw new Error(`Invalid port in audit URL: "${trimmed.slice(0, 120)}".`);
+    }
+    if (portStr !== "") {
+      const portNum = Number(portStr);
+      if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+        throw new Error(`Port out of range in audit URL: "${portStr}".`);
+      }
+    }
+    rawHost = rawAuthority.slice(0, colonIdx);
+  }
+  if (!rawHost) {
+    throw new Error("Audit URL is missing a valid hostname.");
+  }
+  return { rawScheme, rawHost: rawHost.toLowerCase(), isBracketedIpv6: false };
+}
+function validateAuditUrl(rawUrl, opts = {}) {
   if (typeof rawUrl !== "string") {
     throw new Error("Audit URL must be a string.");
   }
+  const allowLocalDev = Boolean(opts && opts.allowLocalDev === true);
   const trimmed = rawUrl.trim();
   if (!trimmed) {
     throw new Error("Audit URL cannot be empty.");
@@ -42348,6 +42451,35 @@ function validateAuditUrl(rawUrl) {
   if (/[\x00-\x1f\x7f\s]/.test(trimmed)) {
     throw new Error("Audit URL must not contain whitespace, NUL bytes, or control characters.");
   }
+  const { rawScheme, rawHost, isBracketedIpv6 } = parseRawAuthorityHost(trimmed);
+  if (rawHost.startsWith("-") || rawHost.startsWith("+") || rawHost.startsWith("@")) {
+    throw new Error(`Invalid audit hostname starting with disallowed character: "${rawHost}".`);
+  }
+  if (isBracketedIpv6) {
+    if (!net.isIPv6(rawHost)) {
+      throw new Error(`Invalid IPv6 address in audit URL: "${rawHost}".`);
+    }
+    if (isBlockedIpv6(rawHost)) {
+      throw new Error(`Blocked private, link-local, loopback, IPv4-mapped, NAT64, or reserved IPv6 target: "${rawHost}".`);
+    }
+  } else {
+    const hadTrailingDot = rawHost.endsWith(".");
+    const hostNoDot2 = hadTrailingDot ? rawHost.slice(0, -1) : rawHost;
+    if (!hostNoDot2 || hostNoDot2.endsWith(".")) {
+      throw new Error(`Invalid hostname syntax: "${rawHost}".`);
+    }
+    if (hadTrailingDot && (hostNoDot2 === "localhost" || isCanonicalIpv4Literal(hostNoDot2) || net.isIPv4(hostNoDot2))) {
+      throw new Error(`Blocked trailing-dot loopback or IPv4 alias: "${rawHost}".`);
+    }
+    if (isObfuscatedOrNonCanonicalIpv4(rawHost)) {
+      throw new Error(`Blocked obfuscated or non-canonical IPv4 host: "${rawHost}".`);
+    }
+    if (!isCanonicalIpv4Literal(rawHost)) {
+      if (hostNoDot2.length > 253 || !RFC1123_HOSTNAME_RE.test(hostNoDot2)) {
+        throw new Error(`Invalid non-RFC1123 hostname in audit URL: "${rawHost}".`);
+      }
+    }
+  }
   let parsed;
   try {
     parsed = new URL(trimmed);
@@ -42357,47 +42489,51 @@ function validateAuditUrl(rawUrl) {
   if (parsed.username || parsed.password) {
     throw new Error("Audit URL must not contain embedded username or password credentials.");
   }
-  const rawHost = (parsed.hostname || "").toLowerCase();
-  const hostNoDot = rawHost.replace(/\.+$/, "");
-  const hostClean = hostNoDot.replace(/^\[|\]$/g, "");
-  if (!hostClean) {
+  const parsedHost = (parsed.hostname || "").toLowerCase();
+  const parsedHostClean = parsedHost.replace(/^\[|\]$/g, "");
+  const hostNoDot = parsedHostClean.replace(/\.+$/, "");
+  if (!hostNoDot) {
     throw new Error("Audit URL is missing a valid hostname.");
   }
-  const isLocalDev = hostClean === "localhost" || hostClean === "127.0.0.1";
-  if (parsed.protocol === "http:") {
-    if (!isLocalDev) {
+  if (!isBracketedIpv6 && net.isIPv4(parsedHostClean) && rawHost !== parsedHostClean) {
+    throw new Error(`Blocked obfuscated or non-canonical IPv4 host: "${rawHost}".`);
+  }
+  const isExactCanonicalLocalDev = !isBracketedIpv6 && (rawHost === "localhost" || rawHost === "127.0.0.1");
+  const isAllowedLocalDev = allowLocalDev && isExactCanonicalLocalDev;
+  if (rawScheme === "http" || parsed.protocol === "http:") {
+    if (!isAllowedLocalDev) {
       throw new Error(
-        `Insecure scheme "http:" is blocked for "${hostClean}". Use https:// for remote websites (http:// is allowed only for localhost or 127.0.0.1 local dev servers).`
+        `Insecure scheme "http:" is blocked for "${rawHost}". Use https:// for remote websites (http:// requires allowLocalDev: true with strictly canonical localhost or 127.0.0.1).`
       );
     }
   } else if (parsed.protocol !== "https:") {
     throw new Error(
-      `Disallowed URL scheme "${parsed.protocol}". Only https:// (or http://localhost / http://127.0.0.1) is permitted.`
+      `Disallowed URL scheme "${parsed.protocol}". Only https:// (or http://localhost / http://127.0.0.1 when allowLocalDev is enabled) is permitted.`
     );
   }
-  if (!isLocalDev) {
-    if (BLOCKED_EXACT_HOSTS.has(hostClean)) {
-      throw new Error(`Blocked SSRF / metadata / reserved host: "${hostClean}".`);
+  if (!isAllowedLocalDev) {
+    if (BLOCKED_EXACT_HOSTS.has(hostNoDot) || BLOCKED_EXACT_HOSTS.has(rawHost)) {
+      throw new Error(`Blocked SSRF / loopback / metadata / reserved host: "${rawHost}".`);
     }
-    if (BLOCKED_HOST_SUFFIXES.some((sfx) => hostClean.endsWith(sfx))) {
-      throw new Error(`Blocked internal/local hostname suffix: "${hostClean}".`);
+    if (BLOCKED_HOST_SUFFIXES.some((sfx) => hostNoDot.endsWith(sfx))) {
+      throw new Error(`Blocked internal/local hostname suffix: "${rawHost}".`);
     }
-    if (net.isIPv4(hostClean)) {
-      if (isBlockedIpv4(hostClean)) {
-        throw new Error(`Blocked private, link-local, loopback, or reserved IPv4 target: "${hostClean}".`);
+    if (net.isIPv4(parsedHostClean)) {
+      if (isBlockedIpv4(parsedHostClean)) {
+        throw new Error(`Blocked private, link-local, loopback, or reserved IPv4 target: "${parsedHostClean}".`);
       }
-    } else if (net.isIPv6(hostClean)) {
-      if (isBlockedIpv6(hostClean)) {
-        throw new Error(`Blocked private, link-local, loopback, or reserved IPv6 target: "${hostClean}".`);
+    } else if (net.isIPv6(parsedHostClean)) {
+      if (isBlockedIpv6(parsedHostClean)) {
+        throw new Error(`Blocked private, link-local, loopback, or reserved IPv6 target: "${parsedHostClean}".`);
       }
-    } else if (!hostClean.includes(".")) {
-      throw new Error(`Blocked single-label internal hostname: "${hostClean}". Provide a full domain name or localhost.`);
+    } else if (!hostNoDot.includes(".")) {
+      throw new Error(`Blocked single-label internal hostname: "${rawHost}". Provide a full domain name.`);
     }
   }
   parsed.hash = "";
   return parsed.toString();
 }
-function validateExtraUrls(baseUrl, extraUrls) {
+function validateExtraUrls(baseUrl, extraUrls, opts = {}) {
   if (extraUrls === void 0 || extraUrls === null) return [];
   if (!Array.isArray(extraUrls)) {
     throw new Error("extraUrls must be an array of URL strings.");
@@ -42410,17 +42546,19 @@ function validateExtraUrls(baseUrl, extraUrls) {
   if (!baseUrl || !String(baseUrl).trim()) {
     throw new Error("A primary liveUrl is required when extraUrls are supplied.");
   }
-  const validBase = validateAuditUrl(baseUrl);
+  const urlOpts = { allowLocalDev: Boolean(opts && opts.allowLocalDev === true) };
+  const validBase = validateAuditUrl(baseUrl, urlOpts);
   const baseParsed = new URL(validBase);
   const baseHost = baseParsed.host.toLowerCase();
+  const baseProtocol = baseParsed.protocol.toLowerCase();
   const seen = /* @__PURE__ */ new Set([validBase]);
   const out = [];
   for (const raw of nonEmpty) {
-    const clean = validateAuditUrl(raw);
+    const clean = validateAuditUrl(raw, urlOpts);
     const parsed = new URL(clean);
-    if (parsed.host.toLowerCase() !== baseHost) {
+    if (parsed.protocol.toLowerCase() !== baseProtocol || parsed.host.toLowerCase() !== baseHost) {
       throw new Error(
-        `Extra URL host "${parsed.host}" does not match primary liveUrl host "${baseParsed.host}". All extraUrls must stay on the exact same host.`
+        `Extra URL origin "${parsed.protocol}//${parsed.host}" does not match primary liveUrl origin "${baseParsed.protocol}//${baseParsed.host}". All extraUrls must stay on the exact same scheme, host, and port.`
       );
     }
     if (!seen.has(clean)) {
@@ -42449,7 +42587,19 @@ function resolveAuditEngineScript(pluginRoot) {
   return "";
 }
 function redactSecurityEvidence(raw, maxLen = 400) {
-  let text = String(raw ?? "").replace(/-----BEGIN [A-Z0-9 ]+PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]+PRIVATE KEY-----/gi, "[REDACTED_PRIVATE_KEY]").replace(/(AKIA[0-9A-Z]{4})[0-9A-Z]{12}/g, "$1***REDACTED***").replace(/(sk_(?:live|test)_[0-9a-zA-Z]{4})[0-9a-zA-Z]{8,}/g, "$1***REDACTED***").replace(/(rk_(?:live|test)_[0-9a-zA-Z]{4})[0-9a-zA-Z]{8,}/g, "$1***REDACTED***").replace(/(gh[pousr]_[0-9a-zA-Z]{4})[0-9a-zA-Z]{10,}/g, "$1***REDACTED***").replace(/(github_pat_[0-9a-zA-Z_]{4})[0-9a-zA-Z_]{16,}/g, "$1***REDACTED***").replace(/(AIza[0-9A-Za-z_-]{4})[0-9A-Za-z_-]{20,}/g, "$1***REDACTED***").replace(/(xox[baprs]-[0-9a-zA-Z]{4})[0-9a-zA-Z-]{8,}/g, "$1***REDACTED***").replace(/(sk-[a-zA-Z0-9_-]{6})[a-zA-Z0-9_-]{14,}/g, "$1***REDACTED***").replace(/(eyJ[a-zA-Z0-9_-]{6})[a-zA-Z0-9._-]{15,}/g, "$1***REDACTED***").replace(/\b(Bearer\s+)[A-Za-z0-9._~+/-]{12,}\b/gi, "$1***REDACTED***").replace(/((?:password|passwd|secret|token|api_?key|private_?key)\s*[:=]\s*['"])([^'"]{6,})(['"])/gi, "$1***REDACTED***$3").replace(/(:\/\/[^:/\s]+:)([^@\s]{4,})(@)/g, "$1***REDACTED***$3").trim();
+  let text = String(raw ?? "").replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/gi, "[REDACTED_PRIVATE_KEY]").replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/gi, "[REDACTED_PRIVATE_KEY]").replace(/\b(Bearer\s+)(?!(?:token|auth|header|string|value|prefix)\b)[A-Za-z0-9._~+/-]{4,}=*/gi, "$1***REDACTED***").replace(/((?:AKIA|ASIA)[0-9A-Z]{4})[0-9A-Z]{12}/g, "$1***REDACTED***").replace(/(sk_(?:live|test)_[0-9a-zA-Z]{4})[0-9a-zA-Z]{8,}/g, "$1***REDACTED***").replace(/(rk_(?:live|test)_[0-9a-zA-Z]{4})[0-9a-zA-Z]{8,}/g, "$1***REDACTED***").replace(/(gh[pousr]_[0-9a-zA-Z]{4})[0-9a-zA-Z]{10,}/g, "$1***REDACTED***").replace(/(github_pat_[0-9a-zA-Z_]{4})[0-9a-zA-Z_]{16,}/g, "$1***REDACTED***").replace(/(SG\.[0-9a-zA-Z_.-]{4})[0-9a-zA-Z_.-]{12,}/g, "$1***REDACTED***").replace(/(AIza[0-9A-Za-z_-]{4})[0-9A-Za-z_-]{20,}/g, "$1***REDACTED***").replace(/(xox[baprs]-[0-9a-zA-Z]{4})[0-9a-zA-Z-]{8,}/g, "$1***REDACTED***").replace(/(sk-[a-zA-Z0-9_-]{6})[a-zA-Z0-9_-]{14,}/g, "$1***REDACTED***").replace(/(eyJ[a-zA-Z0-9_-]{6})[a-zA-Z0-9._-]{15,}/g, "$1***REDACTED***").replace(
+    /([A-Za-z0-9_]*(?:signing_?key|encryption_?key|webhook_?secret|client_?secret|auth_?token|private_?key|access_?token|api_?key|jwt_?secret|admin_?key|service_?role|password|passwd|secret|token)[A-Za-z0-9_]*['"]?\s*[:=]\s*['"])([^'"]{6,})(['"])/gi,
+    "$1***REDACTED***$3"
+  ).replace(
+    /((?:^|[\n\r])\s*(?:ENV|ARG)\s+[A-Za-z_][A-Za-z0-9_]*\s*(?:=\s*|\s+))(?!['"])(?!\*{3}REDACTED\*{3})([^\s'"#]+)/gim,
+    "$1***REDACTED***"
+  ).replace(
+    /((?:^|[\n\r])\s*(?:ENV|ARG)\s+[A-Za-z_][A-Za-z0-9_]*\s*(?:=\s*|\s+)['"])(?!\*{3}REDACTED\*{3})([^'"]{4,})(['"])/gim,
+    "$1***REDACTED***$3"
+  ).replace(
+    /((?:^|[\s;,{(])(?:export\s+)?[A-Za-z0-9_]*(?:signing_?key|encryption_?key|webhook_?secret|client_?secret|auth_?token|private_?key|access_?token|api_?key|jwt_?secret|admin_?key|service_?role|password|passwd|secret|token|_key)\s*[:=]\s*)(?!['"])(?!\*{3}REDACTED\*{3})(?!(?:true|false|null|none|undefined|process\.env|os\.environ)\b)([^\s'"`,;}\])#]{6,})/gim,
+    "$1***REDACTED***"
+  ).replace(/(:\/\/[^:/\s]+:)([^@\s]{4,})(@)/g, "$1***REDACTED***$3").trim();
   if (text.length > maxLen) {
     text = `${text.slice(0, Math.max(0, maxLen - 3))}...`;
   }
@@ -42558,7 +42708,8 @@ function runWebsiteSecurityAudit({
   runExternalTools = false,
   skipTls = false,
   skipDns = false,
-  timeoutSec = 10
+  timeoutSec = 10,
+  allowLocalDev = false
 } = {}) {
   const scriptPath = resolveAuditEngineScript(pluginRoot);
   if (!scriptPath) {
@@ -42585,11 +42736,12 @@ function runWebsiteSecurityAudit({
       throw new Error(`Repository folder does not exist or is not a directory: ${rawRepo}`);
     }
   }
+  const urlOpts = { allowLocalDev: Boolean(allowLocalDev) };
   let validatedLiveUrl = "";
   let validatedExtraUrls = [];
   if (liveUrl && String(liveUrl).trim()) {
-    validatedLiveUrl = validateAuditUrl(liveUrl);
-    validatedExtraUrls = validateExtraUrls(validatedLiveUrl, extraUrls);
+    validatedLiveUrl = validateAuditUrl(liveUrl, urlOpts);
+    validatedExtraUrls = validateExtraUrls(validatedLiveUrl, extraUrls, urlOpts);
   } else if (Array.isArray(extraUrls) && extraUrls.some((u2) => typeof u2 === "string" && u2.trim())) {
     throw new Error("A primary liveUrl is required when extraUrls are provided.");
   }
@@ -42627,6 +42779,9 @@ function runWebsiteSecurityAudit({
     argv.push("--url", validatedLiveUrl);
     if (validatedExtraUrls.length > 0) {
       argv.push("--extra-urls", ...validatedExtraUrls);
+    }
+    if (urlOpts.allowLocalDev) {
+      argv.push("--allow-local-dev");
     }
   }
   argv.push("--out-json", tmpJsonPath);
@@ -42670,6 +42825,23 @@ function runWebsiteSecurityAudit({
     const report = JSON.parse(rawJson);
     if (!report || typeof report !== "object") {
       throw new Error("Security audit produced an invalid JSON payload.");
+    }
+    if (Array.isArray(report.findings)) {
+      for (const finding of report.findings) {
+        if (finding && typeof finding === "object" && typeof finding.evidence === "string") {
+          finding.evidence = redactSecurityEvidence(finding.evidence, 400);
+        }
+      }
+    }
+    if (Array.isArray(report.warnings)) {
+      report.warnings = report.warnings.map(
+        (w2) => typeof w2 === "string" ? redactSecurityEvidence(w2, 400) : w2
+      );
+    }
+    const sanitizedJson = JSON.stringify(report, null, 2);
+    fs6.writeFileSync(tmpJsonPath, sanitizedJson, "utf8");
+    if (saveBaseline && fs6.existsSync(tmpBasePath)) {
+      fs6.writeFileSync(tmpBasePath, sanitizedJson, "utf8");
     }
     try {
       fs6.chmodSync(tmpJsonPath, 384);
@@ -42764,6 +42936,7 @@ function defaultSecurityAuditConfig() {
     scope: "repo-only",
     liveUrl: "",
     extraUrls: [],
+    allowLocalDev: false,
     runExternalTools: false,
     skipTls: false,
     skipDns: false,
@@ -43464,8 +43637,6 @@ var BuilderSuiteManager = class {
       }
       return this._normalizeProjectRecord(null, recent);
     }
-    const raw = readJson(this.projectFile, null);
-    if (raw) return this._normalizeProjectRecord(raw, recent);
     if (recent.length > 0) {
       const topScope = recent[0].localPath || recent[0].githubSlug || recent[0].githubUrl || "";
       if (topScope) {
@@ -43473,6 +43644,8 @@ var BuilderSuiteManager = class {
         if (topScoped) return this._normalizeProjectRecord(topScoped, recent);
       }
     }
+    const raw = readJson(this.projectFile, null);
+    if (raw) return this._normalizeProjectRecord(raw, recent);
     return this._normalizeProjectRecord(null, recent);
   }
   saveProjectState(next, { addToRecent = false, updateLastActive = true } = {}) {
@@ -43585,9 +43758,15 @@ var BuilderSuiteManager = class {
     const targetScope = cleanLocal || (parsedGh ? parsedGh.slug || parsedGh.url : "") || "";
     const prev = targetScope ? this.readProjectState(targetScope) : this.readProjectState();
     const resolvedPlatform = VALID_PLATFORM_IDS.has(platform) ? platform : prev.platform || "web";
-    const resolvedSource = sourceType || (cleanLocal ? "folder" : parsedGh ? "github" : prev.sourceType || "folder");
+    const rawSource = typeof sourceType === "string" ? sourceType.trim().toLowerCase() : "";
+    const isVerifiedDemo = Boolean(
+      prev.sourceType === "demo" && cleanLocal && sameCanonicalPath(cleanLocal, this.ecDemoRoot)
+    );
+    const sanitizedSource = rawSource === "github" ? "github" : rawSource === "folder" || rawSource === "local" ? "folder" : "";
+    const prevNonDemoSource = prev.sourceType === "github" || prev.sourceType === "folder" ? prev.sourceType : "";
+    const resolvedSource = isVerifiedDemo && rawSource !== "github" ? "demo" : sanitizedSource || (cleanLocal ? "folder" : parsedGh ? "github" : prevNonDemoSource || "folder");
     const cleanName = String(projectName || "").trim() || prev.projectName || (parsedGh ? parsedGh.repo : cleanLocal ? path7.basename(cleanLocal) : "Untitled Project");
-    if (!cleanLocal && !parsedGh && resolvedSource !== "demo") {
+    if (!cleanLocal && !parsedGh) {
       throw new Error("Please select a local project folder or paste a GitHub repository URL before confirming.");
     }
     const saved = this.saveProjectState(
@@ -43742,28 +43921,30 @@ var BuilderSuiteManager = class {
   }
   readWorkflowState(projectScope = null) {
     const cleanScope = projectScope && String(projectScope).trim() ? String(projectScope).trim() : "";
+    const effScope = cleanScope || this._resolveEffectiveProjectScope(null);
     let raw = null;
-    if (cleanScope) {
-      const key = this.projectScopeKey(cleanScope);
-      raw = readJson(path7.join(this.projectDirForScope(cleanScope), "workflow.json"), null);
+    if (effScope) {
+      const scopeKey = this.projectScopeKey(effScope);
+      raw = readJson(path7.join(this.projectDirForScope(effScope), "workflow.json"), null);
       if (!raw) {
         const legacyWf = readJson(this.workflowFile, null);
         if (legacyWf) {
           if (legacyWf.projectKey) {
-            if (legacyWf.projectKey === key) raw = legacyWf;
+            if (legacyWf.projectKey === scopeKey) raw = legacyWf;
           } else {
             const legacyProj = readJson(this.projectFile, null);
             const legacyScope = legacyProj?.localPath || legacyProj?.githubSlug || legacyProj?.githubUrl || legacyProj?.projectName || "";
-            if (legacyScope && this.projectScopeKey(legacyScope) === key) {
+            if (legacyScope && this.projectScopeKey(legacyScope) === scopeKey) {
               raw = legacyWf;
             }
           }
         }
       }
     } else {
-      const p2 = this.readProjectState();
-      const scope = p2.localPath || p2.githubSlug || p2.githubUrl || p2.projectName || "";
-      raw = (scope ? readJson(path7.join(this.projectDirForScope(scope), "workflow.json"), null) : null) || readJson(this.workflowFile, null);
+      const legacyWf = readJson(this.workflowFile, null);
+      if (legacyWf && !legacyWf.projectKey) {
+        raw = legacyWf;
+      }
     }
     const defaults = defaultWorkflowState();
     const projForWorkflow = this.readProjectState(cleanScope || null);
@@ -44037,18 +44218,19 @@ var BuilderSuiteManager = class {
     return path7.join(this.activitiesDir, `${this.projectScopeKey(projectPathOrName)}.json`);
   }
   readRawActivity(projectPathOrName = null) {
-    const cleanScope = projectPathOrName && String(projectPathOrName).trim() ? String(projectPathOrName).trim() : "";
-    const scoped = readJson(this.activityFileForProject(cleanScope || null), null);
+    const effScope = this._resolveEffectiveProjectScope(projectPathOrName);
+    const scoped = readJson(this.activityFileForProject(effScope || null), null);
     if (scoped) return scoped;
     const legacy = readJson(this.activityFile, null);
     if (!legacy) return null;
-    if (cleanScope) {
-      const scopeKey = this.projectScopeKey(cleanScope);
+    if (effScope) {
+      const scopeKey = this.projectScopeKey(effScope);
       if (!legacy.projectKey || legacy.projectKey !== scopeKey) {
         return null;
       }
       return legacy;
     }
+    if (legacy.projectKey) return null;
     return legacy;
   }
   readActivity(projectPathOrName = null) {
@@ -44082,11 +44264,40 @@ var BuilderSuiteManager = class {
   readAgentNote(projectPathOrName = null) {
     const raw = readJson(this.agentNoteFile, null);
     if (!raw) return null;
-    const cleanScope = projectPathOrName && String(projectPathOrName).trim() ? String(projectPathOrName).trim() : "";
-    const key = this.projectScopeKey(cleanScope || null);
+    const effScope = this._resolveEffectiveProjectScope(projectPathOrName);
+    const key = this.projectScopeKey(effScope || null);
     if (raw.byProject && raw.byProject[key]?.note) return raw.byProject[key];
-    if (raw.note && (raw.projectKey === key || !cleanScope && !raw.projectKey)) return raw;
+    if (raw.note && (raw.projectKey === key || !effScope && !raw.projectKey)) return raw;
     return null;
+  }
+  clearAgentNote(projectPathOrName = null) {
+    const raw = readJson(this.agentNoteFile, null);
+    if (!raw || typeof raw !== "object") return;
+    const effScope = this._resolveEffectiveProjectScope(projectPathOrName);
+    const key = this.projectScopeKey(effScope || null);
+    const byProject = raw.byProject && typeof raw.byProject === "object" ? { ...raw.byProject } : {};
+    let changed = false;
+    if (key in byProject) {
+      delete byProject[key];
+      changed = true;
+    }
+    const next = {
+      latestKey: raw.latestKey === key ? null : raw.latestKey || null,
+      byProject
+    };
+    if (raw.note) {
+      if (raw.projectKey === key || !effScope && !raw.projectKey) {
+        changed = true;
+      } else {
+        next.note = raw.note;
+        if (raw.projectKey) next.projectKey = raw.projectKey;
+        if (raw.tool) next.tool = raw.tool;
+        if (raw.updatedAt) next.updatedAt = raw.updatedAt;
+      }
+    }
+    if (changed) {
+      writeJsonAtomic(this.agentNoteFile, next);
+    }
   }
   writeActivity(patch) {
     const scopeTarget = patch.projectPath && String(patch.projectPath).trim() ? String(patch.projectPath).trim() : null;
@@ -44196,7 +44407,7 @@ var BuilderSuiteManager = class {
       path7.join(this.dataDir, "projects", scopeKey),
       path7.join(this.dataDir, "feature-builder", "contracts", scopeKey)
     ];
-    if (projState?.sourceType === "demo") {
+    if (projState?.sourceType === "demo" && projState.localPath && sameCanonicalPath(projState.localPath, this.ecDemoRoot)) {
       allowedRoots.push(this.demoDir);
     }
     const projRoot = projState?.localPath && isDir(projState.localPath) ? projState.localPath : isDir(effScope) ? effScope : "";
@@ -44218,8 +44429,8 @@ var BuilderSuiteManager = class {
     if (projRoot) {
       roots.push(projRoot);
     }
-    if (projState?.sourceType === "demo") {
-      roots.push(this.demoDir, os3.tmpdir());
+    if (projState?.sourceType === "demo" && projState.localPath && sameCanonicalPath(projState.localPath, this.ecDemoRoot)) {
+      roots.push(path7.join(this.demoDir, "fb-shots"));
     }
     return roots;
   }
@@ -45279,13 +45490,14 @@ var BuilderSuiteManager = class {
   ecReadRegistry(projectScope = null) {
     const scopeStr = this._resolveEffectiveProjectScope(projectScope);
     if (!scopeStr) {
-      return { activeTargetId: null, targets: [] };
+      return { activeTargetId: null, pinnedByUser: false, targets: [] };
     }
     const scopedFile = path7.join(this.projectDirForScope(scopeStr), "error-checker.json");
     const scoped = readJson(scopedFile, null);
     if (scoped) {
       return {
         activeTargetId: scoped.activeTargetId || null,
+        pinnedByUser: Boolean(scoped.pinnedByUser),
         targets: Array.isArray(scoped.targets) ? scoped.targets : []
       };
     }
@@ -45299,7 +45511,7 @@ var BuilderSuiteManager = class {
       );
       if (migrated.length > 0) {
         const activeId = legacy?.activeTargetId && migrated.some((t) => t.id === legacy.activeTargetId) ? legacy.activeTargetId : migrated[0].id;
-        const migratedReg = { activeTargetId: activeId, targets: migrated.slice(0, 10) };
+        const migratedReg = { activeTargetId: activeId, pinnedByUser: false, targets: migrated.slice(0, 10) };
         writeJsonAtomic(scopedFile, migratedReg);
         if (legacy && legacy.activeTargetId !== null) {
           writeJsonAtomic(this.ecRegistryFile, {
@@ -45310,9 +45522,9 @@ var BuilderSuiteManager = class {
         return migratedReg;
       }
     }
-    return { activeTargetId: null, targets: [] };
+    return { activeTargetId: null, pinnedByUser: false, targets: [] };
   }
-  ecRememberTarget(target, projectScope = null) {
+  ecRememberTarget(target, projectScope = null, { pinnedByUser = false } = {}) {
     if (!target || !target.id) return;
     const scope = projectScope || target.project || "";
     if (scope && String(scope).trim()) {
@@ -45323,10 +45535,11 @@ var BuilderSuiteManager = class {
         if (target.run && !this._ecPathAllowedForProject(target.run, scopeStr)) return;
       }
       const scopedFile = path7.join(this.projectDirForScope(scopeStr), "error-checker.json");
-      const prevScoped = readJson(scopedFile, { activeTargetId: null, targets: [] });
+      const prevScoped = readJson(scopedFile, { activeTargetId: null, pinnedByUser: false, targets: [] });
       const prevTargets = (Array.isArray(prevScoped?.targets) ? prevScoped.targets : []).filter((t) => t.id !== target.id);
       writeJsonAtomic(scopedFile, {
         activeTargetId: target.id,
+        pinnedByUser: Boolean(pinnedByUser),
         targets: [target, ...prevTargets].slice(0, 10)
       });
     }
@@ -45338,6 +45551,93 @@ var BuilderSuiteManager = class {
       targets: [target, ...rest].slice(0, 12)
     });
   }
+  _ecSessionFreshnessMtime(absDir, isSession) {
+    let maxMtime = 0;
+    const ignorableFsCodes = /* @__PURE__ */ new Set(["ENOENT", "EACCES", "EPERM", "ENOTDIR"]);
+    const bump = (p2) => {
+      if (!p2 || !fs7.existsSync(p2)) return;
+      try {
+        const st = fs7.statSync(p2);
+        if (Number.isFinite(st.mtimeMs) && st.mtimeMs > maxMtime) {
+          maxMtime = st.mtimeMs;
+        }
+      } catch (err) {
+        if (!ignorableFsCodes.has(err?.code)) throw err;
+      }
+    };
+    bump(absDir);
+    if (isSession) {
+      const sessionJson = path7.join(absDir, "session.json");
+      if (isFile(sessionJson)) bump(sessionJson);
+      if (isDir(absDir)) {
+        let entries = [];
+        try {
+          entries = fs7.readdirSync(absDir, { withFileTypes: true });
+        } catch (err) {
+          if (!ignorableFsCodes.has(err?.code)) throw err;
+        }
+        for (const child of entries) {
+          if (!child.isDirectory()) continue;
+          const childDir = path7.join(absDir, child.name);
+          const ledgerPath = path7.join(childDir, "ledger.jsonl");
+          if (isFile(ledgerPath)) {
+            bump(childDir);
+            bump(ledgerPath);
+          }
+        }
+      }
+    } else {
+      const singleLedger = path7.join(absDir, "ledger.jsonl");
+      if (isFile(singleLedger)) bump(singleLedger);
+    }
+    return maxMtime;
+  }
+  _ecReadActiveRunMarker(canonProject) {
+    if (!canonProject || !isDir(canonProject)) return { exists: false, activePath: "", mtimeMs: 0 };
+    const qaDir = path7.join(canonProject, this.engines.ecProject.QA_DIR);
+    const markerPath = path7.join(qaDir, ".active-run");
+    if (!isFile(markerPath)) return { exists: false, activePath: "", mtimeMs: 0 };
+    const ignorableFsCodes = /* @__PURE__ */ new Set(["ENOENT", "EACCES", "EPERM", "ENOTDIR"]);
+    let mtimeMs = 0;
+    let rawText = "";
+    try {
+      mtimeMs = fs7.statSync(markerPath).mtimeMs || 0;
+      rawText = fs7.readFileSync(markerPath, "utf8").trim();
+    } catch (err) {
+      if (!ignorableFsCodes.has(err?.code)) throw err;
+      return { exists: true, activePath: "", mtimeMs };
+    }
+    if (!rawText) return { exists: true, activePath: "", mtimeMs };
+    let rawCandidate = "";
+    if (rawText.startsWith("{")) {
+      try {
+        const parsed = JSON.parse(rawText);
+        rawCandidate = String(
+          parsed?.session || parsed?.sessionDir || parsed?.run || parsed?.runDir || parsed?.path || parsed?.dir || ""
+        ).trim();
+      } catch (err) {
+        if (!(err instanceof SyntaxError)) throw err;
+        return { exists: true, activePath: "", mtimeMs };
+      }
+    } else {
+      rawCandidate = rawText.split(/\r?\n/).map((l) => l.trim()).find(Boolean) || "";
+    }
+    if (!rawCandidate || rawCandidate.includes("\0")) {
+      return { exists: true, activePath: "", mtimeMs };
+    }
+    const candidates = path7.isAbsolute(rawCandidate) ? [rawCandidate] : [
+      path7.resolve(canonProject, rawCandidate),
+      path7.resolve(qaDir, rawCandidate),
+      path7.resolve(qaDir, "runs", rawCandidate)
+    ];
+    for (const cand of candidates) {
+      const canon = canonicalPath6(cand);
+      if (canon && isDir(canon) && this._ecPathAllowedForProject(canon, canonProject)) {
+        return { exists: true, activePath: canon, mtimeMs };
+      }
+    }
+    return { exists: true, activePath: "", mtimeMs };
+  }
   ecDiscoverSessionsForProject(projectRoot) {
     const out = [];
     if (!projectRoot || !isDir(projectRoot)) return out;
@@ -45346,7 +45646,7 @@ var BuilderSuiteManager = class {
     if (!isDir(qaDir)) return out;
     const profile = readJson(path7.join(qaDir, "profile.json"), null);
     const appName = profile?.app || path7.basename(canonProject);
-    const hasActiveMarker = isFile(path7.join(qaDir, ".active-run"));
+    const activeMarker = this._ecReadActiveRunMarker(canonProject);
     const runsDir = path7.join(qaDir, "runs");
     if (isDir(runsDir)) {
       for (const ent of fs7.readdirSync(runsDir, { withFileTypes: true })) {
@@ -45358,11 +45658,12 @@ var BuilderSuiteManager = class {
         );
         const isSingle = isFile(path7.join(abs, "ledger.jsonl"));
         if (!isSession && !isSingle) continue;
-        let mtime = 0;
-        try {
-          mtime = fs7.statSync(abs).mtimeMs;
-        } catch {
-          mtime = 0;
+        const isActiveRun = Boolean(
+          activeMarker.activePath && (sameCanonicalPath(abs, activeMarker.activePath) || isInsideRoot6(activeMarker.activePath, abs))
+        );
+        let mtime = this._ecSessionFreshnessMtime(abs, isSession);
+        if (isActiveRun && activeMarker.mtimeMs > mtime) {
+          mtime = activeMarker.mtimeMs;
         }
         out.push({
           id: sha16(`${isSession ? "session" : "run"}|${abs}`),
@@ -45373,7 +45674,8 @@ var BuilderSuiteManager = class {
           session: isSession ? abs : null,
           run: isSingle ? abs : null,
           against: null,
-          hasActiveMarker,
+          isActiveRun,
+          hasActiveMarker: activeMarker.activePath ? isActiveRun : activeMarker.exists,
           mtime
         });
       }
@@ -45395,11 +45697,14 @@ var BuilderSuiteManager = class {
       for (const t of scopedReg.targets) {
         if (!t?.id || seen.has(t.id)) continue;
         if (t.project && sameCanonicalPath(t.project, resolvedScopeDir) && isDir(t.project) && (t.session && isDir(t.session) && this._ecPathAllowedForProject(t.session, resolvedScopeDir) || t.run && isDir(t.run) && this._ecPathAllowedForProject(t.run, resolvedScopeDir))) {
+          const canonSess = t.session ? canonicalPath6(t.session) : null;
+          const canonRun = t.run ? canonicalPath6(t.run) : null;
           seen.set(t.id, {
             ...t,
             project: canonicalPath6(t.project),
-            session: t.session ? canonicalPath6(t.session) : null,
-            run: t.run ? canonicalPath6(t.run) : null
+            session: canonSess,
+            run: canonRun,
+            mtime: this._ecSessionFreshnessMtime(canonSess || canonRun, Boolean(canonSess))
           });
         }
       }
@@ -45433,11 +45738,14 @@ var BuilderSuiteManager = class {
       for (const t of scopedReg.targets) {
         if (!t?.id || seen.has(t.id)) continue;
         if (t.project && sameCanonicalPath(t.project, proj) && isDir(t.project) && (t.session && isDir(t.session) && this._ecPathAllowedForProject(t.session, proj) || t.run && isDir(t.run) && this._ecPathAllowedForProject(t.run, proj))) {
+          const canonSess = t.session ? canonicalPath6(t.session) : null;
+          const canonRun = t.run ? canonicalPath6(t.run) : null;
           seen.set(t.id, {
             ...t,
             project: canonicalPath6(t.project),
-            session: t.session ? canonicalPath6(t.session) : null,
-            run: t.run ? canonicalPath6(t.run) : null
+            session: canonSess,
+            run: canonRun,
+            mtime: this._ecSessionFreshnessMtime(canonSess || canonRun, Boolean(canonSess))
           });
         }
       }
@@ -45474,7 +45782,7 @@ var BuilderSuiteManager = class {
           against,
           hasActiveMarker: isFile(path7.join(scopedLocal, this.engines.ecProject.QA_DIR, ".active-run"))
         };
-        this.ecRememberTarget(target, scopedLocal);
+        this.ecRememberTarget(target, scopedLocal, { pinnedByUser: true });
         return { target, sessions: this.ecListSessions({ rootPaths, projectScope: scopedLocal }) };
       }
     }
@@ -45482,17 +45790,48 @@ var BuilderSuiteManager = class {
     if (safeOpts.targetId) {
       const found = sessions.find((s) => s.id === safeOpts.targetId);
       if (found) {
-        this.ecRememberTarget(found, scopedLocal || effScope);
+        this.ecRememberTarget(found, scopedLocal || effScope, { pinnedByUser: true });
         return { target: found, sessions };
       }
     }
     const reg = this.ecReadRegistry(scopedLocal || effScope);
     const activeId = reg.activeTargetId;
-    if (activeId) {
-      const found = sessions.find((s) => s.id === activeId);
-      if (found) return { target: found, sessions };
+    const pinnedByUser = Boolean(reg.pinnedByUser);
+    const cachedTarget = activeId ? sessions.find((s) => s.id === activeId) : null;
+    const realSessions = sessions.filter((s) => !s.isDemo);
+    const candidatePool = realSessions.length > 0 ? realSessions : sessions;
+    const freshestSession = candidatePool.slice().sort((a, b) => (Number(b.mtime) || 0) - (Number(a.mtime) || 0))[0] || null;
+    const activeRunSession = candidatePool.find((s) => s.isActiveRun) || sessions.find((s) => s.isActiveRun) || null;
+    if (activeRunSession) {
+      const activeMtime = Number(activeRunSession.mtime) || 0;
+      const cachedMtime = Number(cachedTarget?.mtime) || 0;
+      const freshestMtime = Number(freshestSession?.mtime) || 0;
+      if (cachedTarget && pinnedByUser) {
+        if (activeRunSession.id !== cachedTarget.id && activeMtime > cachedMtime) {
+          this.ecRememberTarget(activeRunSession, scopedLocal || effScope, { pinnedByUser: false });
+          return { target: activeRunSession, sessions };
+        }
+        return { target: cachedTarget, sessions };
+      }
+      const preferred = freshestSession && freshestSession.id !== activeRunSession.id && freshestMtime > activeMtime ? freshestSession : activeRunSession;
+      if (!cachedTarget || preferred.id !== cachedTarget.id) {
+        this.ecRememberTarget(preferred, scopedLocal || effScope, { pinnedByUser: false });
+      }
+      return { target: preferred, sessions };
     }
-    const realFirst = sessions.find((s) => !s.isDemo) || sessions[0] || null;
+    if (cachedTarget) {
+      if (pinnedByUser) {
+        return { target: cachedTarget, sessions };
+      }
+      const cachedMtime = Number(cachedTarget.mtime) || 0;
+      const freshestMtime = Number(freshestSession?.mtime) || 0;
+      if (freshestSession && freshestSession.id !== cachedTarget.id && freshestMtime > cachedMtime) {
+        this.ecRememberTarget(freshestSession, scopedLocal || effScope, { pinnedByUser: false });
+        return { target: freshestSession, sessions };
+      }
+      return { target: cachedTarget, sessions };
+    }
+    const realFirst = freshestSession || sessions.find((s) => !s.isDemo) || sessions[0] || null;
     return { target: realFirst, sessions };
   }
   ecSynthesizeHumanSummary(target, rawState) {
@@ -46376,6 +46715,7 @@ var BuilderSuiteManager = class {
       scope: VALID_SEC_AUDIT_SCOPES.has(raw.scope) ? raw.scope : defaults.scope,
       liveUrl: typeof raw.liveUrl === "string" ? raw.liveUrl.trim() : "",
       extraUrls: rawExtra,
+      allowLocalDev: Boolean(raw.allowLocalDev),
       runExternalTools: Boolean(raw.runExternalTools),
       skipTls: Boolean(raw.skipTls),
       skipDns: Boolean(raw.skipDns),
@@ -46385,20 +46725,23 @@ var BuilderSuiteManager = class {
     };
   }
   secSaveConfig(input2 = {}, projectScope = null) {
-    const dir = this.secAuditDirFor(projectScope);
-    const prev = this.secReadConfig(projectScope);
+    const { effScope, dir } = this._secRequireWebProject(projectScope);
+    const prev = this.secReadConfig(effScope);
     const nextScope = VALID_SEC_AUDIT_SCOPES.has(input2.scope) ? input2.scope : prev.scope;
+    const allowLocalDev = input2.allowLocalDev !== void 0 ? Boolean(input2.allowLocalDev) : Boolean(prev.allowLocalDev);
+    const urlOpts = { allowLocalDev };
     const rawLiveUrl = input2.liveUrl !== void 0 ? String(input2.liveUrl || "").trim() : prev.liveUrl;
-    const cleanLiveUrl = rawLiveUrl ? validateAuditUrl(rawLiveUrl) : "";
+    const cleanLiveUrl = rawLiveUrl ? validateAuditUrl(rawLiveUrl, urlOpts) : "";
     const rawExtras = input2.extraUrls !== void 0 ? input2.extraUrls : prev.extraUrls;
     let cleanExtras = [];
     if (Array.isArray(rawExtras) && rawExtras.some((u2) => typeof u2 === "string" && u2.trim())) {
-      cleanExtras = validateExtraUrls(cleanLiveUrl, rawExtras);
+      cleanExtras = validateExtraUrls(cleanLiveUrl, rawExtras, urlOpts);
     }
     const merged = {
       scope: nextScope,
       liveUrl: cleanLiveUrl,
       extraUrls: cleanExtras,
+      allowLocalDev,
       runExternalTools: input2.runExternalTools !== void 0 ? Boolean(input2.runExternalTools) : prev.runExternalTools,
       skipTls: input2.skipTls !== void 0 ? Boolean(input2.skipTls) : prev.skipTls,
       skipDns: input2.skipDns !== void 0 ? Boolean(input2.skipDns) : prev.skipDns,
@@ -46624,19 +46967,31 @@ var BuilderSuiteManager = class {
     }
     const shouldScanRepo = opts.scanRepo !== void 0 ? Boolean(opts.scanRepo) : effScopeMode !== "url-only";
     const shouldScanUrl = effScopeMode === "repo-and-url" || effScopeMode === "url-only";
+    const effAllowLocalDev = Boolean(opts.allowLocalDev);
+    const urlOpts = { allowLocalDev: effAllowLocalDev };
     let validatedLiveUrl = "";
     let validatedExtraUrls = [];
     if (shouldScanUrl) {
       if (!rawLiveUrl) {
         throw new Error(
-          `A valid liveUrl (https://... or http://localhost:...) is required for "${effScopeMode}" Security Audit scope.`
+          `A valid liveUrl (https://... or http://localhost:... with allowLocalDev: true) is required for "${effScopeMode}" Security Audit scope.`
         );
       }
-      validatedLiveUrl = validateAuditUrl(rawLiveUrl);
-      validatedExtraUrls = validateExtraUrls(validatedLiveUrl, rawExtraUrls);
+      validatedLiveUrl = validateAuditUrl(rawLiveUrl, urlOpts);
+      validatedExtraUrls = validateExtraUrls(validatedLiveUrl, rawExtraUrls, urlOpts);
     } else if (rawLiveUrl) {
-      validatedLiveUrl = validateAuditUrl(rawLiveUrl);
-      validatedExtraUrls = validateExtraUrls(validatedLiveUrl, rawExtraUrls);
+      if (opts.liveUrl !== void 0) {
+        validatedLiveUrl = validateAuditUrl(rawLiveUrl, urlOpts);
+        validatedExtraUrls = validateExtraUrls(validatedLiveUrl, rawExtraUrls, urlOpts);
+      } else {
+        try {
+          validatedLiveUrl = validateAuditUrl(rawLiveUrl, urlOpts);
+          validatedExtraUrls = validateExtraUrls(validatedLiveUrl, rawExtraUrls, urlOpts);
+        } catch {
+          validatedLiveUrl = "";
+          validatedExtraUrls = [];
+        }
+      }
     }
     const repoPath = shouldScanRepo ? localRepoDir : "";
     if (shouldScanRepo && !repoPath) {
@@ -46656,6 +47011,7 @@ var BuilderSuiteManager = class {
         scope: effScopeMode,
         liveUrl: validatedLiveUrl,
         extraUrls: validatedExtraUrls,
+        allowLocalDev: effAllowLocalDev,
         runExternalTools: effRunExternal,
         skipTls: effSkipTls,
         skipDns: effSkipDns,
@@ -46671,6 +47027,7 @@ var BuilderSuiteManager = class {
       repoPath,
       liveUrl: shouldScanUrl ? validatedLiveUrl : "",
       extraUrls: shouldScanUrl ? validatedExtraUrls : [],
+      allowLocalDev: effAllowLocalDev,
       outDir: dir,
       baselinePath,
       saveBaseline: Boolean(opts.saveBaseline),
@@ -47570,7 +47927,51 @@ var BuilderSuiteManager = class {
     this.clearActivity(ecDemo.root);
   }
   // ==========================================================================
-  // 8. UNIFIED SUITE PAYLOAD (for open_builder_suite & bs_get_state — Strictly Scoped!)
+  // 8. SESSION RESET (Non-Destructive Return to Screen 1 — Scoped Per Project!)
+  // ==========================================================================
+  resetSession(projectScope = null, { attachedRoots = [] } = {}) {
+    const validRoots = (attachedRoots || []).filter((r2) => isDir(r2));
+    const effScope = this._resolveEffectiveProjectScope(projectScope || validRoots[0] || null);
+    if (effScope) {
+      const prevProj = this.readProjectState(effScope);
+      if (prevProj.detected) {
+        this.saveProjectState(
+          {
+            ...prevProj,
+            confirmed: false,
+            confirmedAt: null
+          },
+          { addToRecent: false, updateLastActive: false }
+        );
+        const legacyProj = readJson(this.projectFile, null);
+        if (legacyProj) {
+          const legacyScope = legacyProj.localPath || legacyProj.githubSlug || legacyProj.githubUrl || legacyProj.projectName || "";
+          if (legacyScope && this.projectScopeKey(legacyScope) === this.projectScopeKey(effScope)) {
+            writeJsonAtomic(this.projectFile, {
+              ...legacyProj,
+              confirmed: false,
+              confirmedAt: null,
+              updatedAt: utcNow4()
+            });
+          }
+        }
+      }
+      this.saveWorkflowState(defaultWorkflowState(), effScope);
+      this.clearActivity(effScope);
+      this.clearAgentNote(effScope);
+    } else {
+      this.clearActivity(null);
+      this.clearAgentNote(null);
+    }
+    return this.buildUnifiedPayload({
+      attachedRoots: validRoots,
+      projectScope: effScope || null,
+      focusScreen: "setup-project",
+      reset: true
+    });
+  }
+  // ==========================================================================
+  // 9. UNIFIED SUITE PAYLOAD (for open_builder_suite & bs_get_state — Strictly Scoped!)
   // ==========================================================================
   buildUnifiedPayload({
     attachedRoots = [],
@@ -47579,7 +47980,8 @@ var BuilderSuiteManager = class {
     focusSubview = null,
     focusId = null,
     optOpts = {},
-    ecOpts = {}
+    ecOpts = {},
+    reset = false
   } = {}) {
     const validRoots = (attachedRoots || []).filter((r2) => isDir(r2));
     const effectiveScope = (projectScope && String(projectScope).trim() ? String(projectScope).trim() : "") || validRoots[0] || null;
@@ -47693,7 +48095,8 @@ var BuilderSuiteManager = class {
       featureBuilder,
       optimizer,
       errorChecker,
-      securityAudit
+      securityAudit,
+      ...reset ? { reset: true } : {}
     };
   }
 };
@@ -47842,26 +48245,69 @@ async function main() {
     const sid = extra?.sessionId || extra?._meta?.conversationId || extra?._meta?.threadId || extra?._meta?.["com.google.antigravity/conversationId"] || "";
     return sid ? String(sid).trim() : "";
   };
-  const rememberSessionProject = (extra, projectScope) => {
+  const sessionScopeBucket = (extra, attachedRoots = []) => {
     const sk = extractSessionKey(extra);
-    if (sk && projectScope && String(projectScope).trim()) {
-      sessionProjectMap.set(sk, String(projectScope).trim());
+    if (sk) return sk;
+    const canonRoots = (attachedRoots || []).filter((r2) => typeof r2 === "string" && r2.trim()).map((r2) => canonicalPath6(r2)).filter(Boolean);
+    if (canonRoots.length > 0) {
+      return `roots:${canonRoots.map((r2) => r2.toLowerCase()).sort().join("|")}`;
+    }
+    return "";
+  };
+  const rememberSessionProject = (extra, projectScope, attachedRoots = []) => {
+    const bucket = sessionScopeBucket(extra, attachedRoots);
+    if (bucket && projectScope && String(projectScope).trim()) {
+      sessionProjectMap.set(bucket, String(projectScope).trim());
     }
   };
-  const resolveEffectiveScope = (extra, explicitScope, attachedRoots = []) => {
+  const isRemoteScopeString = (s) => /^(?:https?:\/\/|git@)/i.test(String(s || "").trim());
+  const scopeMatchesAllowed = (candidate, allowed) => {
+    const c = String(candidate || "").trim();
+    const a = String(allowed || "").trim();
+    if (!c || !a) return false;
+    if (isRemoteScopeString(c) || isRemoteScopeString(a)) {
+      return c.replace(/\/+$/, "").toLowerCase() === a.replace(/\/+$/, "").toLowerCase();
+    }
+    return sameCanonicalPath(c, a) || isInsideRoot6(c, a);
+  };
+  const resolveEffectiveScope = (extra, explicitScope, attachedRoots = [], { allowSwitchProject = false } = {}) => {
+    const validRoots = (attachedRoots || []).filter((r2) => typeof r2 === "string" && r2.trim());
+    const bucket = sessionScopeBucket(extra, validRoots);
+    const remembered = bucket && sessionProjectMap.has(bucket) ? sessionProjectMap.get(bucket) : "";
     if (explicitScope && String(explicitScope).trim()) {
       const clean = String(explicitScope).trim();
-      rememberSessionProject(extra, clean);
+      const matchesDemo = Boolean(
+        manager.ecDemoRoot && !isRemoteScopeString(clean) && (sameCanonicalPath(clean, manager.ecDemoRoot) || isInsideRoot6(clean, manager.ecDemoRoot))
+      );
+      if (!allowSwitchProject && validRoots.length > 0) {
+        const matchesRoot = validRoots.some((root) => scopeMatchesAllowed(clean, root));
+        const matchesRemembered = Boolean(remembered && scopeMatchesAllowed(clean, remembered));
+        if (!matchesRoot && !matchesRemembered && !matchesDemo) {
+          throw new Error(
+            `Forbidden: cross-project scope mismatch \u2014 "${clean}" does not match the attached workspace roots or this conversation's confirmed project.`
+          );
+        }
+      } else if (!allowSwitchProject && validRoots.length === 0 && remembered) {
+        const matchesRemembered = scopeMatchesAllowed(clean, remembered);
+        if (!matchesRemembered && !matchesDemo) {
+          throw new Error(
+            `Forbidden: cross-project scope mismatch \u2014 "${clean}" does not match this conversation's confirmed project.`
+          );
+        }
+      }
+      if (allowSwitchProject || validRoots.length === 0 && !remembered) {
+        rememberSessionProject(extra, clean, validRoots);
+      }
       return clean;
     }
-    const validRoots = (attachedRoots || []).filter((r2) => typeof r2 === "string" && r2.trim());
     if (validRoots.length > 0) {
-      rememberSessionProject(extra, validRoots[0]);
+      if (!remembered) {
+        rememberSessionProject(extra, validRoots[0], validRoots);
+      }
       return validRoots[0];
     }
-    const sk = extractSessionKey(extra);
-    if (sk && sessionProjectMap.has(sk)) {
-      return sessionProjectMap.get(sk);
+    if (remembered) {
+      return remembered;
     }
     return null;
   };
@@ -47899,6 +48345,9 @@ async function main() {
         const attachedRoots = await listAttachedRoots(server);
         const resolvedFolder = projectPath || project || "";
         const isToolScreen = screen === "feature-builder" || screen === "optimizer" || screen === "error-checker" || screen === "security-audit";
+        if (isToolScreen && (resolvedFolder || githubUrl)) {
+          resolveEffectiveScope(extra, resolvedFolder || githubUrl, attachedRoots, { allowSwitchProject: false });
+        }
         const priorSessionScope = !resolvedFolder && !githubUrl && !attachedRoots.length ? resolveEffectiveScope(extra, "", []) : "";
         const detectedProject = await manager.detectProject({
           folderPath: resolvedFolder || (priorSessionScope && fs8.existsSync(priorSessionScope) ? priorSessionScope : ""),
@@ -47910,7 +48359,8 @@ async function main() {
         const projectScope = resolveEffectiveScope(
           extra,
           detectedProject?.localPath || detectedProject?.githubUrl || resolvedFolder || githubUrl || "",
-          attachedRoots
+          attachedRoots,
+          { allowSwitchProject: !isToolScreen }
         ) || "";
         if (campaignDir) {
           try {
@@ -47976,7 +48426,8 @@ async function main() {
         const projectScope = resolveEffectiveScope(
           extra,
           detected?.localPath || detected?.githubUrl || folderPath || githubUrl || "",
-          attachedRoots
+          attachedRoots,
+          { allowSwitchProject: true }
         );
         const payload = boundPayloadForTrajectory(
           manager.buildUnifiedPayload({ attachedRoots, projectScope, focusScreen: "setup-project" })
@@ -47997,7 +48448,7 @@ async function main() {
       description: "Confirms the project name, folder or GitHub repository source, and platform on Screen 1 and advances to Screen 2 (Tool & Scope Selection).",
       inputSchema: {
         projectName: external_exports.string().min(1),
-        sourceType: external_exports.enum(["folder", "github", "demo"]).optional(),
+        sourceType: external_exports.enum(["folder", "local", "github"]).optional(),
         localPath: external_exports.string().optional(),
         githubUrl: external_exports.string().optional(),
         platform: external_exports.enum(["macos", "web", "ios", "windows", "backend"])
@@ -48011,7 +48462,8 @@ async function main() {
         const projectScope = resolveEffectiveScope(
           extra,
           confirmed?.localPath || confirmed?.githubUrl || args.localPath || args.githubUrl || "",
-          attachedRoots
+          attachedRoots,
+          { allowSwitchProject: true }
         );
         const payload = boundPayloadForTrajectory(
           manager.buildUnifiedPayload({ attachedRoots, projectScope, focusScreen: "setup-tools" })
@@ -48251,7 +48703,7 @@ ${res.markdown}`
         }
         const attachedRoots = await listAttachedRoots(server);
         await manager.detectProject({ folderPath: picked.path, attachedRoots, preserveConfirmed: false });
-        const projectScope = resolveEffectiveScope(extra, picked.path, attachedRoots);
+        const projectScope = resolveEffectiveScope(extra, picked.path, attachedRoots, { allowSwitchProject: true });
         const payload = manager.buildUnifiedPayload({ attachedRoots, projectScope, focusScreen: "setup-project" });
         return {
           content: [{ type: "text", text: `Picked folder: ${picked.path}` }],
@@ -48274,7 +48726,7 @@ ${res.markdown}`
       try {
         const attachedRoots = await listAttachedRoots(server);
         manager.seedFullSuiteDemo();
-        const projectScope = resolveEffectiveScope(extra, manager.ecDemoRoot, attachedRoots);
+        const projectScope = resolveEffectiveScope(extra, manager.ecDemoRoot, attachedRoots, { allowSwitchProject: true });
         const payload = manager.buildUnifiedPayload({
           attachedRoots,
           projectScope,
@@ -48282,6 +48734,40 @@ ${res.markdown}`
         });
         return {
           content: [{ type: "text", text: "Loaded anonymized Kestrel Studio (Demo) across all 3 Builder Suite tools." }],
+          structuredContent: payload
+        };
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+  server.registerTool(
+    "bs_reset_session",
+    {
+      title: "Reset Builder Suite Session to Screen 1",
+      description: "Safely resets Builder Suite setup confirmation, workflow selection, live activity, and agent summary back to Screen 1 (Project & Platform) for the active project scope without deleting any repository files, git branches, or saved audit/QA history on disk.",
+      inputSchema: {
+        projectPath: external_exports.string().optional().describe("Optional local project folder path or scope to reset.")
+      },
+      _meta: { ui: { visibility: ["app", "model"] } }
+    },
+    async ({ projectPath } = {}, extra) => {
+      try {
+        const attachedRoots = await listAttachedRoots(server);
+        const projectScope = resolveEffectiveScope(extra, projectPath || "", attachedRoots);
+        const payload = boundPayloadForTrajectory(
+          manager.resetSession(projectScope, { attachedRoots })
+        );
+        return {
+          content: [
+            {
+              type: "text",
+              text: summarizeSuite(
+                payload,
+                "Reset Builder Suite session to Screen 1 (repository files and saved history untouched)."
+              )
+            }
+          ],
           structuredContent: payload
         };
       } catch (err) {
@@ -49363,6 +49849,11 @@ ${line}`;
         const attachedRoots = await listAttachedRoots(server);
         const projectScope = resolveEffectiveScope(extra, projectPath || "", attachedRoots);
         const resolved = manager.optResolveCampaignDir(campaignDir, projectScope);
+        if (!resolved) {
+          throw new Error(
+            `Forbidden or invalid Optimizer campaign directory "${campaignDir}": campaign does not belong to the active project scope or could not be resolved.`
+          );
+        }
         const payload = manager.buildUnifiedPayload({
           attachedRoots,
           projectScope,
@@ -49370,7 +49861,7 @@ ${line}`;
           optOpts: { campaignDir: resolved }
         });
         return {
-          content: [{ type: "text", text: `Switched Optimizer campaign to ${campaignDir}.` }],
+          content: [{ type: "text", text: `Switched Optimizer campaign to ${resolved}.` }],
           structuredContent: payload
         };
       } catch (err) {
@@ -49476,7 +49967,8 @@ ${line}`;
         projectPath: external_exports.string().optional().describe("Optional local project folder path or scope."),
         scope: external_exports.enum(["repo-only", "repo-and-url", "url-only"]).optional().describe("Audit scope: codebase only, codebase + passive live URL, or passive live URL only."),
         scanRepo: external_exports.boolean().optional().describe("Explicitly enable or disable static repository scanning."),
-        liveUrl: external_exports.string().optional().describe("Optional live website URL (https:// or http://localhost / http://127.0.0.1 for local dev preview)."),
+        liveUrl: external_exports.string().optional().describe("Optional live website URL (https:// for public sites; http://localhost or http://127.0.0.1 requires allowLocalDev: true)."),
+        allowLocalDev: external_exports.boolean().optional().describe("Explicit opt-in to allow http://localhost or http://127.0.0.1 local dev preview URLs (default false)."),
         extraUrls: external_exports.array(external_exports.string()).max(5).optional().describe("Up to 5 additional same-host URLs for strictly passive header/cookie inspection."),
         runExternalTools: external_exports.boolean().optional().describe("Optionally run read-only local dependency audit (e.g. npm audit --omit=dev)."),
         skipTls: external_exports.boolean().optional().describe("Skip TLS handshake inspection."),
@@ -49490,7 +49982,10 @@ ${line}`;
       try {
         const attachedRoots = await listAttachedRoots(server);
         const projectScope = resolveEffectiveScope(extra, args?.projectPath || "", attachedRoots);
-        const result = manager.secRunAudit(args, projectScope);
+        const result = manager.secRunAudit(
+          { ...args, allowLocalDev: Boolean(args?.allowLocalDev) },
+          projectScope
+        );
         const payload = boundPayloadForTrajectory(
           manager.buildUnifiedPayload({
             attachedRoots,

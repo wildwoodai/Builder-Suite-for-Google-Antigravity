@@ -6,6 +6,13 @@ export type TopScreen =
   | "error-checker"
   | "security-audit";
 
+export type SuiteModal = null | "new-contract" | "new-req" | "confirm-reset";
+
+export interface LiveProgressStep {
+  label: string;
+  status: string;
+}
+
 export type PlatformId = "macos" | "web" | "ios" | "windows" | "backend";
 export type ScopeChoice = "task-area" | "entire-app";
 export type ErrorCheckerMode = "loop" | "check" | "baseline";
@@ -36,6 +43,7 @@ export interface SecurityAuditConfig {
   scope: SecScopeMode;
   liveUrl: string;
   extraUrls: string[];
+  allowLocalDev?: boolean;
   runExternalTools: boolean;
   skipTls: boolean;
   skipDns: boolean;
@@ -336,6 +344,7 @@ export interface SuitePayload {
   focusScreen: TopScreen;
   focusSubview: string | null;
   focusId: string | null;
+  reset?: boolean;
   featureBuilder: any;
   optimizer: any;
   errorChecker: any;

@@ -361,7 +361,7 @@ class TestWebsiteSecurityAuditor(unittest.TestCase):
 
     def test_passive_http_scanner_vulnerable_and_strictly_non_exploitative(self) -> None:
         with _RecordingServer("vulnerable") as srv:
-            report = run_audit(url=srv.url, skip_dns=True)
+            report = run_audit(url=srv.url, skip_dns=True, allow_local_dev=True)
             rule_ids = {f.rule_id for f in report.findings}
 
             # Verify strict non-exploitation contract on recorded requests
@@ -397,7 +397,7 @@ class TestWebsiteSecurityAuditor(unittest.TestCase):
 
     def test_passive_http_scanner_hardened_headers_pass(self) -> None:
         with _RecordingServer("hardened") as srv:
-            report = run_audit(url=srv.url, skip_dns=True)
+            report = run_audit(url=srv.url, skip_dns=True, allow_local_dev=True)
             # Only TLS-CLEARTEXT-HTTP should appear because local test server is http://
             non_tls_findings = [f for f in report.findings if f.rule_id != "TLS-CLEARTEXT-HTTP"]
             self.assertEqual(non_tls_findings, [], f"Unexpected findings on hardened server: {non_tls_findings}")

@@ -7,7 +7,15 @@ import type {
   SecScopeMode,
   SuitePayload,
 } from "../types";
-import { type ActionGuardState, EMPTY_GUARD, esc, getPlatformToolCopy, guardedBtn, ICONS } from "../ui-helpers";
+import {
+  type ActionGuardState,
+  EMPTY_GUARD,
+  esc,
+  getPlatformToolCopy,
+  guardedBtn,
+  ICONS,
+  renderLiveProgressBar,
+} from "../ui-helpers";
 
 export interface SetupDraft {
   sourceTab: "folder" | "github";
@@ -80,13 +88,36 @@ export function renderSetupProjectScreen(
   canMessage: boolean,
   guard: ActionGuardState = EMPTY_GUARD
 ): string {
-  const confirmProjBtn = guardedBtn("confirm-project", guard, "Confirm Project &amp; Platform →", {
-    busyText: "Confirming…",
-    sentText: "Confirmed",
-  });
   const demoBtn = guardedBtn("load-demo", guard, "Explore Full-Suite Demo", {
     busyText: "Loading Demo…",
   });
+  const isDetectingGithub =
+    guard.busyKey === "scan-github" ||
+    guard.busyKey === "detect-github" ||
+    (draft.detecting && draft.sourceTab === "github");
+  const isDetectingFolder =
+    guard.busyKey === "scan-folder" ||
+    guard.busyKey === "detect-folder" ||
+    (draft.detecting && draft.sourceTab === "folder");
+  const isDetecting = Boolean(draft.detecting || isDetectingGithub || isDetectingFolder);
+  const detectProgressHtml = isDetecting
+    ? renderLiveProgressBar({
+        label: isDetectingGithub
+          ? "Inspecting GitHub repository & detecting platform…"
+          : "Scanning local folder & detecting project stack…",
+        detail:
+          "Reading manifests and repository metadata (read-only) to auto-configure Builder Suite tools.",
+        indeterminate: true,
+        compact: true,
+      })
+    : draft.pickingFolder
+      ? renderLiveProgressBar({
+          label: "Waiting for folder selection…",
+          detail: "Choose your local project directory in the system folder picker.",
+          indeterminate: true,
+          compact: true,
+        })
+      : "";
   const p = payload.project;
   const attachedCount = payload.attachedRoots.length;
   const hasThreadAttachment = attachedCount > 0 || Boolean(p.githubUrl);
@@ -202,6 +233,7 @@ export function renderSetupProjectScreen(
               ${draft.detecting ? "Scanning…" : "Detect Folder"}
             </button>
           </div>
+          ${detectProgressHtml}
           ${
             quickSources.length > 0
               ? `
@@ -231,6 +263,7 @@ export function renderSetupProjectScreen(
               ${ICONS.github} ${draft.detecting ? "Inspecting…" : "Detect Repo"}
             </button>
           </div>
+          ${detectProgressHtml}
           <div style="font-size:11.5px;color:var(--mf-ink-secondary);">
             Reads repository metadata and root files (read-only) to auto-identify the project name and target platform. If the repo is already cloned in your workspace, it links automatically.
           </div>
@@ -239,6 +272,7 @@ export function renderSetupProjectScreen(
 
   return `
     ${detectionBanner}
+    ${!isSourceOpen && detectProgressHtml ? detectProgressHtml : ""}
 
     <details class="mf-setup-collapsible" id="details-project-source" ${isSourceOpen ? "open" : ""}>
       <summary class="mf-setup-collapsible-summary">
@@ -340,11 +374,11 @@ export function renderSetupProjectScreen(
 
     <div class="mf-card mf-setup-confirm-bar">
       <div class="mf-card-footer" style="border-top:none;padding-top:0;margin-top:0;">
+        <span style="font-size:12px;color:var(--mf-ink-secondary);">
+          Want to preview all tools with sample data first? Or click <strong>Confirm Project &amp; Platform →</strong> in the bottom bar to proceed.
+        </span>
         <button type="button" class="mf-btn mf-btn-frosted ${demoBtn.extraCls}" id="btn-load-suite-demo" ${demoBtn.attrs}>
           ${demoBtn.html}
-        </button>
-        <button type="button" class="mf-btn mf-btn-primary ${confirmProjBtn.extraCls}" id="btn-confirm-project" ${draft.detecting ? "disabled" : confirmProjBtn.attrs}>
-          ${draft.detecting ? `<span class="mf-spinner"></span> Detecting…` : confirmProjBtn.html}
         </button>
       </div>
     </div>

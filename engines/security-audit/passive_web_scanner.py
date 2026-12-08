@@ -12,7 +12,9 @@ SAFETY & NON-EXPLOITATION CONTRACT:
 
 from __future__ import annotations
 
+import contextlib
 import datetime
+import http.client
 import ipaddress
 import re
 import shutil
@@ -31,7 +33,52 @@ from models import Finding, PostureCheck, redact_secret
 USER_AGENT = "WebsiteSecurityAuditor-Passive/1.0 (Defensive Posture Check)"
 DEFAULT_TIMEOUT = 10
 MAX_PASSIVE_REQUESTS = 15
+MAX_REDIRECT_HOPS = 3
 MAX_HTML_BYTES = 1_500_000
+
+_RFC1123_HOSTNAME_RE = re.compile(
+    r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*\.?$",
+    re.ASCII,
+)
+_IPV4_NUMBER_PART_RE = re.compile(r"^(?:0x[0-9a-f]*|[0-9]+)$", re.IGNORECASE | re.ASCII)
+_CANONICAL_IPV4_OCTET_RE = re.compile(r"^(?:0|[1-9][0-9]{0,2})$", re.ASCII)
+_ALLOWED_DIG_RTYPES = {"A", "AAAA", "CAA", "CNAME", "DS", "MX", "NS", "TXT"}
+
+_BLOCKED_EXACT_HOSTS = {
+    "localhost",
+    "127.0.0.1",
+    "ip6-localhost",
+    "ip6-loopback",
+    "metadata.google.internal",
+    "metadata.goog",
+    "metadata.azure.internal",
+    "metadata.azure.com",
+    "metadata",
+    "instance-data",
+    "169.254.169.254",
+    "169.254.170.2",
+    "100.100.100.200",
+    "0.0.0.0",
+    "::",
+    "::1",
+    "localhost.localdomain",
+}
+_BLOCKED_HOST_SUFFIXES = (
+    ".metadata.google.internal",
+    ".metadata.azure.internal",
+    ".internal",
+    ".local",
+    ".localhost",
+)
+
+_CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+_NAT64_WELL_KNOWN = ipaddress.ip_network("64:ff9b::/96")
+_NAT64_LOCAL = ipaddress.ip_network("64:ff9b:1::/48")
+_IPV6_ULA = ipaddress.ip_network("fc00::/7")
+_IPV6_DISCARD = ipaddress.ip_network("100::/64")
+_IPV6_V4COMPAT = ipaddress.ip_network("::/96")
+_IPV4_BENCHMARK = ipaddress.ip_network("198.18.0.0/15")
+_IPV4_IETF_PROTO = ipaddress.ip_network("192.0.0.0/24")
 
 MULTI_PART_TLDS = {
     "co.uk", "org.uk", "gov.uk", "ac.uk", "com.au", "net.au", "org.au",
@@ -70,6 +117,337 @@ SENSITIVE_COOKIE_HINTS = (
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
+
+
+class _PinnedHTTPConnection(http.client.HTTPConnection):
+    """HTTPConnection pinned to a pre-validated IP while preserving Host header."""
+
+    def __init__(self, pinned_ip: str, host: str, port: Optional[int] = None, **kwargs) -> None:
+        super().__init__(host, port=port, **kwargs)
+        self._pinned_ip = pinned_ip
+
+    def connect(self) -> None:
+        self.sock = self._create_connection(
+            (self._pinned_ip, self.port),
+            self.timeout,
+            self.source_address,
+        )
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPSConnection pinned to a pre-validated IP while preserving Host header & TLS SNI."""
+
+    def __init__(self, pinned_ip: str, host: str, port: Optional[int] = None, **kwargs) -> None:
+        super().__init__(host, port=port, **kwargs)
+        self._pinned_ip = pinned_ip
+
+    def connect(self) -> None:
+        raw_sock = self._create_connection(
+            (self._pinned_ip, self.port),
+            self.timeout,
+            self.source_address,
+        )
+        try:
+            self.sock = self._context.wrap_socket(raw_sock, server_hostname=self.host)
+        except Exception:
+            raw_sock.close()
+            raise
+
+
+class _PinnedHTTPHandler(urllib.request.HTTPHandler):
+    def __init__(self, pinned_ip: str) -> None:
+        super().__init__()
+        self._pinned_ip = pinned_ip
+
+    def http_open(self, req: urllib.request.Request):
+        pinned = self._pinned_ip
+        return self.do_open(
+            lambda host, **kwargs: _PinnedHTTPConnection(pinned, host, **kwargs),
+            req,
+        )
+
+
+class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
+    def __init__(self, pinned_ip: str, context: Optional[ssl.SSLContext] = None) -> None:
+        super().__init__(context=context or ssl.create_default_context())
+        self._pinned_ip = pinned_ip
+
+    def https_open(self, req: urllib.request.Request):
+        pinned = self._pinned_ip
+        return self.do_open(
+            lambda host, **kwargs: _PinnedHTTPSConnection(pinned, host, **kwargs),
+            req,
+            context=self._context,
+        )
+
+
+def _has_control_or_space(value: str) -> bool:
+    return any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in value)
+
+
+def _is_valid_rfc1123_hostname(name: str) -> bool:
+    if not isinstance(name, str) or not name:
+        return False
+    if _has_control_or_space(name):
+        return False
+    if name[0] in {"-", "+", "@", "."}:
+        return False
+    stripped = name[:-1] if name.endswith(".") else name
+    if not stripped or len(stripped) > 253 or stripped.endswith("."):
+        return False
+    return bool(_RFC1123_HOSTNAME_RE.fullmatch(name))
+
+
+def _is_valid_dig_name(name: str) -> bool:
+    """Validate a DNS query name for `dig`, enforcing strict RFC 1123 while allowing
+    only standard underscore-prefixed `_dmarc.<domain>` and `_mta-sts.<domain>` checks."""
+    if not isinstance(name, str) or not name or _has_control_or_space(name):
+        return False
+    if name[0] in {"-", "+", "@"}:
+        return False
+    low = name.lower()
+    if low.startswith(("_dmarc.", "_mta-sts.")):
+        remainder = name.split(".", 1)[1]
+        return _is_valid_rfc1123_hostname(remainder)
+    return _is_valid_rfc1123_hostname(name)
+
+
+def _is_canonical_ipv4(host: str) -> bool:
+    if not host or host.endswith("."):
+        return False
+    parts = host.split(".")
+    if len(parts) != 4:
+        return False
+    for part in parts:
+        if not _CANONICAL_IPV4_OCTET_RE.fullmatch(part):
+            return False
+        if not (0 <= int(part) <= 255):
+            return False
+    return True
+
+
+def _is_obfuscated_ipv4(host: str) -> bool:
+    if not host:
+        return False
+    had_trailing_dot = host.endswith(".")
+    stripped = host[:-1] if had_trailing_dot else host
+    if not stripped or stripped.endswith("."):
+        return False
+    parts = stripped.split(".")
+    if not (1 <= len(parts) <= 4):
+        return False
+    if not all(_IPV4_NUMBER_PART_RE.fullmatch(p) for p in parts):
+        return False
+    if had_trailing_dot:
+        return True
+    return not _is_canonical_ipv4(stripped)
+
+
+def _is_non_public_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """Return True if an IPv4/IPv6 address is loopback, private, link-local,
+    multicast, reserved, unspecified, CGNAT, ULA, NAT64, or non-public IPv4-mapped."""
+    if isinstance(ip_obj, ipaddress.IPv6Address):
+        if ip_obj.ipv4_mapped is not None:
+            return _is_non_public_ip(ip_obj.ipv4_mapped)
+        if (
+            ip_obj in _NAT64_WELL_KNOWN
+            or ip_obj in _NAT64_LOCAL
+            or ip_obj in _IPV6_ULA
+            or ip_obj in _IPV6_DISCARD
+            or ip_obj in _IPV6_V4COMPAT
+        ):
+            return True
+        return (
+            ip_obj.is_loopback
+            or ip_obj.is_private
+            or ip_obj.is_link_local
+            or ip_obj.is_multicast
+            or ip_obj.is_reserved
+            or ip_obj.is_unspecified
+            or ip_obj.is_site_local
+            or not ip_obj.is_global
+        )
+
+    if ip_obj in _CGNAT_NET or ip_obj in _IPV4_BENCHMARK or ip_obj in _IPV4_IETF_PROTO:
+        return True
+    return (
+        ip_obj.is_loopback
+        or ip_obj.is_private
+        or ip_obj.is_link_local
+        or ip_obj.is_multicast
+        or ip_obj.is_reserved
+        or ip_obj.is_unspecified
+        or not ip_obj.is_global
+    )
+
+
+def _extract_raw_authority_host(url: str) -> Tuple[str, str, bool]:
+    """Parse scheme and raw authority host directly from `url` before normalization."""
+    if not isinstance(url, str) or not url:
+        raise ValueError("URL cannot be empty")
+    if _has_control_or_space(url):
+        raise ValueError("URL contains whitespace or control characters")
+    m = re.match(r"^([A-Za-z][A-Za-z0-9+.-]*)://(.*)$", url)
+    if not m:
+        raise ValueError(f"Invalid URL format: {url}")
+    scheme = m.group(1).lower()
+    if scheme not in {"http", "https"}:
+        raise ValueError(f"Disallowed URL scheme `{scheme}`")
+    rest = m.group(2)
+    m_end = re.search(r"[/?#\\]", rest)
+    if m_end and rest[m_end.start()] == "\\":
+        raise ValueError("URL authority must not contain backslashes")
+    raw_authority = rest[: m_end.start()] if m_end else rest
+    if not raw_authority:
+        raise ValueError("URL is missing a hostname")
+    if "@" in raw_authority:
+        raise ValueError("URL must not contain embedded credentials")
+    if "%" in raw_authority:
+        raise ValueError("URL hostname must not contain percent-encoding")
+
+    if raw_authority.startswith("["):
+        close_idx = raw_authority.find("]")
+        if close_idx < 0:
+            raise ValueError(f"Malformed IPv6 authority in URL: {url}")
+        raw_host = raw_authority[1:close_idx].lower()
+        after = raw_authority[close_idx + 1 :]
+        if after and not re.fullmatch(r":[0-9]{1,5}", after, re.ASCII):
+            raise ValueError(f"Invalid port in URL: {url}")
+        if after:
+            pnum = int(after[1:])
+            if not (1 <= pnum <= 65535):
+                raise ValueError(f"Port out of range: {pnum}")
+        return scheme, raw_host, True
+
+    if raw_authority.count(":") > 1:
+        raise ValueError(f"Invalid unbracketed colon in URL authority: {raw_authority}")
+    if ":" in raw_authority:
+        raw_host, port_str = raw_authority.split(":", 1)
+        if port_str:
+            if not re.fullmatch(r"[0-9]{1,5}", port_str, re.ASCII):
+                raise ValueError(f"Invalid port in URL: {port_str}")
+            pnum = int(port_str)
+            if not (1 <= pnum <= 65535):
+                raise ValueError(f"Port out of range: {pnum}")
+    else:
+        raw_host = raw_authority
+
+    if not raw_host:
+        raise ValueError("URL is missing a hostname")
+    return scheme, raw_host.lower(), False
+
+
+def _resolve_and_validate_host(host: str, allow_local_dev: bool = False) -> str:
+    """Validate hostname/IP strictly against SSRF and resolve DNS, verifying EVERY
+    returned IP address. Returns a single validated IP string to pin connections against."""
+    if not isinstance(host, str) or not host:
+        raise ValueError("Hostname cannot be empty")
+    if _has_control_or_space(host):
+        raise ValueError(f"Hostname contains whitespace or control characters: {host!r}")
+    if host[0] in {"-", "+", "@"}:
+        raise ValueError(f"Rejected hostname starting with disallowed character: {host!r}")
+    if any(ch in host for ch in ("/", "\\", "%", "?", "#")):
+        raise ValueError(f"Rejected hostname containing invalid characters: {host!r}")
+
+    h = host.lower()
+    if h.startswith("[") and h.endswith("]"):
+        h = h[1:-1]
+    elif "[" in h or "]" in h:
+        raise ValueError(f"Malformed bracketed host: {host!r}")
+
+    # Literal IPv6 host
+    if ":" in h:
+        try:
+            ip_obj = ipaddress.IPv6Address(h)
+        except ValueError as exc:
+            raise ValueError(f"Invalid IPv6 host: {host!r}") from exc
+        if _is_non_public_ip(ip_obj):
+            raise ValueError(f"Blocked non-public IPv6 address: {h}")
+        if ip_obj.ipv4_mapped is not None:
+            return str(ip_obj.ipv4_mapped)
+        return str(ip_obj)
+
+    # Reject trailing-dot localhost / IPv4 aliases (e.g. `127.0.0.1.`, `localhost.`)
+    had_trailing_dot = h.endswith(".")
+    h_nodot = h[:-1] if had_trailing_dot else h
+    if not h_nodot or h_nodot.endswith("."):
+        raise ValueError(f"Invalid hostname syntax: {host!r}")
+    if had_trailing_dot and (h_nodot == "localhost" or _is_canonical_ipv4(h_nodot)):
+        raise ValueError(f"Rejected trailing-dot loopback or IPv4 alias: {host!r}")
+
+    # Reject obfuscated / non-canonical IPv4 (decimal, hex, octal, short forms)
+    if _is_obfuscated_ipv4(h):
+        raise ValueError(f"Rejected obfuscated or non-canonical IPv4 host: {host!r}")
+
+    # Canonical IPv4 literal
+    if _is_canonical_ipv4(h):
+        ip_obj = ipaddress.IPv4Address(h)
+        if allow_local_dev and h == "127.0.0.1":
+            return "127.0.0.1"
+        if _is_non_public_ip(ip_obj):
+            raise ValueError(f"Blocked non-public IPv4 address: {h}")
+        return h
+
+    # Strict RFC 1123 domain hostname validation
+    if not _is_valid_rfc1123_hostname(h):
+        raise ValueError(f"Rejected non-RFC1123 hostname: {host!r}")
+
+    is_allowed_localhost = allow_local_dev and h == "localhost"
+    if not is_allowed_localhost:
+        if h_nodot in _BLOCKED_EXACT_HOSTS:
+            raise ValueError(f"Blocked reserved/loopback/metadata host: {host!r}")
+        if any(h_nodot.endswith(sfx) for sfx in _BLOCKED_HOST_SUFFIXES):
+            raise ValueError(f"Blocked internal/local hostname suffix: {host!r}")
+        if "." not in h_nodot:
+            raise ValueError(f"Blocked single-label internal hostname: {host!r}")
+
+    try:
+        addr_infos = socket.getaddrinfo(h, None)
+    except OSError as exc:
+        raise ValueError(f"DNS resolution failed for `{host}`: {exc}") from exc
+
+    if not addr_infos:
+        raise ValueError(f"DNS resolution returned no addresses for `{host}`")
+
+    validated_v4: List[str] = []
+    validated_v6: List[str] = []
+    seen: set[str] = set()
+
+    for info in addr_infos:
+        if not info or len(info) < 5 or not info[4]:
+            continue
+        addr_str = str(info[4][0])
+        if addr_str in seen:
+            continue
+        seen.add(addr_str)
+        if "%" in addr_str:
+            raise ValueError(f"Host `{host}` resolved to zone-scoped link-local IP `{addr_str}`")
+        try:
+            ip_obj = ipaddress.ip_address(addr_str)
+        except ValueError as exc:
+            raise ValueError(f"Host `{host}` resolved to invalid IP `{addr_str}`") from exc
+
+        if is_allowed_localhost:
+            if not ip_obj.is_loopback:
+                raise ValueError(f"Localhost resolved to non-loopback IP `{addr_str}`")
+        else:
+            if _is_non_public_ip(ip_obj):
+                raise ValueError(f"Host `{host}` resolved to blocked non-public IP `{addr_str}`")
+
+        if isinstance(ip_obj, ipaddress.IPv4Address):
+            validated_v4.append(str(ip_obj))
+        elif ip_obj.ipv4_mapped is not None:
+            validated_v4.append(str(ip_obj.ipv4_mapped))
+        else:
+            validated_v6.append(str(ip_obj))
+
+    if is_allowed_localhost and "127.0.0.1" in validated_v4:
+        return "127.0.0.1"
+    if validated_v4:
+        return validated_v4[0]
+    if validated_v6:
+        return validated_v6[0]
+    raise ValueError(f"DNS resolution returned no usable addresses for `{host}`")
 
 
 class _PassiveHTMLInspector(HTMLParser):
@@ -210,26 +588,57 @@ class PassiveWebScanner:
         skip_tls: bool = False,
         skip_dns: bool = False,
         timeout: int = DEFAULT_TIMEOUT,
+        allow_local_dev: bool = False,
     ) -> None:
         self.url = url.strip()
         self.extra_urls = extra_urls or []
         self.skip_tls = skip_tls
         self.skip_dns = skip_dns
         self.timeout = timeout
+        self._allow_local_dev = bool(allow_local_dev)
+        self._initial_is_local_dev = False
+        self._initial_local_origin: Optional[Tuple[str, int]] = None
         self.findings: List[Finding] = []
         self.posture_checks: List[PostureCheck] = []
         self.warnings: List[str] = []
         self.requests_made: int = 0
-        self._no_redirect_opener = urllib.request.build_opener(_NoRedirectHandler())
+        self._no_redirect_opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
+            _NoRedirectHandler(),
+        )
 
     def scan(self) -> None:
+        try:
+            raw_scheme, raw_host, raw_port = _extract_raw_authority_host(self.url)
+        except ValueError as exc:
+            self.warnings.append(f"Blocked invalid target URL `{self.url}`: {exc}")
+            return
+
         parsed = urllib.parse.urlparse(self.url)
         if parsed.scheme not in {"http", "https"} or not parsed.hostname:
             self.warnings.append(f"Invalid target URL (must be http:// or https://): {self.url}")
             return
 
-        host = parsed.hostname
-        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        if parsed.username or parsed.password:
+            self.warnings.append(f"Blocked target URL with embedded credentials: {self.url}")
+            return
+
+        init_port = parsed.port or (443 if raw_scheme == "https" else 80)
+        self._initial_is_local_dev = bool(
+            self._allow_local_dev and raw_host.lower() in {"localhost", "127.0.0.1"}
+        )
+        self._initial_local_origin = (
+            (raw_host.lower(), init_port) if self._initial_is_local_dev else None
+        )
+
+        try:
+            _resolve_and_validate_host(raw_host, allow_local_dev=self._initial_is_local_dev)
+        except ValueError as exc:
+            self.warnings.append(f"Blocked target URL `{self.url}` (SSRF/host policy): {exc}")
+            return
+
+        host = raw_host
+        port = parsed.port or (443 if raw_scheme == "https" else 80)
 
         # 1. TLS & HTTP->HTTPS redirect checks
         if parsed.scheme == "https":
@@ -265,8 +674,9 @@ class PassiveWebScanner:
         if status is None:
             return
 
-        self._audit_headers(final_url, headers, parsed.scheme == "https")
-        self._audit_cookies(final_url, headers, parsed.scheme == "https")
+        final_is_https = urllib.parse.urlparse(final_url).scheme == "https"
+        self._audit_headers(final_url, headers, final_is_https)
+        self._audit_cookies(final_url, headers, final_is_https)
         if body is not None:
             content_type = (headers.get("Content-Type") or "").lower()
             if "html" in content_type or body.lstrip().startswith("<"):
@@ -280,16 +690,29 @@ class PassiveWebScanner:
         self._check_security_txt(origin)
         self._check_robots_txt(origin)
 
-        # 5. Optional user-supplied extra URLs (strictly same host, capped)
+        # 5. Optional user-supplied extra URLs (strictly same scheme + host + normalized port, capped)
+        base_origin = (raw_scheme, host.lower(), port)
         for raw_extra in self.extra_urls[:5]:
-            ep = urllib.parse.urlparse(raw_extra)
-            if ep.scheme not in {"http", "https"} or ep.hostname != host:
-                self.warnings.append(f"Skipped extra URL outside target host `{host}`: {raw_extra}")
+            clean_extra = raw_extra.strip()
+            try:
+                ex_scheme, ex_host, _ = _extract_raw_authority_host(clean_extra)
+                ep = urllib.parse.urlparse(clean_extra)
+                ex_port = ep.port or (443 if ex_scheme == "https" else 80)
+            except ValueError:
+                self.warnings.append(
+                    f"Skipped invalid extra URL outside target origin `{parsed.scheme}://{parsed.netloc}`: {raw_extra}"
+                )
                 continue
-            es, eh, _, efinal = self._passive_get(raw_extra, follow_redirects=True)
+            if (ex_scheme, ex_host.lower(), ex_port) != base_origin:
+                self.warnings.append(
+                    f"Skipped extra URL outside target origin `{parsed.scheme}://{parsed.netloc}`: {raw_extra}"
+                )
+                continue
+            es, eh, _, efinal = self._passive_get(clean_extra, follow_redirects=True)
             if es is not None:
-                self._audit_headers(efinal, eh, ep.scheme == "https", is_secondary=True)
-                self._audit_cookies(efinal, eh, ep.scheme == "https")
+                efinal_is_https = urllib.parse.urlparse(efinal).scheme == "https"
+                self._audit_headers(efinal, eh, efinal_is_https, is_secondary=True)
+                self._audit_cookies(efinal, eh, efinal_is_https)
 
         # 6. Passive DNS & Domain Security Checks
         if not self.skip_dns:
@@ -301,43 +724,107 @@ class PassiveWebScanner:
         extra_headers: Optional[Dict[str, str]] = None,
         follow_redirects: bool = True,
     ) -> Tuple[Optional[int], Message, Optional[str], str]:
-        if self.requests_made >= MAX_PASSIVE_REQUESTS:
-            self.warnings.append(f"Passive request cap ({MAX_PASSIVE_REQUESTS}) reached; skipped {url}")
-            return None, Message(), None, url
-
-        self.requests_made += 1
+        current_url = url.strip()
         req_headers = {"User-Agent": USER_AGENT, "Accept": "text/html,application/json,*/*;q=0.8"}
         if extra_headers:
             req_headers.update(extra_headers)
-        req = urllib.request.Request(url, headers=req_headers, method="GET")
 
-        try:
-            if follow_redirects:
-                resp = urllib.request.urlopen(req, timeout=self.timeout)
-            else:
-                resp = self._no_redirect_opener.open(req, timeout=self.timeout)
-            with resp:
-                raw = resp.read(MAX_HTML_BYTES)
-                body = raw.decode("utf-8", errors="replace")
-                return resp.status, resp.headers, body, resp.geturl()
-        except urllib.error.HTTPError as e:
+        for hop in range(MAX_REDIRECT_HOPS + 1):
             try:
-                raw = e.read(MAX_HTML_BYTES)
-                body = raw.decode("utf-8", errors="replace")
-            except Exception:
-                body = None
-            finally:
+                cur_scheme, cur_host, _ = _extract_raw_authority_host(current_url)
+                cur_parsed = urllib.parse.urlparse(current_url)
+                cur_port = cur_parsed.port or (443 if cur_scheme == "https" else 80)
+                hop_allow_local = False
+                if self._initial_is_local_dev and self._initial_local_origin is not None:
+                    # Only permit loopback on the EXACT initial local dev host+port (never allow public->loopback or cross-port loopback redirects)
+                    if (cur_host.lower(), cur_port) == self._initial_local_origin:
+                        hop_allow_local = True
+                pinned_ip = _resolve_and_validate_host(
+                    cur_host, allow_local_dev=hop_allow_local
+                )
+            except ValueError as exc:
+                self.warnings.append(f"Blocked passive GET for {current_url}: {exc}")
+                return None, Message(), None, current_url
+
+            if self.requests_made >= MAX_PASSIVE_REQUESTS:
+                self.warnings.append(
+                    f"Passive request cap ({MAX_PASSIVE_REQUESTS}) reached; skipped {current_url}"
+                )
+                return None, Message(), None, current_url
+
+            self.requests_made += 1
+            req = urllib.request.Request(current_url, headers=dict(req_headers), method="GET")
+            opener = urllib.request.build_opener(
+                urllib.request.ProxyHandler({}),
+                _NoRedirectHandler(),
+                _PinnedHTTPHandler(pinned_ip),
+                _PinnedHTTPSHandler(pinned_ip),
+            )
+
+            status: Optional[int] = None
+            headers: Message = Message()
+            body: Optional[str] = None
+
+            try:
+                resp = opener.open(req, timeout=self.timeout)
+                with resp:
+                    raw = resp.read(MAX_HTML_BYTES)
+                    body = raw.decode("utf-8", errors="replace")
+                    return resp.status, resp.headers, body, current_url
+            except urllib.error.HTTPError as e:
+                status = e.code
+                headers = e.headers if e.headers is not None else Message()
                 try:
-                    e.close()
-                except Exception:
-                    pass
-            return e.code, e.headers, body, url
-        except (urllib.error.URLError, socket.timeout, TimeoutError, OSError, ssl.SSLError) as exc:
-            self.warnings.append(f"Passive GET failed for {url}: {exc}")
-            return None, Message(), None, url
+                    raw = e.read(MAX_HTML_BYTES)
+                    body = raw.decode("utf-8", errors="replace")
+                except (OSError, http.client.HTTPException, ValueError):
+                    body = None
+                finally:
+                    with contextlib.suppress(OSError):
+                        e.close()
+            except (urllib.error.URLError, socket.timeout, TimeoutError, OSError, ssl.SSLError, http.client.HTTPException) as exc:
+                self.warnings.append(f"Passive GET failed for {current_url}: {exc}")
+                return None, Message(), None, current_url
+
+            if follow_redirects and status in {301, 302, 303, 307, 308}:
+                location = (headers.get("Location") or "").strip()
+                if not location:
+                    return status, headers, body, current_url
+                if hop >= MAX_REDIRECT_HOPS:
+                    self.warnings.append(
+                        f"Stopped after {MAX_REDIRECT_HOPS} redirect hops at {current_url}"
+                    )
+                    return status, headers, body, current_url
+
+                next_url = urllib.parse.urljoin(current_url, location)
+                try:
+                    next_scheme, _, _ = _extract_raw_authority_host(next_url)
+                except ValueError as exc:
+                    self.warnings.append(
+                        f"Blocked unsafe redirect target `{next_url}` from `{current_url}`: {exc}"
+                    )
+                    return None, Message(), None, next_url
+
+                if cur_scheme == "https" and next_scheme == "http":
+                    self.warnings.append(
+                        f"Blocked HTTPS-to-HTTP redirect downgrade from `{current_url}` to `{next_url}`"
+                    )
+                    return None, Message(), None, next_url
+
+                current_url = next_url
+                continue
+
+            return status, headers, body, current_url
+
+        return None, Message(), None, current_url
 
     def _check_http_to_https_redirect(self, host: str) -> None:
-        http_url = f"http://{host}/"
+        try:
+            _resolve_and_validate_host(host, allow_local_dev=self._allow_local_dev)
+        except ValueError as exc:
+            self.warnings.append(f"Blocked HTTP->HTTPS redirect check for {host}: {exc}")
+            return
+        http_url = f"http://[{host}]/" if ":" in host else f"http://{host}/"
         status, headers, _, _ = self._passive_get(http_url, follow_redirects=False)
         if status is None:
             self.posture_checks.append(
@@ -379,9 +866,14 @@ class PassiveWebScanner:
             )
 
     def _check_tls(self, host: str, port: int) -> None:
+        try:
+            pinned_ip = _resolve_and_validate_host(host, allow_local_dev=self._allow_local_dev)
+        except ValueError as exc:
+            self.warnings.append(f"Blocked TLS handshake inspection for {host}:{port}: {exc}")
+            return
         ctx = ssl.create_default_context()
         try:
-            with socket.create_connection((host, port), timeout=self.timeout) as sock:
+            with socket.create_connection((pinned_ip, port), timeout=self.timeout) as sock:
                 with ctx.wrap_socket(sock, server_hostname=host) as ssock:
                     proto = ssock.version() or "unknown"
                     cipher = ssock.cipher()
@@ -1199,7 +1691,12 @@ class PassiveWebScanner:
             )
 
         # Check rendered HTML for accidental leaked live secret keys (passive inspection)
-        live_secret_pat = re.compile(r"\b(?:AKIA[0-9A-Z]{16}|(?:sk_live|rk_live)_[0-9a-zA-Z]{16,}|-----BEGIN (?:RSA |EC )?PRIVATE KEY-----)\b")
+        live_secret_pat = re.compile(
+            r"(?:\b(?:(?:AKIA|ASIA)[0-9A-Z]{16}|(?:sk_live|rk_live)_[0-9a-zA-Z]{16,}|"
+            r"gh[pousr]_[0-9A-Za-z]{24,}|github_pat_[0-9A-Za-z_]{20,}|"
+            r"SG\.[0-9A-Za-z_-]{16,}\.[0-9A-Za-z_-]{20,})\b|"
+            r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----)"
+        )
         m_sec = live_secret_pat.search(body)
         if m_sec:
             self.findings.append(
@@ -1291,11 +1788,18 @@ class PassiveWebScanner:
             )
 
     def _dig_query(self, name: str, rtype: str) -> List[str]:
+        if not _is_valid_dig_name(name):
+            self.warnings.append(f"Rejected unsafe DNS query name for `dig`: {name!r}")
+            return []
+        rtype_upper = (rtype or "").strip().upper()
+        if rtype_upper not in _ALLOWED_DIG_RTYPES:
+            self.warnings.append(f"Rejected unsupported DNS record type for `dig`: {rtype!r}")
+            return []
         if not shutil.which("dig"):
             return []
         try:
             proc = subprocess.run(
-                ["dig", "+short", "+time=3", "+tries=1", name, rtype],
+                ["dig", "+short", "+time=3", "+tries=1", "-q", name, "-t", rtype_upper],
                 capture_output=True,
                 text=True,
                 timeout=6,
@@ -1308,6 +1812,9 @@ class PassiveWebScanner:
             return []
 
     def _audit_dns(self, host: str) -> None:
+        if not _is_valid_rfc1123_hostname(host):
+            self.warnings.append(f"Skipped DNS audit for invalid hostname: {host!r}")
+            return
         apex = _extract_apex_domain(host)
         if not apex:
             self.posture_checks.append(PostureCheck("dns", "DNS Security Posture", "SKIP", f"Skipped DNS checks for local/IP target `{host}`"))
@@ -1460,7 +1967,7 @@ class PassiveWebScanner:
         cnames = self._dig_query(host, "CNAME")
         if cnames:
             target = cnames[0].rstrip(".").lower()
-            if any(sfx in target for sfx in CLOUD_TAKEOVER_SUFFIXES):
+            if _is_valid_rfc1123_hostname(target) and any(sfx in target for sfx in CLOUD_TAKEOVER_SUFFIXES):
                 resolved_a = self._dig_query(target, "A") or self._dig_query(target, "AAAA")
                 if not resolved_a:
                     self.findings.append(
