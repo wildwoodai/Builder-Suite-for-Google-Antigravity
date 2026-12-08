@@ -154,11 +154,16 @@ export function defaultOptUiState(): OptUiState {
 }
 
 export function isBenchmarkSetupComplete(cb?: CustomBenchmarkState | null): boolean {
-  if (!cb?.confirmed) return false;
+  if (!cb) return false;
   if (cb.mode === "build-custom" || cb.mode === "both") {
-    return cb.status === "locked";
+    return Boolean(
+      cb.confirmed &&
+        cb.status === "locked" &&
+        cb.lockedFiles &&
+        Object.keys(cb.lockedFiles).length > 0
+    );
   }
-  return true;
+  return cb.status === "ready" || Boolean(cb.confirmed);
 }
 
 export const FALLBACK_SUPPORTED_CLOUD_PROVIDERS: SupportedCloudProvider[] = [
@@ -326,13 +331,15 @@ function renderActiveGoalsStrip(opt: any, ui: OptUiState): string {
   const baselineMode = ui.cloudDirty ? ui.cloudBaselineMode : opt?.cloudBaselines?.baselineMode || ui.cloudBaselineMode;
   const cb: CustomBenchmarkState | undefined = opt?.customBenchmark;
   const benchBtnLabel =
-    cb?.status === "locked"
+    cb?.status === "locked" && Object.keys(cb.lockedFiles || {}).length > 0
       ? "🔒 Benchmark Locked ✓"
-      : cb?.status === "ready-for-approval"
-        ? "⚖ Review Benchmark"
-        : cb?.status === "designing"
-          ? "⏳ Calibrating…"
-          : "⚙ Benchmark";
+      : cb?.mode === "existing" && (cb.status === "ready" || cb.confirmed)
+        ? "✓ Existing Benchmark Confirmed"
+        : cb?.status === "ready-for-approval"
+          ? "⚖ Review Benchmark"
+          : cb?.status === "designing"
+            ? "⏳ Calibrating…"
+            : "⚙ Benchmark";
 
   return `
     <div class="mf-goals-strip" id="opt-active-goals-strip">
@@ -1031,7 +1038,11 @@ function renderBenchmarkSetupScreen(
   const stepBadge = `Step ${stepNum} of ${totalSteps} · Benchmark`;
   const fbRefineNext = isFbRefinementPendingAfterGoals(payload);
 
-  const showStateA = ui.benchEditMode || status === "idle" || status === "draft";
+  const isExistingConfirmed = Boolean(cb && cb.mode === "existing" && (status === "ready" || cb.confirmed));
+  const isLockedCustom = Boolean(
+    cb && status === "locked" && cb.lockedFiles && Object.keys(cb.lockedFiles).length > 0
+  );
+  const showStateA = ui.benchEditMode || (!isExistingConfirmed && (status === "idle" || status === "draft"));
   const showStateB = !showStateA && status === "designing";
   const showStateC = !showStateA && status === "ready-for-approval";
 
@@ -1213,8 +1224,8 @@ function renderBenchmarkSetupScreen(
                   cal
                     ? cal.stable
                       ? `Repeatable across ${cal.count} untouched run${cal.count === 1 ? "" : "s"} — variance is within the ≤${cal.maxCvPct}% CV stability guard.`
-                      : `Variance (${fmtBenchNum(cal.cvPct)}%) exceeds the ≤${cal.maxCvPct}% stability guard — you can request warmup/isolation improvements or approve anyway.`
-                    : "Calibration metrics have not been reported yet. You can approve or request ≥4× calibration runs below."
+                      : `Variance (${fmtBenchNum(cal.cvPct)}%) exceeds the ≤${cal.maxCvPct}% stability guard or has fewer than 4 runs — request warmup/isolation improvements before approving & hash-locking.`
+                    : "Calibration metrics (≥4 untouched runs) have not been reported yet — request calibration before approving & hash-locking."
                 }
               </p>
             </div>
@@ -1296,18 +1307,23 @@ function renderBenchmarkSetupScreen(
     `;
   }
 
-  // ── STATE D: SHA-256 HASH-LOCKED READ-ONLY ────────────────────────────────
-  if (!showStateA && status === "locked" && cb) {
+  // ── STATE D: CONFIRMED EXISTING OR SHA-256 HASH-LOCKED READ-ONLY ──────────
+  if (!showStateA && (isLockedCustom || isExistingConfirmed) && cb) {
     const cal = cb.calibration;
     const unitSuffix = cb.customUnit ? ` ${cb.customUnit}` : "";
     const lockedEntries = Object.entries(cb.lockedFiles || {});
     const existingList = Array.isArray(cb.selectedExisting) ? cb.selectedExisting : [];
+    const isExistingOnly = isExistingConfirmed && !isLockedCustom;
 
     return `
-      <div class="mf-card mf-opt-wizard-card" id="opt-benchmark-setup-screen" data-bench-state="locked">
+      <div class="mf-card mf-opt-wizard-card" id="opt-benchmark-setup-screen" data-bench-state="${isExistingOnly ? "ready" : "locked"}">
         <div class="mf-bench-locked-banner" id="opt-bench-locked-banner">
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-            <span class="mf-status-pill mf-pill-success">🔒 SHA-256 Hash-Locked · Read-Only ✓</span>
+            ${
+              isExistingOnly
+                ? `<span class="mf-status-pill mf-pill-success">Existing Benchmark Confirmed ✓</span>`
+                : `<span class="mf-status-pill mf-pill-success">🔒 SHA-256 Hash-Locked · Read-Only ✓</span>`
+            }
             <span class="mf-status-pill mf-pill-royal">${esc(fmtBenchModeLabel(cb.mode))}</span>
             ${
               cb.mode !== "existing"
@@ -1315,16 +1331,24 @@ function renderBenchmarkSetupScreen(
                 : ""
             }
             ${
-              cb.lockedAt || cb.confirmedAt
-                ? `<span class="mf-status-pill">Locked ${esc(fmtTime(cb.lockedAt || cb.confirmedAt || ""))}</span>`
-                : ""
+              isExistingOnly
+                ? cb.confirmedAt
+                  ? `<span class="mf-status-pill">Confirmed ${esc(fmtTime(cb.confirmedAt))}</span>`
+                  : ""
+                : cb.lockedAt || cb.confirmedAt
+                  ? `<span class="mf-status-pill">Locked ${esc(fmtTime(cb.lockedAt || cb.confirmedAt || ""))}</span>`
+                  : ""
             }
           </div>
           <h2 class="mf-hero-headline" style="margin-top:4px;">
-            ${esc(cb.customName || (cb.mode === "existing" ? "Existing Benchmark Suite Confirmed" : "Custom Benchmark Hash-Locked"))}
+            ${esc(isExistingOnly ? "Existing Benchmark Suite Confirmed" : cb.customName || "Custom Benchmark Hash-Locked")}
           </h2>
           <p class="mf-section-sub" style="margin:0;">
-            Your benchmark contract is locked read-only. Optimizer verifies file integrity before accepting any candidate win so benchmarks can never be silently weakened.
+            ${
+              isExistingOnly
+                ? "Your existing benchmark command(s) are confirmed as the measurement anchor for Optimizer discovery and lossless verification."
+                : "Your benchmark contract is locked read-only. Optimizer verifies file integrity before accepting any candidate win so benchmarks can never be silently weakened."
+            }
           </p>
         </div>
 
@@ -1392,7 +1416,7 @@ function renderBenchmarkSetupScreen(
 
         <div class="mf-card-footer">
           <button type="button" class="mf-btn mf-btn-frosted" id="btn-opt-bench-edit">Modify Benchmark Plan</button>
-          <button type="button" class="mf-btn mf-btn-primary" data-opt-view="targets">Continue to Targets →</button>
+          <button type="button" class="mf-btn mf-btn-primary" data-opt-view="targets">${opt?.has_campaign ? "Continue to Targets →" : "Continue to Discovery →"}</button>
         </div>
       </div>
     `;
@@ -1720,7 +1744,8 @@ function renderBenchmarkSetupScreen(
             ${showCloud ? "← Back to Cloud" : "← Back to Goals"}
           </button>
           ${
-            ui.benchEditMode && (status === "designing" || status === "ready-for-approval" || status === "locked")
+            ui.benchEditMode &&
+            (status === "designing" || status === "ready-for-approval" || status === "ready" || status === "locked")
               ? `<button type="button" class="mf-btn mf-btn-frosted" id="btn-opt-bench-cancel-edit">Cancel Edit</button>`
               : ""
           }
@@ -1770,7 +1795,7 @@ function renderOptimizerPillBar(
             <button type="button" class="mf-pill-item" data-opt-view="targets" data-active="${ui.view === "targets"}">Targets</button>
             <button type="button" class="mf-pill-item" data-opt-view="roi" data-active="${ui.view === "roi"}">ROI</button>
             <button type="button" class="mf-pill-item" data-opt-view="tuning" data-active="${ui.view === "tuning"}">Tuning</button>
-            <button type="button" class="mf-pill-item" data-opt-view="benchmarks" data-active="${ui.view === "benchmarks"}">Benchmarks</button>
+            <button type="button" class="mf-pill-item" data-opt-view="benchmarks" data-active="${ui.view === "benchmarks"}">Live Runs</button>
             <button type="button" class="mf-pill-item" data-opt-view="wins" data-active="${ui.view === "wins"}">Wins (${winsCount})</button>
           `
             : wizardReady
@@ -2199,9 +2224,24 @@ export function renderOptimizerWorkspace(
   const yardsticks: any[] = opt.yardsticks || [];
   const totals = computeOptTotals(opt, ui);
   const nextToolId = wf.order[wf.order.indexOf("optimizer") + 1] || null;
+  const nextToolLabel = nextToolId === "security-audit" ? "4. Security Audit" : "3. Error Checker";
+  const nextToolScopeDesc =
+    nextToolId === "security-audit"
+      ? wf.securityAuditScope === "repo-and-url"
+        ? "Codebase + Live URL"
+        : wf.securityAuditScope === "url-only"
+          ? "Passive Live URL Only"
+          : "Codebase Only"
+      : wf.errorCheckerScope === "entire-app"
+        ? "Entire App"
+        : "Affected Area Only";
+  const nextToolPurpose =
+    nextToolId === "security-audit"
+      ? "for defensive OWASP 2025 / ASVS 5.0 security review"
+      : "for full 4-pillar QA sign-off";
 
   const handoffBtn = nextToolId
-    ? guardedBtn(`handoff:${nextToolId}`, guard, "Proceed to 3. Error Checker →", {
+    ? guardedBtn(`handoff:${nextToolId}`, guard, `Proceed to ${nextToolLabel} →`, {
         busyText: "Handing off…",
         sentText: "Sent to Thread",
         sendsPrompt: true,
@@ -2214,7 +2254,7 @@ export function renderOptimizerWorkspace(
         <div>
           <strong style="font-size:13.5px;color:var(--mf-success);">${wins.length} Lossless Optimization Win${wins.length === 1 ? "" : "s"} Verified</strong>
           <div style="font-size:12px;color:var(--mf-ink-primary);margin-top:2px;">
-            Ready to hand off to <strong>3. Error Checker (${wf.errorCheckerScope === "entire-app" ? "Entire App" : "Affected Area Only"})</strong> for full 4-pillar QA sign-off.
+            Ready to hand off to <strong>${nextToolLabel} (${nextToolScopeDesc})</strong> ${nextToolPurpose}.
           </div>
         </div>
         <button type="button" class="mf-btn mf-btn-success ${handoffBtn.extraCls}" data-handoff-next="${nextToolId}" ${handoffBtn.attrs}>
@@ -3089,7 +3129,9 @@ export function renderOptimizerWorkspace(
           : `Codebase Studied & Researched — ${items.length} Benchmarkable ${items.length === 1 ? "Opportunity" : "Opportunities"} Found`;
   const optStageSub =
     wins.length > 0
-      ? "Review the verified lossless speedups in 'Wins' below, or proceed to 3. Error Checker for final sign-off."
+      ? nextToolId
+        ? `Review the verified lossless speedups in 'Wins' below, or proceed to ${nextToolLabel} for final sign-off.`
+        : "Review the verified lossless speedups in 'Wins' below and commit in your terminal when ready."
       : baselinesRunning
         ? "Gemini is measuring untouched baseline metrics before computing honest Modest vs. Ambitious ROI."
         : opt.goals
@@ -3099,11 +3141,13 @@ export function renderOptimizerWorkspace(
   const optActionNowTitle =
     hasVerifiedWins && ui.scopeDirtyForRerun
       ? ui.view === "targets"
-        ? 'Updated target scope — click "Run Baselines & Forecast ROI →" or proceed to 3. Error Checker'
+        ? nextToolId
+          ? `Updated target scope — click "Run Baselines & Forecast ROI →" or proceed to ${nextToolLabel}`
+          : 'Updated target scope — click "Run Baselines & Forecast ROI →" to re-measure'
         : 'Updated goal/budget — click "Confirm Budget & Launch Optimizer →" to run another pass'
       : wins.length > 0
         ? nextToolId
-          ? 'Review verified wins below or click "Proceed to 3. Error Checker →"'
+          ? `Review verified wins below or click "Proceed to ${nextToolLabel} →"`
           : "Review your verified lossless wins below & commit in your terminal when ready"
         : baselinesRunning
           ? "Nothing needed right now — Gemini is running untouched baseline benchmarks"

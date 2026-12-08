@@ -171,11 +171,17 @@ function findingStatusMeta(status: string): { label: string; cls: string } {
 }
 
 function gradeTone(grade: string, score: number): "ok" | "royal" | "warn" | "danger" {
-  const g = String(grade || "").toUpperCase();
+  const g = String(grade || "").trim().toUpperCase();
+  if (g === "INCOMPLETE") return "danger";
   if (g.startsWith("A") || score >= 85) return "ok";
   if (g.startsWith("B") || score >= 70) return "royal";
   if (g.startsWith("C") || score >= 55) return "warn";
   return "danger";
+}
+
+function isReportIncomplete(report: { scan_incomplete?: boolean; overall_grade?: string } | null | undefined): boolean {
+  if (!report) return false;
+  return Boolean(report.scan_incomplete || String(report.overall_grade || "").trim().toUpperCase() === "INCOMPLETE");
 }
 
 function scoreBarClass(score: number): string {
@@ -277,17 +283,22 @@ function renderScopeTab(
   const existingBanner =
     sec?.hasReport && report
       ? (() => {
+          const incomplete = isReportIncomplete(report);
           const tone = gradeTone(report.overall_grade, report.overall_score);
           const openCritHigh = (report.findings || []).filter(
             (f) => isFindingOpen(f) && (f.severity === "CRITICAL" || f.severity === "HIGH")
           ).length;
           return `
-            <div class="mf-card-subtle" style="flex-direction:row;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px;">
+            <div class="mf-card-subtle" style="flex-direction:row;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px;${incomplete ? "border-color:rgba(185, 28, 28, 0.34);background:var(--mf-danger-soft);" : ""}">
               <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;min-width:0;">
-                <span class="mf-sec-grade-badge mf-sec-grade-badge--sm mf-sec-grade-badge--${tone}">${esc(report.overall_grade)}</span>
+                <span class="mf-sec-grade-badge mf-sec-grade-badge--sm mf-sec-grade-badge--${tone}" ${incomplete ? 'style="font-size:11px;letter-spacing:0.02em;padding:0 10px;"' : ""}>${esc(report.overall_grade)}</span>
                 <div style="min-width:0;">
-                  <div style="font-size:13px;font-weight:700;color:var(--mf-ink-strong);">
-                    Latest Scan Ready · ${report.overall_score}/100${openCritHigh > 0 ? ` · ${openCritHigh} Critical/High Open` : " · Zero Critical/High Open ✓"}
+                  <div style="font-size:13px;font-weight:700;color:${incomplete ? "var(--mf-danger)" : "var(--mf-ink-strong)"};">
+                    ${
+                      incomplete
+                        ? "Scan Incomplete — Target Unreachable or Blocked"
+                        : `Latest Scan Ready · ${report.overall_score}/100${openCritHigh > 0 ? ` · ${openCritHigh} Critical/High Open` : " · Zero Critical/High Open ✓"}`
+                    }
                   </div>
                   <div style="font-size:11.5px;color:var(--mf-ink-secondary);">
                     ${report.files_scanned} files scanned · ${report.access_points?.length || 0} access points${report.timestamp_utc ? ` · ${esc(fmtTime(report.timestamp_utc) || report.timestamp_utc)}` : ""}
@@ -497,7 +508,7 @@ function renderNoReportPlaceholder(
 function renderFindingsTab(
   payload: SuitePayload,
   ui: SecUiState,
-  canMessage: boolean,
+  _canMessage: boolean,
   guard: ActionGuardState
 ): string {
   const sec = payload.securityAudit;
@@ -505,6 +516,17 @@ function renderFindingsTab(
   if (!sec?.hasReport || !report) return "";
 
   const findings: SecurityFinding[] = Array.isArray(report.findings) ? report.findings : [];
+  const incomplete = isReportIncomplete(report);
+  const incompleteDetails = Array.from(
+    new Set(
+      [
+        ...(Array.isArray(report.scan_errors) ? report.scan_errors : []),
+        ...(Array.isArray(report.warnings) ? report.warnings : []),
+      ]
+        .filter((msg): msg is string => typeof msg === "string" && msg.trim().length > 0)
+        .map((msg) => msg.trim())
+    )
+  );
   const openFindings = findings.filter(isFindingOpen);
   const openCrit = openFindings.filter((f) => String(f.severity).toUpperCase() === "CRITICAL").length;
   const openHigh = openFindings.filter((f) => String(f.severity).toUpperCase() === "HIGH").length;
@@ -547,11 +569,6 @@ function renderFindingsTab(
     busyText: "Saving…",
     sentText: "Baseline Saved",
   });
-  const fixP0Btn = guardedBtn("sec-fix-p0", guard, "Fix Critical/High in Thread →", {
-    busyText: "Sending…",
-    sentText: "Sent to Thread",
-    sendsPrompt: true,
-  });
 
   return `
     <!-- 4-Card KPI Strip -->
@@ -559,7 +576,7 @@ function renderFindingsTab(
       <div class="mf-card">
         <div class="mf-kpi-label">Security Grade</div>
         <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;">
-          <span class="mf-sec-grade-badge mf-sec-grade-badge--${tone}">${esc(report.overall_grade || "—")}</span>
+          <span class="mf-sec-grade-badge mf-sec-grade-badge--${tone}" ${incomplete ? 'style="font-size:12px;letter-spacing:0.02em;padding:0 10px;"' : ""}>${esc(report.overall_grade || "—")}</span>
           <div>
             <div class="mf-kpi-value">${report.overall_score ?? 0}<span style="font-size:13px;font-weight:600;color:var(--mf-ink-muted);">/100</span></div>
             ${scoreDeltaPill}
@@ -569,8 +586,8 @@ function renderFindingsTab(
 
       <div class="mf-card">
         <div class="mf-kpi-label">Critical / High</div>
-        <div class="mf-kpi-value" style="color:${openCritHigh > 0 ? "var(--mf-danger)" : "var(--mf-success)"};">${openCritHigh}</div>
-        <div class="mf-kpi-sub">${openCrit} Critical · ${openHigh} High open</div>
+        <div class="mf-kpi-value" style="color:${openCritHigh > 0 || incomplete ? "var(--mf-danger)" : "var(--mf-success)"};">${openCritHigh}</div>
+        <div class="mf-kpi-sub">${incomplete && openCritHigh === 0 ? "Incomplete scan — target unverified" : `${openCrit} Critical · ${openHigh} High open`}</div>
       </div>
 
       <div class="mf-card">
@@ -597,7 +614,27 @@ function renderFindingsTab(
     </div>
 
     ${
-      (report.detected_stack?.length || 0) > 0 || (report.warnings?.length || 0) > 0
+      incomplete && findings.length > 0
+        ? `
+        <div class="mf-card" role="alert" data-sec-incomplete="true" style="border-color:rgba(185, 28, 28, 0.36);background:var(--mf-danger-soft);gap:8px;">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <span class="mf-status-pill mf-pill-danger">Scan Incomplete</span>
+            <strong style="font-size:14px;color:var(--mf-danger);">Scan Incomplete — Target Unreachable or Blocked</strong>
+          </div>
+          <div style="font-size:12.5px;color:var(--mf-ink-strong);line-height:1.5;">
+            ${
+              incompleteDetails.length > 0
+                ? esc(incompleteDetails.join(" · "))
+                : "One or more primary audit targets could not be scanned. Zero findings does NOT mean the target is secure — check the target URL or repository path on 1. Scope and re-run."
+            }
+          </div>
+        </div>
+      `
+        : ""
+    }
+
+    ${
+      (report.detected_stack?.length || 0) > 0 || (!incomplete && (report.warnings?.length || 0) > 0)
         ? `
         <div class="mf-card-subtle" style="gap:8px;">
           ${
@@ -610,7 +647,7 @@ function renderFindingsTab(
               : ""
           }
           ${
-            (report.warnings?.length || 0) > 0
+            !incomplete && (report.warnings?.length || 0) > 0
               ? `<div style="font-size:12px;color:var(--mf-warning);line-height:1.45;">
                   <strong>Audit Notes:</strong> ${report.warnings.map((w) => esc(w)).join(" · ")}
                 </div>`
@@ -621,43 +658,7 @@ function renderFindingsTab(
         : ""
     }
 
-    <!-- OWASP Domain Score Grid -->
-    ${
-      domainEntries.length > 0
-        ? `
-        <div class="mf-card">
-          <div class="mf-section-head">
-            <div>
-              <h3 class="mf-section-title">OWASP 2025 &amp; Security Domain Scores</h3>
-              <p class="mf-section-sub">Per-domain posture (0–100) weighted by severity and confidence.</p>
-            </div>
-            <span class="mf-status-pill">${domainEntries.length} domains</span>
-          </div>
-          <div class="mf-sec-domain-grid">
-            ${domainEntries
-              .map(([key, score]) => {
-                const s = Math.max(0, Math.min(100, Number(score ?? 100)));
-                const label = DOMAIN_LABELS[key] || formatKindLabel(key);
-                return `
-                  <div class="mf-sec-domain-card">
-                    <div class="mf-sec-domain-head">
-                      <span class="mf-sec-domain-name">${esc(label)}</span>
-                      <span class="mf-sec-domain-score">${s}/100</span>
-                    </div>
-                    <div class="mf-progress-track">
-                      <div class="mf-progress-fill ${scoreBarClass(s)}" style="width:${s}%;"></div>
-                    </div>
-                  </div>
-                `;
-              })
-              .join("")}
-          </div>
-        </div>
-      `
-        : ""
-    }
-
-    <!-- Filter & Actions Bar -->
+    <!-- Filter & Actions Bar (Primary Fix CTA lives in sticky bottom dock to avoid duplicate buttons) -->
     <div class="mf-card-subtle">
       <div class="mf-section-head">
         <div class="mf-pill-track mf-sec-filter-group" role="group" aria-label="Filter findings by severity">
@@ -674,13 +675,10 @@ function renderFindingsTab(
               ? `<button type="button" class="mf-btn mf-btn-frosted" data-open-file="${esc(sec.reportPath)}">Report .md ↗</button>`
               : ""
           }
-          <button type="button" class="mf-btn mf-btn-frosted ${saveBaseBtn.extraCls}" id="btn-sec-save-baseline" ${saveBaseBtn.attrs}>
-            ${saveBaseBtn.html}
-          </button>
           ${
-            canMessage
-              ? `<button type="button" class="mf-btn mf-btn-primary ${fixP0Btn.extraCls}" id="btn-sec-fix-p0" ${openCritHigh === 0 ? "disabled" : fixP0Btn.attrs}>
-                  ${fixP0Btn.html}
+            !incomplete
+              ? `<button type="button" class="mf-btn mf-btn-frosted ${saveBaseBtn.extraCls}" id="btn-sec-save-baseline" ${saveBaseBtn.attrs}>
+                  ${saveBaseBtn.html}
                 </button>`
               : ""
           }
@@ -688,21 +686,40 @@ function renderFindingsTab(
       </div>
     </div>
 
-    <!-- Finding Cards -->
+    <!-- Finding Cards (Shown above OWASP domain breakdown so findings appear immediately above the fold) -->
     <div class="mf-sec-findings-list">
       ${
         filtered.length === 0
-          ? `
-          <div class="mf-card" style="text-align:center;align-items:center;padding:28px 20px;">
-            <span class="mf-status-pill mf-pill-success">Clean ✓</span>
-            <div style="font-size:14px;font-weight:700;color:var(--mf-ink-strong);">
-              ${findings.length === 0 ? "Zero findings reported in this scan" : `No ${ui.severityFilter.toLowerCase()} findings match this filter`}
+          ? incomplete && findings.length === 0
+            ? `
+            <div class="mf-card" role="alert" data-sec-incomplete="true" style="text-align:center;align-items:center;padding:28px 20px;border-color:rgba(185, 28, 28, 0.34);background:var(--mf-danger-soft);">
+              <span class="mf-status-pill mf-pill-danger">Scan Incomplete</span>
+              <div style="font-size:14px;font-weight:700;color:var(--mf-danger);">
+                Scan Incomplete — Target Unreachable or Blocked
+              </div>
+              <div class="mf-kpi-sub" style="max-width:520px;color:var(--mf-ink-strong);">
+                ${
+                  incompleteDetails.length > 0
+                    ? esc(incompleteDetails.join(" · "))
+                    : "The audit did not complete scanning the target. Verify your URL or local repository path on 1. Scope and re-run."
+                }
+              </div>
+              <button type="button" class="mf-btn mf-btn-frosted" data-sec-view="setup">
+                Configure 1. Scope →
+              </button>
             </div>
-            <div class="mf-kpi-sub">
-              ${findings.length === 0 ? "Run the full 6-phase audit in chat to also review deep BOLA/BFLA and business-logic invariants." : "Switch the severity filter above to inspect other findings."}
+          `
+            : `
+            <div class="mf-card" style="text-align:center;align-items:center;padding:28px 20px;">
+              <span class="mf-status-pill mf-pill-success">Clean ✓</span>
+              <div style="font-size:14px;font-weight:700;color:var(--mf-ink-strong);">
+                ${findings.length === 0 ? "Zero findings reported in this scan" : `No ${ui.severityFilter.toLowerCase()} findings match this filter`}
+              </div>
+              <div class="mf-kpi-sub">
+                ${findings.length === 0 ? "Run the full 6-phase audit in chat to also review deep BOLA/BFLA and business-logic invariants." : "Switch the severity filter above to inspect other findings."}
+              </div>
             </div>
-          </div>
-        `
+          `
           : filtered
               .map((f) => {
                 const stMeta = findingStatusMeta(f.status);
@@ -745,6 +762,42 @@ function renderFindingsTab(
               .join("")
       }
     </div>
+
+    <!-- OWASP Domain Score Grid (Collapsible disclosure, collapsed by default when findings exist) -->
+    ${
+      domainEntries.length > 0
+        ? `
+        <details class="mf-card" ${findings.length === 0 ? "open" : ""}>
+          <summary class="mf-section-head" style="cursor:pointer;list-style:none;">
+            <div>
+              <h3 class="mf-section-title">OWASP 2025 &amp; Security Domain Scores</h3>
+              <p class="mf-section-sub">Per-domain posture (0–100) weighted by severity and confidence.</p>
+            </div>
+            <span class="mf-status-pill">${domainEntries.length} domains ▾</span>
+          </summary>
+          <div class="mf-sec-domain-grid" style="margin-top:12px;">
+            ${domainEntries
+              .map(([key, score]) => {
+                const s = Math.max(0, Math.min(100, Number(score ?? 0)));
+                const label = DOMAIN_LABELS[key] || formatKindLabel(key);
+                return `
+                  <div class="mf-sec-domain-card">
+                    <div class="mf-sec-domain-head" style="align-items:flex-start;">
+                      <span class="mf-sec-domain-name" style="white-space:normal;overflow:visible;text-overflow:clip;overflow-wrap:anywhere;line-height:1.35;">${esc(label)}</span>
+                      <span class="mf-sec-domain-score">${s}/100</span>
+                    </div>
+                    <div class="mf-progress-track">
+                      <div class="mf-progress-fill ${scoreBarClass(s)}" style="width:${s}%;"></div>
+                    </div>
+                  </div>
+                `;
+              })
+              .join("")}
+          </div>
+        </details>
+      `
+        : ""
+    }
   `;
 }
 

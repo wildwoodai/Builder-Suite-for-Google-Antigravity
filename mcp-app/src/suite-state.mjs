@@ -804,7 +804,113 @@ function sha16(str) {
 
 const VALID_BENCH_MODES = new Set(["existing", "build-custom", "both"]);
 const VALID_BENCH_SAVE_LOCATIONS = new Set(["repo-benchmarks", "campaign-only"]);
-const VALID_BENCH_STATUSES = new Set(["idle", "draft", "designing", "ready-for-approval", "locked"]);
+const VALID_BENCH_STATUSES = new Set(["idle", "draft", "designing", "ready-for-approval", "ready", "locked"]);
+const MAX_BENCHMARK_CV_PCT = 15.0;
+
+function canonicalRelPath(raw) {
+  const s = String(raw || "").trim().replace(/\\/g, "/");
+  if (!s) return "";
+  let norm = path.posix.normalize(s).replace(/^(\.\/)+/, "").replace(/\/+$/, "");
+  if (norm === "") norm = ".";
+  return norm;
+}
+
+function normCaseRel(p) {
+  return process.platform === "darwin" || process.platform === "win32" ? String(p).toLowerCase() : String(p);
+}
+
+function fnmatchCase(name, pattern) {
+  let re = "^";
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i];
+    if (ch === "*") {
+      re += ".*";
+    } else if (ch === "?") {
+      re += ".";
+    } else if (ch === "[") {
+      let j = i + 1;
+      if (j < pattern.length && (pattern[j] === "!" || pattern[j] === "^")) j++;
+      if (j < pattern.length && pattern[j] === "]") j++;
+      while (j < pattern.length && pattern[j] !== "]") j++;
+      if (j >= pattern.length) {
+        re += "\\[";
+      } else {
+        let stuff = pattern.slice(i + 1, j).replace(/\\/g, "\\\\");
+        if (stuff.startsWith("!")) stuff = "^" + stuff.slice(1);
+        else if (stuff.startsWith("^")) stuff = "\\" + stuff;
+        re += `[${stuff}]`;
+        i = j;
+      }
+    } else {
+      re += ch.replace(/[.+^${}()|\\]/g, "\\$&");
+    }
+  }
+  re += "$";
+  try {
+    return new RegExp(re).test(name);
+  } catch {
+    return false;
+  }
+}
+
+function matchBenchmarkAllowlist(relpath, allowlist) {
+  const norm = canonicalRelPath(relpath);
+  if (!norm) return false;
+  const normCi = normCaseRel(norm);
+  for (const pattern of allowlist || []) {
+    const p = canonicalRelPath(pattern);
+    if (!p) continue;
+    if (p === ".") {
+      if (norm !== ".." && !norm.startsWith("../")) return true;
+      continue;
+    }
+    const pCi = normCaseRel(p);
+    if (normCi === pCi || normCi.startsWith(`${pCi}/`)) return true;
+    if (fnmatchCase(normCi, pCi)) return true;
+    if (pCi.startsWith("**/") && fnmatchCase(normCi, pCi.slice(3))) return true;
+  }
+  return false;
+}
+
+function findAllowlistBenchmarkOverlaps(filePaths, allowlist, rootDir = "") {
+  const overlaps = new Set();
+  const rootRes = rootDir && isDir(rootDir) ? canonicalPath(rootDir) : "";
+  for (const rawRel of [...(filePaths || [])].sort()) {
+    const canonRel = canonicalRelPath(rawRel);
+    if (!canonRel) continue;
+    if (matchBenchmarkAllowlist(canonRel, allowlist)) {
+      overlaps.add(canonRel);
+      continue;
+    }
+    if (rootRes) {
+      const lockedRes = canonicalPath(path.resolve(rootRes, canonRel));
+      const lockedCi = normCaseRel(lockedRes).replace(/\\/g, "/");
+      for (const pat of allowlist || []) {
+        const patStr = String(pat || "").trim();
+        if (!patStr || /[*?[\]]/.test(patStr)) continue;
+        const patRes = canonicalPath(path.resolve(rootRes, patStr));
+        const patCi = normCaseRel(patRes).replace(/\\/g, "/").replace(/\/+$/, "");
+        if (lockedCi === patCi || lockedCi.startsWith(`${patCi}/`)) {
+          overlaps.add(canonRel);
+          break;
+        }
+      }
+    }
+  }
+  return Array.from(overlaps).sort();
+}
+
+export function isBenchmarkSetupComplete(bench) {
+  if (!bench || typeof bench !== "object") return false;
+  if (bench.mode === "build-custom" || bench.mode === "both") {
+    return (
+      Boolean(bench.confirmed) &&
+      bench.status === "locked" &&
+      Boolean(bench.lockedFiles && Object.keys(bench.lockedFiles).length > 0)
+    );
+  }
+  return bench.status === "ready" || Boolean(bench.confirmed);
+}
 
 function defaultCustomBenchmark() {
   return {
@@ -887,48 +993,86 @@ function normalizeCustomBenchmark(raw) {
     const runs = Array.isArray(calRaw.runs)
       ? calRaw.runs.map((n) => Number(n)).filter((n) => Number.isFinite(n))
       : [];
-    const count = Number.isFinite(Number(calRaw.count)) ? Number(calRaw.count) : runs.length;
-    const mean = Number.isFinite(Number(calRaw.mean)) ? Number(calRaw.mean) : null;
-    const median = Number.isFinite(Number(calRaw.median)) ? Number(calRaw.median) : null;
-    const stdev = Number.isFinite(Number(calRaw.stdev)) ? Number(calRaw.stdev) : null;
-    const cvPct = Number.isFinite(Number(calRaw.cv_pct ?? calRaw.cvPct))
-      ? Number(calRaw.cv_pct ?? calRaw.cvPct)
-      : null;
-    const maxCvPct = Number.isFinite(Number(calRaw.max_cv_pct ?? calRaw.maxCvPct))
-      ? Number(calRaw.max_cv_pct ?? calRaw.maxCvPct)
-      : 15.0;
-    calibration = {
-      count,
-      runs,
-      mean,
-      median,
-      stdev,
-      cvPct,
-      maxCvPct,
-      stable: typeof calRaw.stable === "boolean" ? calRaw.stable : cvPct !== null ? cvPct <= maxCvPct : count >= 4,
-    };
+    const rawMaxCv = Number(calRaw.max_cv_pct ?? calRaw.maxCvPct);
+    const maxCvPct =
+      Number.isFinite(rawMaxCv) && rawMaxCv > 0
+        ? Math.min(MAX_BENCHMARK_CV_PCT, rawMaxCv)
+        : MAX_BENCHMARK_CV_PCT;
+    if (runs.length > 0) {
+      // Server-side recomputation: never trust caller-supplied count/mean/median/stdev/cvPct/stable.
+      const count = runs.length;
+      const mean = runs.reduce((acc, v) => acc + v, 0) / count;
+      const sorted = [...runs].sort((a, b) => a - b);
+      const mid = Math.floor(count / 2);
+      const median = count % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+      let stdev = 0;
+      if (count >= 2) {
+        const variance = runs.reduce((acc, v) => acc + (v - mean) ** 2, 0) / (count - 1);
+        stdev = Math.sqrt(variance);
+      }
+      let cvPct;
+      let stable;
+      if (Math.abs(mean) < 1e-12) {
+        if (stdev > 1e-12) {
+          cvPct = 999.99;
+          stable = false;
+        } else {
+          cvPct = 0.0;
+          stable = count >= 4 && cvPct <= maxCvPct;
+        }
+      } else {
+        cvPct = (stdev / Math.abs(mean)) * 100.0;
+        stable = count >= 4 && cvPct <= maxCvPct;
+      }
+      calibration = {
+        count,
+        runs,
+        mean: Number(mean.toFixed(6)),
+        median: Number(median.toFixed(6)),
+        stdev: Number(stdev.toFixed(6)),
+        cvPct: Number(cvPct.toFixed(3)),
+        maxCvPct,
+        stable,
+      };
+    } else {
+      // Missing or empty runs can NEVER be considered stable.
+      calibration = {
+        count: 0,
+        runs: [],
+        mean: null,
+        median: null,
+        stdev: null,
+        cvPct: null,
+        maxCvPct,
+        stable: false,
+      };
+    }
   }
+  const hasLockedFiles = Object.keys(lockedFiles).length > 0;
+  const normalizedStatus = mode === "existing" && status === "locked" && !hasLockedFiles ? "ready" : status;
+  const normalizedConfirmed = normalizedStatus === "ready" ? true : Boolean(raw.confirmed);
+  const normalizedLockedAt = normalizedStatus === "locked" ? raw.lockedAt || raw.locked_at || null : null;
   return {
     checkedAt: raw.checkedAt || null,
     detectedBenchmarks,
     mode,
     selectedExisting,
-    customName: String(raw.customName || raw.custom_name || "").slice(0, 140),
-    customWorkflow: String(raw.customWorkflow || raw.custom_workflow || "").slice(0, 600),
-    customMetric: String(raw.customMetric || raw.custom_metric || "").slice(0, 100),
-    customUnit: String(raw.customUnit || raw.custom_unit || "").slice(0, 40),
+    customName: redactPotentialSecrets(raw.customName || raw.custom_name || "", 140),
+    customWorkflow: redactPotentialSecrets(raw.customWorkflow || raw.custom_workflow || "", 600),
+    customMetric: redactPotentialSecrets(raw.customMetric || raw.custom_metric || "", 100),
+    customUnit: redactPotentialSecrets(raw.customUnit || raw.custom_unit || "", 40),
     customDirection: direction,
-    customWorkload: String(raw.customWorkload || raw.custom_workload || "").slice(0, 400),
-    proposedCommand: String(raw.proposedCommand || raw.custom_command || "").slice(0, 300),
+    customWorkload: redactPotentialSecrets(raw.customWorkload || raw.custom_workload || "", 400),
+    proposedCommand: redactPotentialSecrets(raw.proposedCommand || raw.custom_command || "", 300),
     proposedFiles,
     saveLocation,
-    status,
-    confirmed: Boolean(raw.confirmed),
+    status: normalizedStatus,
+    confirmed: normalizedConfirmed,
     confirmedAt: raw.confirmedAt || raw.confirmed_at || null,
-    lockedAt: raw.lockedAt || raw.locked_at || null,
+    lockedAt: normalizedLockedAt,
     calibration,
-    lockedFiles,
-    userNotes: String(raw.userNotes || "").slice(0, 600),
+    lockedFiles: normalizedStatus === "locked" ? lockedFiles : {},
+    userNotes: redactPotentialSecrets(raw.userNotes || "", 600),
     updatedAt: raw.updatedAt || raw.updated_at || null,
   };
 }
@@ -2993,6 +3137,8 @@ export class BuilderSuiteManager {
         next.mode = input.mode;
       }
       next.pendingQuestion = null;
+      next.spec = null;
+      next.approvedAt = null;
       next.awaitingAgent = true;
       next.awaitingMessage = "Preparing follow-up refinement question…";
       if (input?.userNotes !== undefined) {
@@ -3254,6 +3400,11 @@ export class BuilderSuiteManager {
       throw new Error("Active project scope is required to approve Feature Builder task refinement.");
     }
     const prev = this.fbReadRefinement(effScope);
+    if (prev.status !== "spec-ready") {
+      throw new Error(
+        `Cannot approve refinement while status is "${prev.status}". Must be "spec-ready" with a compiled Refined Task Spec.`
+      );
+    }
     const spec = prev.spec;
     if (!spec || !spec.goal || !Array.isArray(spec.proposedRequirements) || spec.proposedRequirements.length === 0) {
       throw new Error(
@@ -3553,13 +3704,15 @@ export class BuilderSuiteManager {
       path.join(root, ".dd-opt"),
       path.join(root, ".teamwork-rl-optimize"),
       path.join(root, ".builder-suite", "optimizer"),
+      path.join(root, ".duodiscover"),
     ];
     for (const dir of candidates) {
       if (!isDir(dir) || !isInsideRoot(dir, root)) continue;
       if (
         isFile(path.join(dir, "discovery_catalog.json")) ||
         isFile(path.join(dir, "research_dossier.json")) ||
-        isFile(path.join(dir, "contract.json"))
+        isFile(path.join(dir, "contract.json")) ||
+        isFile(path.join(dir, "custom_benchmark.json"))
       ) {
         return canonicalPath(dir);
       }
@@ -3789,12 +3942,12 @@ export class BuilderSuiteManager {
     return normalizeOptimizationCriteria(readJson(scopedFile, null));
   }
 
-  optSaveCriteria(input = {}, projectScope = null) {
+  optSaveCriteria(input = {}, projectScope = null, { reset = false, mirrorToCampaign = true } = {}) {
     const effScope = this._resolveEffectiveProjectScope(projectScope || input?.projectPath || null);
     if (!effScope) {
       throw new Error("Active project scope is required to save optimization criteria.");
     }
-    const prev = this.optReadCriteria(effScope);
+    const prev = reset ? defaultOptimizationCriteria() : this.optReadCriteria(effScope);
     const inGoals = input?.goals && typeof input.goals === "object" ? input.goals : {};
     const goals = {
       performance:
@@ -3863,10 +4016,12 @@ export class BuilderSuiteManager {
     writeJsonAtomic(scopedFile, saved);
 
     // Mirror cleanly into active campaign directory if one exists and belongs to this exact project
-    const projState = this.readProjectState(effScope);
-    const campDir = this.optResolveCampaignDir("", effScope);
-    if (campDir && isDir(campDir) && this.optCampaignMatchesProject(campDir, projState)) {
-      writeJsonAtomic(path.join(campDir, "optimization_criteria.json"), saved);
+    if (mirrorToCampaign) {
+      const projState = this.readProjectState(effScope);
+      const campDir = this.optResolveCampaignDir("", effScope);
+      if (campDir && isDir(campDir) && this.optCampaignMatchesProject(campDir, projState)) {
+        writeJsonAtomic(path.join(campDir, "optimization_criteria.json"), saved);
+      }
     }
 
     return saved;
@@ -3879,12 +4034,12 @@ export class BuilderSuiteManager {
     return normalizeCloudBaselines(readJson(scopedFile, null));
   }
 
-  optSaveCloudBaselines(input = {}, projectScope = null) {
+  optSaveCloudBaselines(input = {}, projectScope = null, { reset = false, mirrorToCampaign = true } = {}) {
     const effScope = this._resolveEffectiveProjectScope(projectScope || input?.projectPath || null);
     if (!effScope) {
       throw new Error("Active project scope is required to save cloud baselines.");
     }
-    const prev = this.optReadCloudBaselines(effScope);
+    const prev = reset ? defaultCloudBaselines() : this.optReadCloudBaselines(effScope);
     const prevById = new Map(prev.providers.map((p) => [p.id, p]));
 
     let providers = prev.providers;
@@ -3923,7 +4078,7 @@ export class BuilderSuiteManager {
     const saved = {
       confirmed,
       confirmedAt: confirmed ? prev.confirmedAt || now : null,
-      checkedAt: input?.checkedAt || prev.checkedAt || now,
+      checkedAt: input?.checkedAt ?? (reset ? null : prev.checkedAt || now),
       baselineMode,
       providers,
       customMonthlyBudgetUsd,
@@ -3935,10 +4090,12 @@ export class BuilderSuiteManager {
     writeJsonAtomic(scopedFile, saved);
 
     // Mirror cleanly into active campaign directory if one exists and belongs to this exact project
-    const projState = this.readProjectState(effScope);
-    const campDir = this.optResolveCampaignDir("", effScope);
-    if (campDir && isDir(campDir) && this.optCampaignMatchesProject(campDir, projState)) {
-      writeJsonAtomic(path.join(campDir, "cloud_baselines.json"), saved);
+    if (mirrorToCampaign) {
+      const projState = this.readProjectState(effScope);
+      const campDir = this.optResolveCampaignDir("", effScope);
+      if (campDir && isDir(campDir) && this.optCampaignMatchesProject(campDir, projState)) {
+        writeJsonAtomic(path.join(campDir, "cloud_baselines.json"), saved);
+      }
     }
 
     return saved;
@@ -4208,10 +4365,31 @@ export class BuilderSuiteManager {
     return saved;
   }
 
+  isBenchmarkSetupComplete(bench) {
+    return isBenchmarkSetupComplete(bench);
+  }
+
+  _optResolveMatchingCampaignDir(effScope) {
+    const projState = this.readProjectState(effScope);
+    const campDir = this.optResolveCampaignDir("", effScope);
+    if (campDir && isDir(campDir) && this.optCampaignMatchesProject(campDir, projState)) {
+      return campDir;
+    }
+    return "";
+  }
+
   optDetectBenchmarks(projectScope = null) {
     const effScope = this._resolveEffectiveProjectScope(projectScope);
     if (!effScope) return defaultCustomBenchmark();
     const prev = this.optReadBenchmarkPlan(effScope);
+    const matchingCampDir = this._optResolveMatchingCampaignDir(effScope);
+    const campBench = matchingCampDir ? readJson(path.join(matchingCampDir, "custom_benchmark.json"), null) : null;
+    const campIsLocked = Boolean(
+      campBench && typeof campBench === "object" && String(campBench.status || "").trim().toLowerCase() === "locked"
+    );
+    if (prev.status === "locked" || campIsLocked) {
+      return prev.status === "locked" ? prev : normalizeCustomBenchmark(campBench);
+    }
     const projState = this.readProjectState(effScope);
     const folder = projState.localPath && isDir(projState.localPath)
       ? projState.localPath
@@ -4241,12 +4419,32 @@ export class BuilderSuiteManager {
     );
   }
 
-  optSaveBenchmarkPlan(input = {}, projectScope = null, { reset = false } = {}) {
+  optSaveBenchmarkPlan(
+    input = {},
+    projectScope = null,
+    { reset = false, mirrorToCampaign = true, allowUnlock = false, fromApproval = false } = {}
+  ) {
     const effScope = this._resolveEffectiveProjectScope(projectScope || input?.projectPath || null);
     if (!effScope) {
       throw new Error("Active project scope is required to save benchmark plan.");
     }
     const prev = reset ? defaultCustomBenchmark() : this.optReadBenchmarkPlan(effScope);
+    const matchingCampDir = this._optResolveMatchingCampaignDir(effScope);
+    const campBenchPath = matchingCampDir ? path.join(matchingCampDir, "custom_benchmark.json") : "";
+    const campBench = campBenchPath ? readJson(campBenchPath, null) : null;
+    const campIsLocked = Boolean(
+      campBench && typeof campBench === "object" && String(campBench.status || "").trim().toLowerCase() === "locked"
+    );
+    const prevIsLocked = prev.status === "locked";
+
+    // Anti-gaming guard: once locked (either in scoped state OR in campDir/custom_benchmark.json on disk),
+    // refuse ALL mutations via opt_save_benchmark_plan unless explicitly invoked with allowUnlock (UI revise/approve).
+    if (!reset && (prevIsLocked || campIsLocked) && !allowUnlock) {
+      throw new Error(
+        "BENCHMARK_ALREADY_LOCKED: Cannot modify a SHA-256 hash-locked benchmark plan via opt_save_benchmark_plan. Use Builder Suite's user-approved Modify / Revise action instead."
+      );
+    }
+
     const now = utcNow();
     const merged = normalizeCustomBenchmark({
       ...prev,
@@ -4261,7 +4459,7 @@ export class BuilderSuiteManager {
         ? input.proposedFiles
         : prev.proposedFiles,
       lockedFiles:
-        input?.lockedFiles && typeof input.lockedFiles === "object"
+        (reset || fromApproval) && input?.lockedFiles && typeof input.lockedFiles === "object"
           ? input.lockedFiles
           : prev.lockedFiles,
       calibration: input?.calibration !== undefined ? input.calibration : prev.calibration,
@@ -4277,18 +4475,45 @@ export class BuilderSuiteManager {
     if (merged.confirmed && (merged.mode === "build-custom" || merged.mode === "both") && merged.status === "idle") {
       merged.status = "designing";
     }
-    if (merged.confirmed && merged.mode === "existing" && merged.status === "idle") {
-      merged.status = "locked";
+    // Existing-benchmark mode never produces a SHA-256 hash lock over empty files:
+    // confirming mode="existing" sets status="ready", confirmed=true, lockedFiles={}.
+    if (
+      merged.mode === "existing" &&
+      (merged.confirmed || merged.status === "ready" || merged.status === "locked")
+    ) {
+      merged.status = "ready";
+      merged.confirmed = true;
+      merged.confirmedAt = merged.confirmedAt || now;
+      merged.lockedAt = null;
+      merged.lockedFiles = {};
+    }
+
+    // Anti-gaming guard: custom harnesses MUST be hash-locked via user-clicked optApproveCustomBenchmark
+    // and status="locked" MUST NEVER be persisted with empty lockedFiles.
+    const mergedLockedCount = Object.keys(merged.lockedFiles || {}).length;
+    if (!reset && !fromApproval && merged.status === "locked") {
+      throw new Error(
+        'Cannot set status="locked" via opt_save_benchmark_plan. Publish status="ready-for-approval" so the user can review and SHA-256 hash-lock it in Builder Suite.'
+      );
+    }
+    if (merged.status === "locked" && mergedLockedCount === 0) {
+      throw new Error(
+        'CUSTOM_BENCHMARK_EMPTY_LOCK: Cannot persist status="locked" with empty lockedFiles.'
+      );
     }
 
     const scopedFile = path.join(this.projectDirForScope(effScope), "custom-benchmark.json");
     writeJsonAtomic(scopedFile, merged);
 
     // Mirror to active campaign directory in dd_campaign.py schema if one belongs to this project
-    const projState = this.readProjectState(effScope);
-    const campDir = this.optResolveCampaignDir("", effScope);
-    if (campDir && isDir(campDir) && this.optCampaignMatchesProject(campDir, projState)) {
-      writeJsonAtomic(path.join(campDir, "custom_benchmark.json"), {
+    // Never overwrite a locked campDir/custom_benchmark.json without allowUnlock!
+    if (mirrorToCampaign && matchingCampDir) {
+      if (campIsLocked && !allowUnlock) {
+        throw new Error(
+          "BENCHMARK_ALREADY_LOCKED: Refusing to overwrite SHA-256 hash-locked campaign custom_benchmark.json without explicit unlock."
+        );
+      }
+      writeJsonAtomic(campBenchPath, {
         mode: merged.mode,
         detected_benchmarks: merged.detectedBenchmarks,
         selected_existing: merged.selectedExisting,
@@ -4331,35 +4556,120 @@ export class BuilderSuiteManager {
     }
     const prev = this.optReadBenchmarkPlan(effScope);
     const action = String(input?.action || "approve").trim().toLowerCase();
-    const userNotes = String(input?.userNotes || "").trim().slice(0, 600);
+    const userNotes = redactPotentialSecrets(input?.userNotes || "", 600);
     const now = utcNow();
+    const isCustomMode = prev.mode === "build-custom" || prev.mode === "both";
 
     if (action === "revise") {
       return this.optSaveBenchmarkPlan(
         {
           ...prev,
-          status: "designing",
-          confirmed: true,
+          status: isCustomMode ? "designing" : "draft",
+          confirmed: isCustomMode,
           lockedAt: null,
           lockedFiles: {},
           userNotes: userNotes || prev.userNotes,
         },
-        effScope
+        effScope,
+        { allowUnlock: true, fromApproval: true }
       );
     }
 
-    // Compute real SHA-256 hashes for any proposedFiles residing safely inside localPath
+    // Existing-benchmark mode confirms as status="ready" with lockedFiles={} (never status="locked")
+    if (!isCustomMode) {
+      return this.optSaveBenchmarkPlan(
+        {
+          ...prev,
+          status: "ready",
+          confirmed: true,
+          confirmedAt: prev.confirmedAt || now,
+          lockedAt: null,
+          lockedFiles: {},
+          userNotes: userNotes || prev.userNotes,
+        },
+        effScope,
+        { allowUnlock: true, fromApproval: true }
+      );
+    }
+
+    // Custom benchmark modes ("build-custom" / "both") strictly require:
+    // 1. Non-empty proposedFiles inside project root
+    // 2. Server-verified calibration with >= 4 numeric runs AND stable === true
+    // 3. Zero overlap between locked benchmark files and contract.json allowlist / target_files
+    if (!Array.isArray(prev.proposedFiles) || prev.proposedFiles.length === 0) {
+      throw new Error(
+        "Cannot approve & SHA-256 hash-lock custom benchmark: proposedFiles must list at least one benchmark script or fixture file."
+      );
+    }
+
+    const cal = prev.calibration;
+    if (!cal || !Array.isArray(cal.runs) || cal.runs.length < 4 || cal.count < 4) {
+      throw new Error(
+        `Cannot approve & SHA-256 hash-lock custom benchmark: calibration requires >= 4 untouched numeric runs (got ${cal?.runs?.length ?? 0}). Run calibration passes and publish via opt_save_benchmark_plan first.`
+      );
+    }
+    if (cal.stable !== true) {
+      throw new Error(
+        `Cannot approve & SHA-256 hash-lock custom benchmark: calibration is unstable (CV ${cal.cvPct ?? "n/a"}% exceeds ${cal.maxCvPct ?? MAX_BENCHMARK_CV_PCT}% threshold). Stabilize or revise the benchmark first.`
+      );
+    }
+
+    // Clear any stale prev.lockedFiles and compute fresh SHA-256 digests strictly inside localPath
     const projState = this.readProjectState(effScope);
     const rootDir = projState.localPath && isDir(projState.localPath) ? canonicalPath(projState.localPath) : "";
-    const lockedFiles = { ...(prev.lockedFiles || {}) };
-    if (rootDir && Array.isArray(prev.proposedFiles)) {
-      for (const rel of prev.proposedFiles) {
-        const normRel = String(rel || "").trim().replace(/\\/g, "/").replace(/^\.\/+/, "");
-        if (!normRel || normRel.includes("..")) continue;
-        const abs = path.resolve(rootDir, normRel);
-        if (isInsideRoot(abs, rootDir) && isFile(abs)) {
-          const digest = crypto.createHash("sha256").update(fs.readFileSync(abs)).digest("hex");
-          lockedFiles[normRel] = digest;
+    if (!rootDir) {
+      throw new Error(
+        "Cannot approve & SHA-256 hash-lock custom benchmark: active project has no local workspace directory on disk."
+      );
+    }
+    const lockedFiles = {};
+    const fileErrors = [];
+    for (const rel of prev.proposedFiles) {
+      const normRel = canonicalRelPath(rel);
+      if (!normRel || normRel === "." || normRel === ".." || normRel.startsWith("../") || path.isAbsolute(rel)) {
+        fileErrors.push(`Invalid or escaping benchmark file path: "${rel}"`);
+        continue;
+      }
+      const abs = path.resolve(rootDir, normRel);
+      const canonAbs = canonicalPath(abs);
+      if (!isInsideRoot(canonAbs, rootDir)) {
+        fileErrors.push(`Benchmark file "${rel}" escapes project root (or symlink escape).`);
+        continue;
+      }
+      if (!isFile(canonAbs)) {
+        fileErrors.push(`Benchmark file "${normRel}" does not exist on disk inside ${rootDir}.`);
+        continue;
+      }
+      const canonicalRel = path.relative(rootDir, canonAbs).replace(/\\/g, "/");
+      const digest = crypto.createHash("sha256").update(fs.readFileSync(canonAbs)).digest("hex");
+      lockedFiles[canonicalRel] = digest;
+    }
+
+    if (fileErrors.length > 0) {
+      throw new Error(`Cannot approve & SHA-256 hash-lock custom benchmark: ${fileErrors.join("; ")}`);
+    }
+    if (Object.keys(lockedFiles).length === 0) {
+      throw new Error(
+        "Cannot approve & SHA-256 hash-lock custom benchmark: no proposed benchmark file exists on disk inside the project folder to hash."
+      );
+    }
+
+    // Anti-gaming guard: check campDir/contract.json allowlist / target_files for overlap
+    const matchingCampDir = this._optResolveMatchingCampaignDir(effScope);
+    if (matchingCampDir) {
+      const contract = readJson(path.join(matchingCampDir, "contract.json"), null);
+      if (contract && typeof contract === "object") {
+        const editablePatterns = [
+          ...(Array.isArray(contract.allowlist) ? contract.allowlist : []),
+          ...(Array.isArray(contract.target_files) ? contract.target_files : []),
+        ].filter((p) => typeof p === "string" && p.trim());
+        if (editablePatterns.length > 0) {
+          const overlaps = findAllowlistBenchmarkOverlaps(Object.keys(lockedFiles), editablePatterns, rootDir);
+          if (overlaps.length > 0) {
+            throw new Error(
+              `ANTI_GAMING_ALLOWLIST_OVERLAP: Existing contract.json allowlist grants write access to custom benchmark file(s): ${overlaps.join(", ")}. Remove benchmark script/fixture paths from the editable allowlist before locking.`
+            );
+          }
         }
       }
     }
@@ -4367,13 +4677,15 @@ export class BuilderSuiteManager {
     return this.optSaveBenchmarkPlan(
       {
         ...prev,
+        proposedFiles: Object.keys(lockedFiles).sort(),
         status: "locked",
         confirmed: true,
         lockedAt: now,
         lockedFiles,
         userNotes: userNotes || prev.userNotes,
       },
-      effScope
+      effScope,
+      { allowUnlock: true, fromApproval: true }
     );
   }
 
@@ -6038,7 +6350,36 @@ export class BuilderSuiteManager {
     };
   }
 
-  secSaveConfig(input = {}, projectScope = null) {
+  secSaveConfig(input = {}, projectScope = null, { reset = false } = {}) {
+    if (reset) {
+      const effScope = this._resolveEffectiveProjectScope(projectScope);
+      if (!effScope) return defaultSecurityAuditConfig();
+      const dir = this.secAuditDirFor(effScope);
+      const cfgPath = path.join(dir, "config.json");
+      const projState = this.readProjectState(effScope);
+      const clean = {
+        ...defaultSecurityAuditConfig(),
+        ...(input && typeof input === "object"
+          ? {
+              scope: VALID_SEC_AUDIT_SCOPES.has(input.scope) ? input.scope : "repo-only",
+              allowLocalDev: Boolean(input.allowLocalDev),
+              runExternalTools: Boolean(input.runExternalTools),
+              skipTls: Boolean(input.skipTls),
+              skipDns: Boolean(input.skipDns),
+              useBaseline: input.useBaseline !== undefined ? Boolean(input.useBaseline) : true,
+              confirmed: Boolean(input.confirmed),
+            }
+          : {}),
+        liveUrl: "",
+        extraUrls: [],
+        updatedAt: utcNow(),
+      };
+      if (isFile(cfgPath) || projState.platform === "web") {
+        writeJsonAtomic(cfgPath, clean);
+      }
+      return clean;
+    }
+
     const { effScope, dir } = this._secRequireWebProject(projectScope);
     const prev = this.secReadConfig(effScope);
 
@@ -6275,7 +6616,24 @@ export class BuilderSuiteManager {
     }
 
     const mergedFindings = sortSecurityFindings(Array.from(byFp.values()));
-    const scores = recomputeSecurityAuditScores(mergedFindings);
+    const scanErrors = Array.isArray(rawReport?.scan_errors)
+      ? rawReport.scan_errors.map((e) => (typeof e === "string" ? redactSecurityEvidence(e, 400) : String(e)))
+      : [];
+    const primaryTargetFailed = Boolean(
+      (rawReport?.target_repo && rawReport?.repo_scanned === false) ||
+      (rawReport?.target_url && rawReport?.url_scanned === false) ||
+      scanErrors.length > 0
+    );
+    const scanIncomplete = Boolean(
+      rawReport?.scan_incomplete || rawReport?.overall_grade === "INCOMPLETE" || primaryTargetFailed
+    );
+    const repoScanned = Boolean(rawReport?.repo_scanned);
+    const urlScanned = Boolean(rawReport?.url_scanned);
+    const scores = recomputeSecurityAuditScores(mergedFindings, {
+      scanIncomplete,
+      repoScanned,
+      urlScanned,
+    });
     const baselineDiff = this._secBuildBaselineDiff(
       mergedFindings,
       scores.overall_score,
@@ -6295,6 +6653,10 @@ export class BuilderSuiteManager {
       passive_requests_made: Number.isFinite(Number(rawReport?.passive_requests_made))
         ? Number(rawReport.passive_requests_made)
         : 0,
+      repo_scanned: repoScanned,
+      url_scanned: urlScanned,
+      scan_incomplete: scanIncomplete,
+      scan_errors: scanErrors,
       overall_score: scores.overall_score,
       overall_grade: scores.overall_grade,
       domain_scores: scores.domain_scores,
@@ -6420,15 +6782,37 @@ export class BuilderSuiteManager {
       allowLocalDev: effAllowLocalDev,
       outDir: dir,
       baselinePath,
-      saveBaseline: Boolean(opts.saveBaseline),
+      saveBaseline: false,
       runExternalTools: effRunExternal,
       skipTls: effSkipTls,
       skipDns: effSkipDns,
       timeoutSec: opts.timeoutSec,
     });
 
+    let baselineSkippedWarning = "";
     if (opts.saveBaseline) {
-      this.secSaveBaseline(effScope);
+      const postRunState = this.secReadState(effScope);
+      const rep = postRunState.report;
+      const isIncomplete = Boolean(
+        !rep ||
+        rep.scan_incomplete === true ||
+        String(rep.overall_grade || "").trim().toUpperCase() === "INCOMPLETE"
+      );
+      if (isIncomplete) {
+        baselineSkippedWarning =
+          "Baseline was not saved because the security audit is INCOMPLETE — resolve target access/errors and re-run first.";
+        const reportJsonPath = path.join(dir, "latest-report.json");
+        const rawReport = readJson(reportJsonPath, null);
+        if (rawReport && typeof rawReport === "object") {
+          const prevWarnings = Array.isArray(rawReport.warnings) ? rawReport.warnings : [];
+          if (!prevWarnings.includes(baselineSkippedWarning)) {
+            rawReport.warnings = [...prevWarnings, baselineSkippedWarning];
+            writeJsonAtomic(reportJsonPath, rawReport);
+          }
+        }
+      } else {
+        this.secSaveBaseline(effScope);
+      }
     }
 
     const curAct = this.readActivity(effScope);
@@ -6437,6 +6821,12 @@ export class BuilderSuiteManager {
     }
 
     const state = this.secReadState(effScope);
+    if (baselineSkippedWarning && state.report) {
+      const prevWarnings = Array.isArray(state.report.warnings) ? state.report.warnings : [];
+      if (!prevWarnings.includes(baselineSkippedWarning)) {
+        state.report.warnings = [...prevWarnings, baselineSkippedWarning];
+      }
+    }
     const openCriticalHigh = state.report
       ? (state.report.summary_counts?.CRITICAL || 0) + (state.report.summary_counts?.HIGH || 0)
       : 0;
@@ -6579,6 +6969,14 @@ export class BuilderSuiteManager {
     const currentState = this.secReadState(effScope);
     if (!currentState.hasReport || !currentState.report) {
       throw new Error("No Security Audit report exists for this project yet. Run sec_run_audit before saving a baseline.");
+    }
+    if (
+      currentState.report.scan_incomplete === true ||
+      String(currentState.report.overall_grade || "").trim().toUpperCase() === "INCOMPLETE"
+    ) {
+      throw new Error(
+        "Cannot save an INCOMPLETE security audit as baseline — resolve target access/errors and re-run first."
+      );
     }
     const baselinePath = path.join(dir, "baseline.json");
     const snapshot = {
@@ -7217,7 +7615,8 @@ export class BuilderSuiteManager {
           "benchmarks/kestrel-custom-scrub.bench.mjs": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
         },
       },
-      demoRootCanon
+      demoRootCanon,
+      { reset: true, fromApproval: true, allowUnlock: true }
     );
     this.optSaveCriteria(
       {
@@ -7461,7 +7860,10 @@ export class BuilderSuiteManager {
       }
       this.saveWorkflowState(defaultWorkflowState(), effScope);
       this.fbSaveRefinement(defaultFbRefinement(""), effScope, { reset: true });
-      this.optSaveBenchmarkPlan(defaultCustomBenchmark(), effScope, { reset: true });
+      this.optSaveCriteria(defaultOptimizationCriteria(), effScope, { reset: true, mirrorToCampaign: false });
+      this.optSaveCloudBaselines(defaultCloudBaselines(), effScope, { reset: true, mirrorToCampaign: false });
+      this.optSaveBenchmarkPlan(defaultCustomBenchmark(), effScope, { reset: true, mirrorToCampaign: false });
+      this.secSaveConfig(defaultSecurityAuditConfig(), effScope, { reset: true });
       this.clearActivity(effScope);
       this.clearAgentNote(effScope);
     } else {

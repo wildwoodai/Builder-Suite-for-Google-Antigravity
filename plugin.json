@@ -6,7 +6,6 @@
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "Open Builder Suite, detect my project and platform, and let me choose Feature Builder, Optimizer, Error Checker, and Security Audit (Web Apps)",
-    "Run Feature Builder then Error Checker on just the feature area I'm updating in this project",
     "Run Builder Suite's 4. Security Audit (OWASP Top 10:2025, ASVS 5.0, access-point mapping, passive TLS/headers/DNS & phased hardening) on my web app",
     "Run the full Builder Suite pipeline (Feature Builder -> Optimizer -> Error Checker -> Security Audit) on my active workspace"
   ],

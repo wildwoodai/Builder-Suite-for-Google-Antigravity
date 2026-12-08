@@ -49,7 +49,7 @@ Check the confirmed `workflow.errorCheckerScope` and `workflow.errorCheckerMode`
 - **`entire-app` (Entire App):**
   - Execute full-app verification across all pillars applicable to this project type.
 - **Modes:** `loop` (Full QA + Guarded Fix Loop), `check` (Check-only sweep, zero edits), `baseline` (Map & lock Round 0 baseline for owner approval).
-- **Explicit Max Fix Rounds Cap (`workflow.errorCheckerMaxRounds`):** In `loop` mode, strictly honor `workflow.errorCheckerMaxRounds` (default `3`, range `1–10`). If unresolved issues remain after reaching the cap, stop cleanly, report exact remaining root causes and ledger evidence, and ask the user before continuing.
+- **Explicit Max Fix Rounds Cap (`workflow.errorCheckerMaxRounds`):** In `loop` mode, strictly honor `workflow.errorCheckerMaxRounds` (default `3`, range `1–10`) across **all** fix-and-re-audit cycles combined (including `ec-checker` and `ec-state-auditor`). Never loop endlessly chasing static-parser or exotic-syntax edge cases: if the same bug class re-opens across `>= 2` consecutive audit rounds, pivot once to a fail-closed architectural boundary or stop cleanly (`NEEDS_YOU` / `OUT_OF_BUDGET`), report exact remaining root causes and ledger evidence, and ask the user before continuing.
 
 ---
 
@@ -88,7 +88,7 @@ WEB_SUITE="$HOME/.gemini/config/plugins/builder-suite/engines/error-checker/scri
    - Load [references/FIX-LOOP-AND-OSCILLATION.md](./references/FIX-LOOP-AND-OSCILLATION.md) and [references/SWARM-TOPOLOGY.md](./references/SWARM-TOPOLOGY.md).
    - **Round 1 (Single Targeted Fix per Disjoint Root Cause):** Record `fix-plan` & `record-f2p-proof`, produce isolated `.patch` files audited by Layer-2 `mqa security-scan` + Layer-A `mqa patch-audit` + fresh Layer-B `ec-patch-reviewer`, apply serially via `git apply` (reversing on any protected regression), verify via fresh blind `ec-checker`, and query `mqa loop-status` after each attempt.
    - **Round 2+ Stubborn Bug Parallel Worktree Tournament:** If a root cause survives Round 1 (fails blind `ec-checker` re-run or causes a regression), escalate in Round 2+ to **2–3 parallel `workspace: "share"` fixer workers** via `swarm(action="add", ...)` — always **omitting `model`** (`model: inherit`) and sharing `bs_get_context_map` — each exploring a distinct competing root-cause hypothesis and exporting a clean `.patch` before `swarm(action="kill")`. Invoke fresh non-forked **`ec-patch-reviewer`** in **Multi-Candidate Tournament Judging Mode** (locked issue record + candidate `.patch` files ONLY, ZERO fixer rationales) to disqualify hacks and pick ONE winning patch (or `REJECT_ALL`), then apply the winner serially via `git apply` and verify live with fresh blind `ec-checker`.
-   - **Cap Enforcement:** Stop cleanly when `workflow.errorCheckerMaxRounds` is reached and ask the user how to proceed on any remaining unresolved causes.
+   - **Cap & Convergence Enforcement:** Count every `ec-checker` and `ec-state-auditor` fix-and-re-audit cycle against `workflow.errorCheckerMaxRounds` (default `3`). If the same bug class re-opens in `>= 2` consecutive audit rounds (especially static regex/shell/lexer heuristics), stop patching individual permutations — pivot to a single fail-closed architectural boundary or stop cleanly (`NEEDS_YOU` / `OUT_OF_BUDGET`) and ask the user before running any additional rounds.
    - **Mandatory "Lock & Learn" Closure (After Every Verified Fix):** Once a fix passes blind `ec-checker`, run:
      ```bash
      node "$MQA" lock-and-learn --project "<dir>" --run "<roundDir>" --json

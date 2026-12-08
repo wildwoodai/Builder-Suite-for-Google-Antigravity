@@ -1504,7 +1504,7 @@ async function ensureEcMediaLoaded(causeId: string): Promise<void> {
 
 function toolNavBadge(
   id: "feature-builder" | "optimizer" | "error-checker" | "security-audit"
-): { text: string; cls: string } {
+): { text: string; cls: string; title?: string } {
   const p = uiState.payload;
   if (!p) return { text: "", cls: "" };
   const wf = p.workflow;
@@ -1533,6 +1533,12 @@ function toolNavBadge(
         (f) => f.status !== "fixed" && f.status !== "false-positive" && (f.severity === "CRITICAL" || f.severity === "HIGH")
       ).length;
       const g = rep.overall_grade || "—";
+      const isIncomplete = Boolean(
+        rep.scan_incomplete === true || String(g).trim().toUpperCase() === "INCOMPLETE"
+      );
+      if (isIncomplete) {
+        return { text: "INC", cls: "mf-nav-badge-warn", title: "Scan Incomplete" };
+      }
       const cls = openCritHigh > 0 ? "mf-nav-badge-warn" : g.startsWith("A") ? "mf-nav-badge-ok" : "";
       return { text: g, cls };
     }
@@ -1634,7 +1640,7 @@ function renderNavContent(isMobileDrawer = false): string {
           isWeb && secBadge
             ? `<button type="button" class="mf-nav-item" data-nav-screen="security-audit" data-active="${uiState.screen === "security-audit"}" data-muted="${Boolean(wf?.confirmed && !wf.tools.securityAudit && !p?.securityAudit?.hasReport)}">
                 <span class="mf-nav-item-left">${ICONS.security}<span>4. Security Audit</span></span>
-                <span class="mf-nav-badge ${secBadge.cls}">${esc(secBadge.text)}</span>
+                <span class="mf-nav-badge ${secBadge.cls}"${secBadge.title ? ` title="${esc(secBadge.title)}" aria-label="${esc(secBadge.title)}"` : ""}>${esc(secBadge.text)}</span>
               </button>`
             : ""
         }
@@ -1866,10 +1872,8 @@ function renderFloatingDock(guard: ActionGuardState): string {
       sentText = "Hash-Locked ✓";
       sendsPrompt = !fbRefineNext;
     } else if (status === "locked") {
-      statText = "Benchmark SHA-256 Hash-Locked · Read-Only ✓";
-      ctaId = "dock-opt-bench-continue";
-      ctaLabel = "Continue to Targets →";
-      ctaExtraAttrs = `data-opt-view="targets"`;
+      // State D card already displays the SHA-256 hash-locked badge & primary "Continue to Targets →" CTA;
+      // omit duplicate dock CTA so two identical blue buttons are never stacked.
     }
   } else if (uiState.screen === "optimizer" && p.optimizer?.has_campaign) {
     const opt = p.optimizer;
@@ -1886,6 +1890,7 @@ function renderFloatingDock(guard: ActionGuardState): string {
       !opt.fresh_assessment_running &&
       !opt.is_previous_assessment;
     const nextToolId = p.workflow.order[p.workflow.order.indexOf("optimizer") + 1] || null;
+    const nextToolLabel = nextToolId === "security-audit" ? "4. Security Audit" : "3. Error Checker";
     const t = computeOptTotals(opt, uiState.opt);
 
     if (baselinesRunning || optActivityActive) {
@@ -1895,9 +1900,9 @@ function renderFloatingDock(guard: ActionGuardState): string {
       (!uiState.opt.scopeDirtyForRerun || uiState.opt.view === "wins" || uiState.opt.view === "benchmarks")
     ) {
       if (nextToolId) {
-        statText = `${wins.length} Lossless Win${wins.length === 1 ? "" : "s"} Verified · Ready for 3. Error Checker`;
+        statText = `${wins.length} Lossless Win${wins.length === 1 ? "" : "s"} Verified · Ready for ${nextToolLabel}`;
         ctaId = "dock-opt-handoff";
-        ctaLabel = "Proceed to 3. Error Checker →";
+        ctaLabel = `Proceed to ${nextToolLabel} →`;
         actionKey = `handoff:${nextToolId}`;
         busyText = "Handing off…";
         sentText = "Sent to Thread";
@@ -1938,10 +1943,15 @@ function renderFloatingDock(guard: ActionGuardState): string {
       busyText = "Scanning…";
       sentText = "Scan Complete";
     } else if (sec?.hasReport && rep) {
+      const isIncomplete = Boolean(rep.scan_incomplete || String(rep.overall_grade || "").toUpperCase() === "INCOMPLETE");
       const openCritHigh = (rep.findings || []).filter(
         (f) => f.status !== "fixed" && f.status !== "false-positive" && (f.severity === "CRITICAL" || f.severity === "HIGH")
       ).length;
-      if (openCritHigh > 0 && uiState.canMessage) {
+      if (isIncomplete) {
+        statText = `Scan Incomplete (${rep.overall_score ?? 0}/100) · Target unverified`;
+        ctaId = "dock-sec-configure-scope";
+        ctaLabel = "Configure 1. Scope →";
+      } else if (openCritHigh > 0 && uiState.canMessage) {
         statText = `Grade ${rep.overall_grade} (${rep.overall_score}/100) · ${openCritHigh} Critical/High open`;
         ctaId = "dock-sec-fix-p0";
         ctaLabel = "Fix Critical/High in Thread →";
@@ -2121,7 +2131,12 @@ function renderJourneyStrip(): string {
     ...toolSteps,
   ];
 
-  const activeIdx = Math.max(0, allSteps.findIndex((s) => s.screen === uiState.screen));
+  const isNonWebSecScreen = uiState.screen === "security-audit" && !isWeb;
+  const foundIdx = allSteps.findIndex((s) => s.screen === uiState.screen);
+  const activeIdx = foundIdx >= 0 ? foundIdx : 0;
+  const journeyCounterHtml = isNonWebSecScreen
+    ? `<span class="mf-status-pill mf-pill-warning mf-journey-counter">Web Apps Only</span>`
+    : `<span class="mf-status-pill mf-pill-royal mf-journey-counter">Step ${activeIdx + 1} of ${allSteps.length}</span>`;
 
   return `
     <nav class="mf-journey-strip" aria-label="Builder Suite Workflow Progress">
@@ -2140,7 +2155,7 @@ function renderJourneyStrip(): string {
           })
           .join("")}
       </div>
-      <span class="mf-status-pill mf-pill-royal mf-journey-counter">Step ${activeIdx + 1} of ${allSteps.length}</span>
+      ${journeyCounterHtml}
     </nav>
   `;
 }
@@ -5420,6 +5435,13 @@ function bindEvents(): void {
 
           const nextStatus = isBuildingCustom ? "designing" : "locked";
           if (uiState.canServerTools) {
+            // If modifying a previously SHA-256 hash-locked benchmark via UI Edit, explicitly unlock via UI-only revise first
+            if (cb?.status === "locked") {
+              await callServer("opt_approve_custom_benchmark", {
+                action: "revise",
+                userNotes: "Modified benchmark plan from Builder Suite UI",
+              });
+            }
             const saved = await callServer("opt_save_benchmark_plan", {
               mode: effectiveMode,
               selectedExisting: validSelected,
@@ -6843,6 +6865,10 @@ function bindEvents(): void {
     );
   document.getElementById("btn-sec-save-baseline")?.addEventListener("click", handleSecSaveBaseline);
   document.getElementById("dock-sec-save-baseline")?.addEventListener("click", handleSecSaveBaseline);
+  document.getElementById("dock-sec-configure-scope")?.addEventListener("click", () => {
+    uiState.sec.view = "setup";
+    render();
+  });
 
   const sendSecFixGroup = (actionKey: string, mode: "crit-high" | "phase-0") =>
     runGuardedAction(

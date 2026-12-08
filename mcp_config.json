@@ -2,7 +2,6 @@
   "mcpServers": {
     "suite": {
       "command": "node",
-      "type": "stdio",
       "args": [
         "${PLUGIN_ROOT}/mcp-app/dist/server.mjs",
         "--plugin-root",

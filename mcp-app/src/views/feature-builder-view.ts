@@ -1472,7 +1472,15 @@ export function renderFeatureBuilderWorkspace(
       <div class="mf-card">
         <div class="mf-kpi-label">Verification Gates</div>
         <div class="mf-kpi-value">${ev.gatesPassed} / ${ev.totalGates}</div>
-        <div class="mf-kpi-sub">${ev.passed ? "All 6 gates passed ✓" : `${ev.blockers.length} remaining check(s)`}</div>
+        <div class="mf-kpi-sub">${(() => {
+          if (ev.passed) return `All ${ev.totalGates} gates passed ✓`;
+          const failedGates = Math.max(0, (ev.totalGates || 6) - (ev.gatesPassed || 0));
+          const blockerCount = Array.isArray(ev.blockers) ? ev.blockers.length : 0;
+          const gatePart = `${failedGates} gate${failedGates === 1 ? "" : "s"} remaining`;
+          return blockerCount > 0 && blockerCount !== failedGates
+            ? `${gatePart} · ${blockerCount} blocker${blockerCount === 1 ? "" : "s"}`
+            : gatePart;
+        })()}</div>
       </div>
       <div class="mf-card">
         <div class="mf-kpi-label">Files Touched</div>

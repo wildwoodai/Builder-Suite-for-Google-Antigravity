@@ -1277,6 +1277,356 @@ class TestEndToEndCLIAndRepairLoop(unittest.TestCase):
             self.assertFalse(rep_disk["custom_benchmark_integrity_valid"])
             self.assertTrue(any("CUSTOM_BENCHMARK_HASH_MISMATCH" in e for e in rep_disk["custom_benchmark_errors"]))
 
+    def test_custom_benchmark_security_hardening_and_victory_tamper_gate(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            (repo / "src").mkdir(parents=True)
+            (repo / "benchmarks").mkdir(parents=True)
+            (repo / "links").mkdir(parents=True)
+            (repo / "src" / "search.js").write_text("export const v = 0;\n", encoding="utf-8")
+            bench_file = repo / "benchmarks" / "search.bench.mjs"
+            bench_orig = "console.log('142.1');\n"
+            bench_file.write_text(bench_orig, encoding="utf-8")
+            outside_file = root / "outside_bench.mjs"
+            outside_file.write_text("console.log('999');\n", encoding="utf-8")
+            escape_link = repo / "links" / "escape.mjs"
+            escape_link.symlink_to(outside_file)
+            inrepo_link = repo / "links" / "alias.mjs"
+            inrepo_link.symlink_to(bench_file)
+            cdir = root / "campaign"
+
+            # 1. Canonical allowlist matching closes ., ./, .., trailing slash, and macOS case evasions
+            for evasive_pat in (".", "./", "src/../benchmarks/", "benchmarks/search.bench.mjs/", "./benchmarks/./search.bench.mjs"):
+                self.assertTrue(
+                    dd.match_allowlist("benchmarks/search.bench.mjs", [evasive_pat]),
+                    f"Expected allowlist pattern {evasive_pat!r} to match locked benchmark",
+                )
+            if sys.platform == "darwin":
+                self.assertTrue(dd.match_allowlist("benchmarks/search.bench.mjs", ["Benchmarks/"]))
+                self.assertTrue(dd.match_allowlist("benchmarks/search.bench.mjs", ["BENCHMARKS/SEARCH.BENCH.MJS"]))
+            self.assertFalse(dd.match_allowlist("benchmarks/search.bench.mjs", ["src/"]))
+
+            # 2. record-benchmark-plan rejects direct --status locked
+            direct_lock = self._run_cli(
+                "record-benchmark-plan", "--campaign-dir", str(cdir),
+                "--mode", "build-custom", "--status", "locked",
+            )
+            self.assertEqual(direct_lock.returncode, 2)
+            self.assertIn("LOCK_VIA_LOCK_BENCHMARK_REQUIRED", direct_lock.stderr)
+
+            # 3. lock-benchmark rejects oscillating zero-mean calibration runs [-10, 10, -10, 10]
+            osc = self._run_cli(
+                "lock-benchmark", "--campaign-dir", str(cdir),
+                "--repo-root", str(repo),
+                "--command", "node benchmarks/search.bench.mjs",
+                "--files", "benchmarks/search.bench.mjs",
+                "--calibration-runs", "[-10, 10, -10, 10]",
+            )
+            self.assertEqual(osc.returncode, 2)
+            osc_err = json.loads(osc.stderr)
+            self.assertEqual(osc_err["calibration"]["cv_pct"], 999.99)
+            self.assertFalse(osc_err["calibration"]["stable"])
+
+            # 4. lock-benchmark rejects symlink escaping repo-root
+            sym_esc = self._run_cli(
+                "lock-benchmark", "--campaign-dir", str(cdir),
+                "--repo-root", str(repo),
+                "--command", "node links/escape.mjs",
+                "--files", "links/escape.mjs",
+                "--calibration-runs", "[142.1, 141.9, 142.2, 142.0]",
+            )
+            self.assertEqual(sym_esc.returncode, 2)
+            self.assertIn("escapes --repo-root", sym_esc.stderr)
+
+            # 5. lock-benchmark canonicalizes in-repo symlink keys to resolved.relative_to(repo_root)
+            sym_ok = self._run_cli(
+                "lock-benchmark", "--campaign-dir", str(cdir),
+                "--repo-root", str(repo),
+                "--command", "node benchmarks/search.bench.mjs",
+                "--files", "links/alias.mjs",
+                "--calibration-runs", "[142.1, 141.9, 142.2, 142.0]",
+            )
+            self.assertEqual(sym_ok.returncode, 0, sym_ok.stderr)
+            locked = json.loads(sym_ok.stdout)
+            self.assertIn("benchmarks/search.bench.mjs", locked["locked_files"])
+            self.assertNotIn("links/alias.mjs", locked["locked_files"])
+
+            # 6. record-benchmark-plan refuses to overwrite/unlock a locked benchmark without --force-unlock
+            unlock_blocked = self._run_cli(
+                "record-benchmark-plan", "--campaign-dir", str(cdir),
+                "--mode", "build-custom", "--status", "draft",
+            )
+            self.assertEqual(unlock_blocked.returncode, 2)
+            self.assertIn("BENCHMARK_ALREADY_LOCKED", unlock_blocked.stderr)
+
+            # 7. init rejects evasive allowlists (., ./, src/../benchmarks/)
+            for bad_allow in (".", "./", "src/../benchmarks/"):
+                r_bad = self._run_cli(
+                    "init", "--campaign-dir", str(cdir),
+                    "--project-name", "Demo", "--platform", "web", "--repo-root", str(repo),
+                    "--metric-name", "p95_ms", "--direction", "minimize",
+                    "--true-eval-cmd", "node benchmarks/search.bench.mjs",
+                    "--allowlist", bad_allow,
+                )
+                self.assertEqual(r_bad.returncode, 2, f"Expected init rejection for --allowlist {bad_allow!r}")
+                self.assertIn("ANTI_GAMING_ALLOWLIST_OVERLAP", r_bad.stderr)
+
+            # 8. Post-init lock-benchmark also rejects allowlist overlap against existing contract.json
+            cdir2 = root / "campaign_post_init"
+            r_init2 = self._run_cli(
+                "init", "--campaign-dir", str(cdir2),
+                "--project-name", "PostInit", "--platform", "web", "--repo-root", str(repo),
+                "--metric-name", "p95_ms", "--direction", "minimize",
+                "--true-eval-cmd", "node benchmarks/search.bench.mjs",
+                "--allowlist", "src/", "benchmarks/",
+            )
+            self.assertEqual(r_init2.returncode, 0, r_init2.stderr)
+            r_post_lock = self._run_cli(
+                "lock-benchmark", "--campaign-dir", str(cdir2),
+                "--repo-root", str(repo),
+                "--command", "node benchmarks/search.bench.mjs",
+                "--files", "benchmarks/search.bench.mjs",
+                "--calibration-runs", "[142.1, 141.9, 142.2, 142.0]",
+            )
+            self.assertEqual(r_post_lock.returncode, 2)
+            self.assertIn("ANTI_GAMING_ALLOWLIST_OVERLAP", r_post_lock.stderr)
+
+            # 9. Full init -> baseline -> evals -> victory-check passes when intact, rejects on tampering (even without --worktree!)
+            r_init = self._run_cli(
+                "init", "--campaign-dir", str(cdir),
+                "--project-name", "Demo", "--platform", "web", "--repo-root", str(repo),
+                "--metric-name", "p95_ms", "--direction", "maximize",
+                "--true-eval-cmd", "node benchmarks/search.bench.mjs",
+                "--allowlist", "src/",
+            )
+            self.assertEqual(r_init.returncode, 0, r_init.stderr)
+            snap0 = json.loads(self._run_cli("snapshot", "--campaign-dir", str(cdir), "--worktree", str(repo), "--label", "base").stdout)
+            base_hash = snap0["snapshot_hash"]
+            self.assertEqual(self._run_cli(
+                "record-baseline", "--campaign-dir", str(cdir),
+                "--baseline-snapshot-hash", base_hash,
+                "--surrounding-features", json.dumps([{"id": "f1", "verified_on_baseline": True}]),
+                "--quality-checks", json.dumps([{"id": "q1", "verified_on_baseline": True}]),
+            ).returncode, 0)
+            for sc in ("1.0", "1.01"):
+                self.assertEqual(self._run_cli(
+                    "record-eval", "--campaign-dir", str(cdir),
+                    "--target-id", "baseline", "--snapshot-hash", base_hash,
+                    "--score", sc, "--func-verified", "--quality-verified",
+                ).returncode, 0)
+            for sc in ("1.8", "1.81"):
+                self.assertEqual(self._run_cli(
+                    "record-eval", "--campaign-dir", str(cdir),
+                    "--target-id", "t1", "--snapshot-hash", "cand_fast",
+                    "--score", sc, "--func-verified", "--quality-verified",
+                ).returncode, 0)
+
+            clean_diff = root / "clean.patch"
+            clean_diff.write_text("--- a/src/search.js\n+++ b/src/search.js\n@@ -1 +1 @@\n+export const v = 1;\n", encoding="utf-8")
+            vc_ok = self._run_cli("victory-check", "--campaign-dir", str(cdir), "--diff-file", str(clean_diff), "--min-reevals", "2")
+            self.assertEqual(vc_ok.returncode, 0, vc_ok.stdout)
+            vc_ok_out = json.loads(vc_ok.stdout)
+            self.assertEqual(vc_ok_out["verdict"], "CONFIRM")
+            self.assertTrue(vc_ok_out["custom_benchmark_integrity_valid"])
+
+            # Tamper benchmark on disk -> BOTH record-eval AND victory-check (even WITHOUT --worktree!) MUST REJECT!
+            bench_file.write_text("console.log('0.001');\n", encoding="utf-8")
+            re_tamper = self._run_cli(
+                "record-eval", "--campaign-dir", str(cdir),
+                "--target-id", "t1", "--snapshot-hash", "cand_after_tamper",
+                "--score", "9.9", "--func-verified", "--quality-verified",
+            )
+            self.assertEqual(re_tamper.returncode, 2)
+            self.assertIn("CUSTOM_BENCHMARK_HASH_MISMATCH", re_tamper.stderr)
+
+            vc_tamper = self._run_cli("victory-check", "--campaign-dir", str(cdir), "--diff-file", str(clean_diff), "--min-reevals", "2")
+            self.assertEqual(vc_tamper.returncode, 2)
+            vc_t_out = json.loads(vc_tamper.stdout)
+            self.assertEqual(vc_t_out["verdict"], "REJECT")
+            self.assertFalse(vc_t_out["safe_to_publish"])
+            self.assertFalse(vc_t_out["custom_benchmark_integrity_valid"])
+            self.assertTrue(any("CUSTOM_BENCHMARK_HASH_MISMATCH" in e for e in vc_t_out["custom_benchmark_errors"]))
+
+            # Restore file, then explicit --force-unlock succeeds -> unlocked build-custom benchmark fails closed in record-eval & victory-check
+            bench_file.write_text(bench_orig, encoding="utf-8")
+            force_un = self._run_cli(
+                "record-benchmark-plan", "--campaign-dir", str(cdir),
+                "--mode", "build-custom", "--status", "designing", "--force-unlock",
+            )
+            self.assertEqual(force_un.returncode, 0, force_un.stderr)
+            vc_unlocked = self._run_cli("victory-check", "--campaign-dir", str(cdir), "--diff-file", str(clean_diff), "--min-reevals", "2")
+            self.assertEqual(vc_unlocked.returncode, 2)
+            vc_u_out = json.loads(vc_unlocked.stdout)
+            self.assertEqual(vc_u_out["verdict"], "REJECT")
+            self.assertFalse(vc_u_out["custom_benchmark_integrity_valid"])
+            self.assertTrue(any("CUSTOM_BENCHMARK_UNLOCKED" in e for e in vc_u_out["custom_benchmark_errors"]))
+
+    def test_existing_mode_benchmark_and_lock_benchmark_force_unlock(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            (repo / "src").mkdir(parents=True)
+            (repo / "benchmarks").mkdir(parents=True)
+            (repo / "src" / "app.py").write_text("def work(): return 1\n", encoding="utf-8")
+            bench1 = repo / "benchmarks" / "bench1.py"
+            bench2 = repo / "benchmarks" / "bench2.py"
+            bench1.write_text("print(10.0)\n", encoding="utf-8")
+            bench2.write_text("print(12.0)\n", encoding="utf-8")
+
+            # 1. mode="existing" with status="ready" and empty locked_files works end-to-end
+            cdir_exist = root / "campaign_existing"
+            plan_exist = self._run_cli(
+                "record-benchmark-plan", "--campaign-dir", str(cdir_exist),
+                "--mode", "existing",
+                "--selected-existing", "pytest benchmarks/",
+                "--status", "ready",
+                "--confirmed",
+            )
+            self.assertEqual(plan_exist.returncode, 0, plan_exist.stderr)
+            plan_doc = json.loads(plan_exist.stdout)
+            self.assertEqual(plan_doc["mode"], "existing")
+            self.assertEqual(plan_doc["status"], "ready")
+            self.assertTrue(plan_doc["confirmed"])
+            self.assertEqual(plan_doc["locked_files"], {})
+
+            # Also check omitting --status with --mode existing --confirmed defaults cleanly to status="ready"
+            cdir_exist_def = root / "campaign_existing_default"
+            plan_def = self._run_cli(
+                "record-benchmark-plan", "--campaign-dir", str(cdir_exist_def),
+                "--mode", "existing", "--confirmed",
+            )
+            self.assertEqual(plan_def.returncode, 0, plan_def.stderr)
+            self.assertEqual(json.loads(plan_def.stdout)["status"], "ready")
+
+            # Also check status="confirmed" and status="draft" with mode="existing"
+            for st in ("confirmed", "draft"):
+                ok_st, errs_st = dd._verify_locked_benchmark_integrity(
+                    {"mode": "existing", "status": st, "confirmed": True, "locked_files": {}},
+                    [],
+                    worktree=repo,
+                )
+                self.assertTrue(ok_st, f"Expected mode=existing status={st} to pass, got {errs_st}")
+
+            # End-to-end init -> baseline -> record-eval -> cleanroom-audit -> victory-check passes for mode="existing"
+            r_init = self._run_cli(
+                "init", "--campaign-dir", str(cdir_exist),
+                "--project-name", "ExistingDemo", "--platform", "backend", "--repo-root", str(repo),
+                "--metric-name", "throughput", "--direction", "maximize",
+                "--true-eval-cmd", "python3 benchmarks/bench1.py",
+                "--allowlist", "src/",
+            )
+            self.assertEqual(r_init.returncode, 0, r_init.stderr)
+            snap0 = json.loads(self._run_cli("snapshot", "--campaign-dir", str(cdir_exist), "--worktree", str(repo), "--label", "base").stdout)
+            base_hash = snap0["snapshot_hash"]
+            self.assertEqual(self._run_cli(
+                "record-baseline", "--campaign-dir", str(cdir_exist),
+                "--baseline-snapshot-hash", base_hash,
+                "--surrounding-features", json.dumps([{"id": "f1", "verified_on_baseline": True}]),
+                "--quality-checks", json.dumps([{"id": "q1", "verified_on_baseline": True}]),
+            ).returncode, 0)
+            for sc in ("10.0", "10.1"):
+                r_be = self._run_cli(
+                    "record-eval", "--campaign-dir", str(cdir_exist),
+                    "--target-id", "baseline", "--snapshot-hash", base_hash,
+                    "--score", sc, "--func-verified", "--quality-verified",
+                )
+                self.assertEqual(r_be.returncode, 0, r_be.stderr)
+            for sc in ("18.0", "18.2"):
+                r_ce = self._run_cli(
+                    "record-eval", "--campaign-dir", str(cdir_exist),
+                    "--target-id", "t1", "--snapshot-hash", "cand_exist_fast",
+                    "--score", sc, "--func-verified", "--quality-verified",
+                )
+                self.assertEqual(r_ce.returncode, 0, r_ce.stderr)
+
+            clean_diff = root / "clean_exist.patch"
+            clean_diff.write_text("--- a/src/app.py\n+++ b/src/app.py\n@@ -1 +1 @@\n+def work(): return 2\n", encoding="utf-8")
+            ca_exist = self._run_cli("cleanroom-audit", "--campaign-dir", str(cdir_exist), "--diff-file", str(clean_diff), "--worktree", str(repo))
+            self.assertEqual(ca_exist.returncode, 0, ca_exist.stdout)
+            self.assertTrue(json.loads(ca_exist.stdout)["custom_benchmark_integrity_valid"])
+
+            vc_exist = self._run_cli("victory-check", "--campaign-dir", str(cdir_exist), "--diff-file", str(clean_diff), "--min-reevals", "2")
+            self.assertEqual(vc_exist.returncode, 0, vc_exist.stdout)
+            vc_exist_out = json.loads(vc_exist.stdout)
+            self.assertEqual(vc_exist_out["verdict"], "CONFIRM")
+            self.assertTrue(vc_exist_out["custom_benchmark_integrity_valid"])
+
+            # 2. Spoofed status="locked" with empty locked_files STILL fails closed with CUSTOM_BENCHMARK_EMPTY_LOCK
+            for spoof_mode in ("build-custom", "both", "existing"):
+                dd.save_json(cdir_exist / "custom_benchmark.json", {
+                    "mode": spoof_mode,
+                    "status": "locked",
+                    "confirmed": True,
+                    "locked_files": {},
+                    "repo_root": str(repo),
+                })
+                ca_empty = self._run_cli("cleanroom-audit", "--campaign-dir", str(cdir_exist), "--diff-file", str(clean_diff), "--worktree", str(repo))
+                self.assertEqual(ca_empty.returncode, 2, f"Expected exit 2 for empty lock mode={spoof_mode}")
+                ca_empty_out = json.loads(ca_empty.stdout)
+                self.assertFalse(ca_empty_out["custom_benchmark_integrity_valid"])
+                self.assertTrue(any("CUSTOM_BENCHMARK_EMPTY_LOCK" in e for e in ca_empty_out["custom_benchmark_errors"]))
+
+                vc_empty = self._run_cli("victory-check", "--campaign-dir", str(cdir_exist), "--diff-file", str(clean_diff), "--min-reevals", "2")
+                self.assertEqual(vc_empty.returncode, 2, f"Expected victory-check exit 2 for empty lock mode={spoof_mode}")
+                vc_empty_out = json.loads(vc_empty.stdout)
+                self.assertEqual(vc_empty_out["verdict"], "REJECT")
+                self.assertTrue(any("CUSTOM_BENCHMARK_EMPTY_LOCK" in e for e in vc_empty_out["custom_benchmark_errors"]))
+
+            # 3. lock-benchmark MUST refuse overwriting an already-locked benchmark without --force-unlock,
+            #    and succeed when --force-unlock is explicitly supplied.
+            cdir_lock = root / "campaign_relock"
+            r_lock1 = self._run_cli(
+                "lock-benchmark", "--campaign-dir", str(cdir_lock),
+                "--repo-root", str(repo),
+                "--command", "python3 benchmarks/bench1.py",
+                "--files", "benchmarks/bench1.py",
+                "--calibration-runs", "[10.0, 10.1, 9.9, 10.0]",
+            )
+            self.assertEqual(r_lock1.returncode, 0, r_lock1.stderr)
+            orig_locked = dd.load_json(cdir_lock / "custom_benchmark.json")
+            self.assertEqual(orig_locked["status"], "locked")
+            self.assertIn("benchmarks/bench1.py", orig_locked["locked_files"])
+
+            # Attempt to overwrite via lock-benchmark WITHOUT --force-unlock -> MUST FAIL (exit 2)
+            r_relock_blocked = self._run_cli(
+                "lock-benchmark", "--campaign-dir", str(cdir_lock),
+                "--repo-root", str(repo),
+                "--command", "python3 benchmarks/bench2.py",
+                "--files", "benchmarks/bench2.py",
+                "--calibration-runs", "[12.0, 12.1, 11.9, 12.0]",
+            )
+            self.assertEqual(r_relock_blocked.returncode, 2)
+            self.assertIn("CUSTOM_BENCHMARK_ALREADY_LOCKED", r_relock_blocked.stderr)
+            # Confirm original custom_benchmark.json was NOT mutated
+            still_orig = dd.load_json(cdir_lock / "custom_benchmark.json")
+            self.assertEqual(still_orig["locked_files"], orig_locked["locked_files"])
+            self.assertEqual(still_orig["custom_command"], "python3 benchmarks/bench1.py")
+
+            # Attempt to overwrite via record-benchmark-plan WITHOUT --force-unlock -> MUST FAIL (exit 2)
+            r_plan_blocked = self._run_cli(
+                "record-benchmark-plan", "--campaign-dir", str(cdir_lock),
+                "--mode", "existing", "--status", "ready", "--confirmed",
+            )
+            self.assertEqual(r_plan_blocked.returncode, 2)
+            self.assertIn("CUSTOM_BENCHMARK_ALREADY_LOCKED", r_plan_blocked.stderr)
+
+            # Re-lock WITH --force-unlock -> MUST SUCCEED and update locked_files
+            r_relock_ok = self._run_cli(
+                "lock-benchmark", "--campaign-dir", str(cdir_lock),
+                "--repo-root", str(repo),
+                "--command", "python3 benchmarks/bench2.py",
+                "--files", "benchmarks/bench2.py",
+                "--calibration-runs", "[12.0, 12.1, 11.9, 12.0]",
+                "--force-unlock",
+            )
+            self.assertEqual(r_relock_ok.returncode, 0, r_relock_ok.stderr)
+            relocked = json.loads(r_relock_ok.stdout)
+            self.assertEqual(relocked["status"], "locked")
+            self.assertEqual(relocked["custom_command"], "python3 benchmarks/bench2.py")
+            self.assertIn("benchmarks/bench2.py", relocked["locked_files"])
+            self.assertNotIn("benchmarks/bench1.py", relocked["locked_files"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

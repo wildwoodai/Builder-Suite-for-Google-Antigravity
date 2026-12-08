@@ -873,7 +873,7 @@ export function recordCheck(
     const alignStatus = ledger.alignment?.status || 'unset';
     if (alignStatus !== 'clear' && alignStatus !== 'approved') {
       fail(
-        `Cannot mark requirement PASS before alignment is clear (Gate G3; current status: "${alignStatus}"). Call fb_set_alignment({ status: 'clear' }) first.`
+        `Cannot mark requirement PASS before alignment is clear (Gate G2; current status: "${alignStatus}"). Call fb_set_alignment({ status: 'clear' }) first.`
       );
     }
   }
@@ -1473,7 +1473,7 @@ async function runSelfTest() {
     addNote(ledgerPath, { id: 'REQ-01', note: 'Check flush-right alignment too', author: 'user' });
     assert(loadLedger(ledgerPath).requirements[0].notes.length === 1, 'must persist PM note');
 
-    // recordCheck(PASS) MUST fail while alignment is still unset or pending-user (Gate G3)
+    // recordCheck(PASS) MUST fail while alignment is still unset or pending-user (Gate G2)
     let passBeforeAlignBlocked = false;
     try {
       recordCheck(ledgerPath, {

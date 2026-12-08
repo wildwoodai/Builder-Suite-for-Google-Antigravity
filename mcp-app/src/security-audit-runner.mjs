@@ -565,7 +565,7 @@ export function validateExtraUrls(baseUrl, extraUrls, opts = {}) {
 
 /**
  * Locate the bundled `audit_website.py` script in `pluginRoot/engines/security-audit/`,
- * falling back to `~/.gemini/config/skills/website-security-auditor/scripts/audit_website.py`.
+ * falling back to `~/.gemini/config/skills/security-audit/scripts/audit_website.py`.
  */
 export function resolveAuditEngineScript(pluginRoot) {
   const candidates = [];
@@ -573,7 +573,7 @@ export function resolveAuditEngineScript(pluginRoot) {
     candidates.push(path.join(pluginRoot, "engines", "security-audit", "audit_website.py"));
   }
   candidates.push(
-    path.join(os.homedir(), ".gemini", "config", "skills", "website-security-auditor", "scripts", "audit_website.py")
+    path.join(os.homedir(), ".gemini", "config", "skills", "security-audit", "scripts", "audit_website.py")
   );
   for (const cand of candidates) {
     try {
@@ -587,11 +587,120 @@ export function resolveAuditEngineScript(pluginRoot) {
   return "";
 }
 
+const SENSITIVE_URL_PARAM_KEYS = new Set([
+  "api_key",
+  "apikey",
+  "token",
+  "access_token",
+  "refresh_token",
+  "id_token",
+  "auth_token",
+  "secret",
+  "password",
+  "passwd",
+  "pwd",
+  "key",
+  "auth",
+  "authorization",
+  "sig",
+  "signature",
+  "client_secret",
+  "private_key",
+  "session",
+  "session_id",
+  "sessionid",
+  "jwt",
+  "x-api-key",
+  "x_api_key",
+]);
+
+const SENSITIVE_URL_PARAM_SUFFIX_RE =
+  /(?:^|[_-])(?:api_?key|token|secret|password|passwd|pwd|private_?key|sig|signature|auth|session|jwt)$/i;
+
+function isSensitiveUrlParam(keyName) {
+  let decoded = String(keyName ?? "").replace(/\+/g, " ");
+  try {
+    decoded = decodeURIComponent(decoded);
+  } catch {
+    // preserve raw key if malformed percent-encoding
+  }
+  const norm = decoded.trim().toLowerCase();
+  if (!norm) return false;
+  return SENSITIVE_URL_PARAM_KEYS.has(norm) || SENSITIVE_URL_PARAM_SUFFIX_RE.test(norm);
+}
+
+function redactQueryParams(qs) {
+  if (!qs) return qs;
+  return String(qs)
+    .split("&")
+    .map((part) => {
+      const eqIdx = part.indexOf("=");
+      if (eqIdx === -1) return part;
+      const k = part.slice(0, eqIdx);
+      const v = part.slice(eqIdx + 1);
+      if (isSensitiveUrlParam(k) && v) {
+        return `${k}=[REDACTED]`;
+      }
+      return part;
+    })
+    .join("&");
+}
+
+function redactSingleUrl(raw) {
+  let working = String(raw ?? "");
+  // 1. Strip userinfo@ inside the URL authority (handles passwords containing '@', short passwords, and user-only authorities)
+  const m = working.match(/^((?:[A-Za-z][A-Za-z0-9+.-]*:)?\/\/)([^/?#\\]*)(.*)$/);
+  if (m) {
+    const prefix = m[1];
+    let authority = m[2];
+    const rest = m[3];
+    const lastAt = authority.lastIndexOf("@");
+    if (lastAt !== -1) {
+      const hostport = authority.slice(lastAt + 1);
+      authority = `[REDACTED]@${hostport}`;
+    }
+    working = `${prefix}${authority}${rest}`;
+  }
+
+  // 2. Split off fragment (#...) and query (?...) without altering host/path encoding
+  let frag = "";
+  const hashIdx = working.indexOf("#");
+  if (hashIdx !== -1) {
+    let rawFrag = working.slice(hashIdx + 1);
+    working = working.slice(0, hashIdx);
+    if (rawFrag.includes("=")) {
+      rawFrag = redactQueryParams(rawFrag);
+    }
+    frag = `#${rawFrag}`;
+  }
+
+  const qIdx = working.indexOf("?");
+  if (qIdx !== -1) {
+    const base = working.slice(0, qIdx);
+    const qs = working.slice(qIdx + 1);
+    working = `${base}?${redactQueryParams(qs)}`;
+  }
+
+  return `${working}${frag}`;
+}
+
+/**
+ * Strip embedded credentials (`user:pass@`, passwords containing `@`, or `user@`) from URL authorities
+ * and redact sensitive query/fragment parameter values, matching `models.py:redact_url` 1:1.
+ */
+export function redactUrl(url) {
+  if (typeof url !== "string" || !url) return url;
+  if (!/\s/.test(url)) {
+    return redactSingleUrl(url);
+  }
+  return url.replace(/(?:[A-Za-z][A-Za-z0-9+.-]*:\/\/[^\s'"`<>]+)/gi, (match) => redactSingleUrl(match));
+}
+
 /**
  * Redact potential secrets/tokens from evidence or finding notes so reports never leak live credentials.
  */
 export function redactSecurityEvidence(raw, maxLen = 400) {
-  let text = String(raw ?? "")
+  let text = redactUrl(String(raw ?? ""))
     .replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/gi, "[REDACTED_PRIVATE_KEY]")
     .replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/gi, "[REDACTED_PRIVATE_KEY]")
     .replace(/\b(Bearer\s+)(?!(?:token|auth|header|string|value|prefix)\b)[A-Za-z0-9._~+/-]{4,}=*/gi, "$1***REDACTED***")
@@ -618,10 +727,14 @@ export function redactSecurityEvidence(raw, maxLen = 400) {
       "$1***REDACTED***$3"
     )
     .replace(
-      /((?:^|[\s;,{(])(?:export\s+)?[A-Za-z0-9_]*(?:signing_?key|encryption_?key|webhook_?secret|client_?secret|auth_?token|private_?key|access_?token|api_?key|jwt_?secret|admin_?key|service_?role|password|passwd|secret|token|_key)\s*[:=]\s*)(?!['"])(?!\*{3}REDACTED\*{3})(?!(?:true|false|null|none|undefined|process\.env|os\.environ)\b)([^\s'"`,;}\])#]{6,})/gim,
+      /((?:^|[\s;,{(?&])(?:export\s+)?[A-Za-z0-9_]*(?:signing_?key|encryption_?key|webhook_?secret|client_?secret|auth_?token|private_?key|access_?token|api_?key|jwt_?secret|admin_?key|service_?role|password|passwd|secret|token|_key)\s*[:=]\s*)(?!['"])(?!\*{3}REDACTED\*{3}|\[REDACTED\])(?!(?:true|false|null|none|undefined|process\.env|os\.environ)\b)([^\s'"`,;}\])#&]{6,})/gim,
       "$1***REDACTED***"
     )
-    .replace(/(:\/\/[^:/\s]+:)([^@\s]{4,})(@)/g, "$1***REDACTED***$3")
+    .replace(
+      /([?&#](?:api_?key|token|access_?token|refresh_?token|id_?token|auth_?token|secret|password|passwd|pwd|key|auth|authorization|sig|signature|client_?secret|private_?key|session|session_?id|sessionid|jwt|x[-_]api[-_]key)\s*=\s*)(?!\*{3}REDACTED\*{3}|\[REDACTED\])([^&#\s'"`<>]+)/gi,
+      "$1[REDACTED]"
+    )
+    .replace(/(:\/\/)([^/\s?#]*)(@)/g, "$1[REDACTED]$3")
     .trim();
 
   if (text.length > maxLen) {
@@ -639,10 +752,11 @@ export function computeFindingFingerprint(ruleId, location, title) {
 }
 
 /**
- * Exact `models.py` severity-capped grade calculation.
+ * Apply severity-based numeric score caps so `overall_score` always aligns with `overall_grade`
+ * (`<= 54` on CRITICAL, `<= 69` on `>= 3` HIGH, `<= 79` on HIGH).
  */
-export function scoreToGrade(score, criticalCount = 0, highCount = 0) {
-  let capped = Number.isFinite(score) ? score : 0;
+export function applySeverityScoreCap(score, criticalCount = 0, highCount = 0) {
+  let capped = Number.isFinite(score) ? Math.max(0, Math.min(100, Math.round(score))) : 0;
   if (criticalCount > 0) {
     capped = Math.min(capped, 54);
   } else if (highCount >= 3) {
@@ -650,6 +764,17 @@ export function scoreToGrade(score, criticalCount = 0, highCount = 0) {
   } else if (highCount > 0) {
     capped = Math.min(capped, 79);
   }
+  return capped;
+}
+
+/**
+ * Exact `models.py` severity-capped grade calculation, returning `"INCOMPLETE"` when `scanIncomplete` is true.
+ */
+export function scoreToGrade(score, criticalCount = 0, highCount = 0, { scanIncomplete = false } = {}) {
+  if (scanIncomplete || score === null || !Number.isFinite(score)) {
+    return "INCOMPLETE";
+  }
+  const capped = applySeverityScoreCap(score, criticalCount, highCount);
 
   if (capped >= 95 && criticalCount === 0 && highCount === 0) return "A+";
   if (capped >= 90) return "A";
@@ -685,7 +810,10 @@ export function sortSecurityFindings(findings) {
  * across active findings (`status !== "false-positive" && status !== "fixed"`),
  * matching `models.py:compute_scores` verbatim.
  */
-export function recomputeSecurityAuditScores(findings) {
+export function recomputeSecurityAuditScores(
+  findings,
+  { scanIncomplete = false, repoScanned = null, urlScanned = null } = {}
+) {
   const active = (findings || []).filter(
     (f) => f && f.status !== "false-positive" && f.status !== "fixed"
   );
@@ -722,6 +850,24 @@ export function recomputeSecurityAuditScores(findings) {
     domain_scores[domain] = Math.max(0, Math.round(100 - Math.min(100, domPen)));
   }
 
+  if (scanIncomplete) {
+    // 1:1 parity with Python models.py:239-251:
+    // incomplete scans NEVER receive a passing score; zero all domain_scores when neither target scanned.
+    const neitherTargetScanned = !repoScanned && !urlScanned;
+    if (neitherTargetScanned) {
+      for (const domain of Object.keys(domain_scores)) {
+        domain_scores[domain] = 0;
+      }
+    }
+    return {
+      summary_counts,
+      domain_scores,
+      overall_score: 0,
+      overall_grade: "INCOMPLETE",
+      scan_incomplete: true,
+    };
+  }
+
   let totalPenalty = 0;
   const ruleOccurrences = {};
   for (const f of active) {
@@ -736,14 +882,18 @@ export function recomputeSecurityAuditScores(findings) {
     totalPenalty += base * confMult * repeatMult * 0.65;
   }
 
-  const overall_score = Math.max(0, Math.min(100, Math.round(100 - totalPenalty)));
-  const overall_grade = scoreToGrade(overall_score, summary_counts.CRITICAL, summary_counts.HIGH);
+  const rawScore = Math.max(0, Math.min(100, Math.round(100 - totalPenalty)));
+  const overall_score = applySeverityScoreCap(rawScore, summary_counts.CRITICAL, summary_counts.HIGH);
+  const overall_grade = scoreToGrade(overall_score, summary_counts.CRITICAL, summary_counts.HIGH, {
+    scanIncomplete: false,
+  });
 
   return {
     summary_counts,
     domain_scores,
     overall_score,
     overall_grade,
+    scan_incomplete: false,
   };
 }
 
@@ -769,7 +919,7 @@ export function runWebsiteSecurityAudit({
   const scriptPath = resolveAuditEngineScript(pluginRoot);
   if (!scriptPath) {
     throw new Error(
-      "Website Security Auditor engine (audit_website.py) was not found in pluginRoot/engines/security-audit or ~/.gemini/config/skills/website-security-auditor/scripts."
+      "Website Security Auditor engine (audit_website.py) was not found in pluginRoot/engines/security-audit or ~/.gemini/config/skills/security-audit/scripts."
     );
   }
 
@@ -909,6 +1059,51 @@ export function runWebsiteSecurityAudit({
       report.warnings = report.warnings.map((w) =>
         typeof w === "string" ? redactSecurityEvidence(w, 400) : w
       );
+    }
+    if (Array.isArray(report.scan_errors)) {
+      report.scan_errors = report.scan_errors.map((e) =>
+        typeof e === "string" ? redactSecurityEvidence(e, 400) : e
+      );
+    }
+    if (typeof report.target_url === "string" && report.target_url) {
+      report.target_url = redactUrl(report.target_url);
+    }
+    if (Array.isArray(report.extra_urls)) {
+      report.extra_urls = report.extra_urls.map((u) => (typeof u === "string" ? redactUrl(u) : u));
+    }
+    // Keep numeric overall_score aligned with severity caps and 1:1 models.py scan_incomplete semantics
+    const primaryTargetFailed = Boolean(
+      (report.target_repo && report.repo_scanned === false) ||
+      (report.target_url && report.url_scanned === false) ||
+      (Array.isArray(report.scan_errors) && report.scan_errors.length > 0)
+    );
+    const scanIncomplete = Boolean(
+      report.scan_incomplete || report.overall_grade === "INCOMPLETE" || primaryTargetFailed
+    );
+    const repoScanned = Boolean(report.repo_scanned);
+    const urlScanned = Boolean(report.url_scanned);
+    if (Array.isArray(report.findings)) {
+      const aligned = recomputeSecurityAuditScores(report.findings, {
+        scanIncomplete,
+        repoScanned,
+        urlScanned,
+      });
+      report.overall_score = aligned.overall_score;
+      report.overall_grade = aligned.overall_grade;
+      report.summary_counts = aligned.summary_counts;
+      report.domain_scores = aligned.domain_scores;
+      report.scan_incomplete = aligned.scan_incomplete;
+    } else if (scanIncomplete) {
+      report.overall_score = 0;
+      report.overall_grade = "INCOMPLETE";
+      report.scan_incomplete = true;
+      if (!repoScanned && !urlScanned) {
+        const zeroDomains = {};
+        for (const key of Object.keys(DOMAIN_LABELS)) {
+          zeroDomains[key] = 0;
+        }
+        report.domain_scores = zeroDomains;
+      }
     }
     const sanitizedJson = JSON.stringify(report, null, 2);
     fs.writeFileSync(tmpJsonPath, sanitizedJson, "utf8");

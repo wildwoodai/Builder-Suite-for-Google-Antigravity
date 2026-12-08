@@ -881,8 +881,48 @@ export function renderErrorCheckerWorkspace(
     `;
   }
 
+  const showSecHandoff =
+    !isRunningState &&
+    payload.project.platform === "web" &&
+    Array.isArray(wf.order) &&
+    wf.order.includes("security-audit");
+  const secScopeDesc =
+    wf.securityAuditScope === "repo-and-url"
+      ? "Codebase + Live URL"
+      : wf.securityAuditScope === "url-only"
+        ? "Passive Live URL Only"
+        : "Codebase Only";
+  const secHandoffBtn = showSecHandoff
+    ? guardedBtn("handoff:security-audit", guard, "Proceed to 4. Security Audit →", {
+        busyText: "Handing off…",
+        sentText: "Sent to Thread",
+        sendsPrompt: true,
+      })
+    : null;
+  const secHandoffBanner =
+    showSecHandoff && secHandoffBtn
+      ? `
+      <div class="mf-handoff-banner">
+        <div>
+          <strong style="font-size:13.5px;color:var(--mf-success);">${
+            ts.state === "completed_clean" || openRealIssues.length === 0
+              ? "QA Sign-Off Complete · Ready for 4. Security Audit"
+              : "Next Pipeline Stage · 4. Security Audit"
+          }</strong>
+          <div style="font-size:12px;color:var(--mf-ink-primary);margin-top:2px;">
+            Ready to hand off to <strong>4. Security Audit (${esc(secScopeDesc)})</strong> for strictly defensive OWASP Top 10:2025 &amp; ASVS 5.0 hardening.
+          </div>
+        </div>
+        <button type="button" class="mf-btn mf-btn-success ${secHandoffBtn.extraCls}" data-handoff-next="security-audit" ${secHandoffBtn.attrs}>
+          ${secHandoffBtn.html}
+        </button>
+      </div>
+    `
+      : "";
+
   return `
     ${heroHtml}
+    ${secHandoffBanner}
 
     <div class="mf-section-head">
       <div class="mf-pill-track" data-soft-refract="true" data-radius="9999" data-blur="16" data-disp="6">

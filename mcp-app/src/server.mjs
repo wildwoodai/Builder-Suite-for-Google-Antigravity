@@ -323,7 +323,7 @@ async function main() {
           .string()
           .optional()
           .describe(
-            "Optional inner tab/subview within the selected tool (Optimizer: criteria, cloud, targets, roi, tuning, benchmarks, wins; Feature Builder: refine, table, board, gates, verified; Error Checker: overview, checklist, matrix, ledger; Security Audit [Web Apps Only]: setup, findings, surface, posture, plan)."
+            "Optional inner tab/subview within the selected tool (Optimizer: criteria, cloud, benchmark-setup, targets, roi, tuning, benchmarks, wins; Feature Builder: refine, table, board, gates, verified; Error Checker: overview, checklist, matrix, ledger; Security Audit [Web Apps Only]: setup, findings, surface, posture, plan)."
           ),
         projectPath: z
           .string()
@@ -824,7 +824,7 @@ async function main() {
       inputSchema: {
         projectPath: z.string().optional().describe("Optional local project folder path or scope to reset."),
       },
-      _meta: { ui: { visibility: ["app", "model"] } },
+      _meta: { ui: { visibility: ["app"] } },
     },
     async ({ projectPath } = {}, extra) => {
       try {
@@ -833,6 +833,14 @@ async function main() {
         const payload = boundPayloadForTrajectory(
           manager.resetSession(projectScope, { attachedRoots })
         );
+        const bucket = sessionScopeBucket(extra, attachedRoots);
+        if (bucket && sessionProjectMap.has(bucket)) {
+          sessionProjectMap.delete(bucket);
+        }
+        const sk = extractSessionKey(extra);
+        if (sk && sessionProjectMap.has(sk)) {
+          sessionProjectMap.delete(sk);
+        }
         return {
           content: [
             {
@@ -1129,16 +1137,16 @@ async function main() {
     {
       title: "Feature Builder: Approve Refined Spec & Seed Tasks",
       description:
-        "Approves the compiled Refined Task Spec, initializes or reuses the project's Feature Builder contract, seeds REQ-01..REQ-N without duplicates, auto-clears Gate G3 Alignment so the user is never double-interviewed, and focuses the 2. Tasks PM table.",
+        "Approves the compiled Refined Task Spec, initializes or reuses the project's Feature Builder contract, seeds REQ-01..REQ-N without duplicates, auto-clears Gate G2 Alignment so the user is never double-interviewed, and focuses the 2. Tasks PM table.",
       inputSchema: {
-        userNotes: z.string().optional().describe("Optional final user notes to record on the approved spec and Gate G3 alignment."),
+        userNotes: z.string().optional().describe("Optional final user notes to record on the approved spec and Gate G2 alignment."),
         createNewContract: z
           .boolean()
           .optional()
           .describe("Set true to force creating a fresh contract even if one already exists in this project scope."),
         projectPath: z.string().optional().describe("Optional local project folder path or scope."),
       },
-      _meta: { ui: { visibility: ["app", "model"] } },
+      _meta: { ui: { visibility: ["app"] } },
     },
     async (args = {}, extra) => {
       try {
@@ -1157,7 +1165,7 @@ async function main() {
           content: [
             {
               type: "text",
-              text: `Approved Refined Task Spec, seeded ${seededRequirementsCount} requirement(s) into contract "${contractId}", and auto-cleared Gate G3 Alignment.`,
+              text: `Approved Refined Task Spec, seeded ${seededRequirementsCount} requirement(s) into contract "${contractId}", and auto-cleared Gate G2 Alignment.`,
             },
           ],
           structuredContent: payload,
@@ -1714,7 +1722,7 @@ async function main() {
         const benchState = manager.optReadBenchmarkPlan(projectScope);
         const wf = manager.readWorkflowState(projectScope);
         const needsCloud = Boolean(saved.goals.cost && !cloudState.confirmed);
-        const needsBench = Boolean(!needsCloud && !benchState.confirmed);
+        const needsBench = Boolean(!needsCloud && !manager.isBenchmarkSetupComplete(benchState));
         const fbNeedsRefine = Boolean(
           wf.confirmed &&
             wf.tools.featureBuilder &&
@@ -1856,7 +1864,7 @@ async function main() {
         const saved = manager.optSaveCloudBaselines(args, projectScope);
         const benchState = manager.optReadBenchmarkPlan(projectScope);
         const wf = manager.readWorkflowState(projectScope);
-        const needsBench = Boolean(saved.confirmed && !benchState.confirmed);
+        const needsBench = Boolean(saved.confirmed && !manager.isBenchmarkSetupComplete(benchState));
         const fbNeedsRefine = Boolean(
           wf.confirmed &&
             wf.tools.featureBuilder &&
@@ -1994,7 +2002,7 @@ async function main() {
         proposedCommand: z.string().optional(),
         proposedFiles: z.array(z.string()).optional(),
         saveLocation: z.enum(["repo-benchmarks", "campaign-only"]).optional(),
-        status: z.enum(["idle", "draft", "designing", "ready-for-approval", "locked"]).optional(),
+        status: z.enum(["idle", "draft", "designing", "ready-for-approval", "ready", "locked"]).optional(),
         calibration: z
           .object({
             count: z.number().optional(),
@@ -2019,9 +2027,7 @@ async function main() {
         const projectScope = resolveEffectiveScope(extra, args.projectPath || "", attachedRoots);
         const saved = manager.optSaveBenchmarkPlan(args, projectScope);
         const wf = manager.readWorkflowState(projectScope);
-        const stayOnBenchSetup =
-          !saved.confirmed ||
-          ((saved.mode === "build-custom" || saved.mode === "both") && saved.status !== "locked");
+        const stayOnBenchSetup = !manager.isBenchmarkSetupComplete(saved);
         const fbNeedsRefine = Boolean(
           wf.confirmed &&
             wf.tools.featureBuilder &&
@@ -2065,7 +2071,7 @@ async function main() {
         action: z.enum(["approve", "revise"]).optional(),
         userNotes: z.string().optional(),
       },
-      _meta: { ui: { visibility: ["model", "app"] } },
+      _meta: { ui: { visibility: ["app"] } },
     },
     async (args = {}, extra) => {
       try {
@@ -2079,7 +2085,9 @@ async function main() {
             !manager.fbResolveContract({ projectScope }) &&
             (manager.fbReadRefinement(projectScope).status || "idle") === "idle"
         );
-        const approved = saved.status === "locked";
+        const approved =
+          String(args?.action || "approve").trim().toLowerCase() !== "revise" &&
+          manager.isBenchmarkSetupComplete(saved);
         const goToRefine = Boolean(approved && fbNeedsRefine);
         const nextScreen = goToRefine ? "feature-builder" : "optimizer";
         const nextSubview = goToRefine ? "refine" : approved ? "targets" : "benchmark-setup";
@@ -2092,13 +2100,17 @@ async function main() {
           })
         );
         const lockedCount = Object.keys(saved.lockedFiles || {}).length;
+        const summaryText =
+          approved && saved.status === "locked"
+            ? `Approved & SHA-256 hash-locked custom benchmark "${saved.customName || "Custom Benchmark"}" (${lockedCount} file(s) locked read-only).`
+            : approved && saved.mode === "existing"
+              ? `Confirmed existing benchmark suite (${(saved.selectedExisting || []).length} benchmark(s) ready).`
+              : `Requested revision on custom benchmark (${saved.userNotes || "see user notes"}).`;
         return {
           content: [
             {
               type: "text",
-              text: approved
-                ? `Approved & SHA-256 hash-locked custom benchmark "${saved.customName || "Custom Benchmark"}" (${lockedCount} file(s) locked read-only).`
-                : `Requested revision on custom benchmark (${saved.userNotes || "see user notes"}).`,
+              text: summaryText,
             },
           ],
           structuredContent: payload,
