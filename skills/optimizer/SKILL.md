@@ -16,11 +16,12 @@ Runs RL-grounded, evaluation-bottlenecked optimization (**DuoDiscover**, arXiv:2
 > **Absolute Guarantees:**
 > 1. **Gemini 4 Neon Exclusively (`Model: "inherit"`):** Never downgrade or switch models across workers, evaluators, or critics.
 > 2. **Mandatory Optimization Goals & Cloud Baselines FIRST (Phase 00-Pre):** Before running Phase 00A/00B discovery or designing a single benchmark, the user MUST confirm their optimization criteria on the dedicated **`1. Goals`** screen (`opt_save_criteria`) — and, whenever **Lower Costs** is checked, complete **`2. Cloud`** (`opt_detect_cloud_providers` / `opt_save_cloud_baselines`) to establish a real or transparently modeled usage baseline. When multiple criteria conflict (especially Speed vs. Lower Cloud Bills), surface oppositional trade-offs honestly with side-by-side options.
-> 3. **Mandatory Deep Codebase Study + Very Deep External Research Before Targets (Phase 00A → 00B):** After goals (and any cloud baselines) are confirmed, thoroughly study the entire scoped codebase (Phase 00A) and run very deep external research (Phase 00B: `search_web`, official platform/framework/compiler docs, hardware/browser optimization guides, SOTA papers/benchmarks, release notes, and external provider caching/pricing docs) and persist the dossier via `dd_campaign.py record-research`. **`dd_campaign.py record-discovery` mechanically blocks until `research_dossier.json` is recorded and every candidate cites concrete researched mechanisms & sources!**
-> 4. **Zero Output-Quality Degradation (Lossless by Default):** Never degrade visual, audio, numerical, or eval quality without explicit user opt-in.
-> 5. **Zero Regressions:** Any candidate breaking unit tests, surrounding features ($I_{\text{func}}$), UI ($I_{\text{UI}}$), or quality ($I_{\text{qual}}$) is strictly disqualified.
-> 6. **Zero Autonomous `git commit`:** Use isolated worktrees + `dd_campaign.py snapshot` (SHA-256 + `.patch`).
-> 7. **Default Multi-Agent Execution (`/swarm` + `/teamwork`):** Unless `workflow.orchestrationMode === "single"`, **explicitly invoke native `/swarm` (`swarm` tool, omitting `model`) AND `/teamwork` (`invoke_subagent(TypeName="teamwork", Model="inherit", Prompt="[skip-interview] ...")`) by default**:
+> 3. **Existing Benchmarks & Hash-Locked Custom Benchmark Harness (Phase 00-Bench):** Right after `1. Goals` (and `2. Cloud` when Cost is checked), scan for existing benchmark suites (`opt_detect_benchmarks`) on the **`Benchmark`** tab (`subview: "benchmark-setup"`). If no existing suite fits — or the user selects `Build a Custom Benchmark Harness` / `Both` — build a deterministic harness, calibrate across `>= 4` untouched runs (`CV% <= 15%`), obtain 1-click user approval (`opt_approve_custom_benchmark`), and SHA-256 hash-lock it via `dd_campaign.py lock-benchmark` so `init` and `cleanroom-audit` mechanically prevent worker tampering.
+> 4. **Mandatory Deep Codebase Study + Very Deep External Research Before Targets (Phase 00A → 00B):** After goals, cloud baselines, and benchmark setup are confirmed, thoroughly study the entire scoped codebase (Phase 00A) and run very deep external research (Phase 00B: `search_web`, official platform/framework/compiler docs, hardware/browser optimization guides, SOTA papers/benchmarks, release notes, and external provider caching/pricing docs) and persist the dossier via `dd_campaign.py record-research`. **`dd_campaign.py record-discovery` mechanically blocks until `research_dossier.json` is recorded and every candidate cites concrete researched mechanisms & sources!**
+> 5. **Zero Output-Quality Degradation (Lossless by Default):** Never degrade visual, audio, numerical, or eval quality without explicit user opt-in.
+> 6. **Zero Regressions:** Any candidate breaking unit tests, surrounding features ($I_{\text{func}}$), UI ($I_{\text{UI}}$), or quality ($I_{\text{qual}}$) is strictly disqualified.
+> 7. **Zero Autonomous `git commit`:** Use isolated worktrees + `dd_campaign.py snapshot` (SHA-256 + `.patch`).
+> 8. **Default Multi-Agent Execution (`/swarm` + `/teamwork`):** Unless `workflow.orchestrationMode === "single"`, **explicitly invoke native `/swarm` (`swarm` tool, omitting `model`) AND `/teamwork` (`invoke_subagent(TypeName="teamwork", Model="inherit", Prompt="[skip-interview] ...")`) by default**:
 >    - **Phase 00A/00B (Codebase Study + Deep Research) & Stage 1 (Untouched Baselines):** Spawn a native `/swarm` (`swarm(action="title", ...)` + parallel read-only lens auditors/researchers/benchmarkers via `swarm(action="add", ..., workspace="inherit")` with `model` omitted) so all 3 lenses (`codebase`, `internal-resource`, `external-provider`) and external SOTA research finish in parallel while the coordinator streams `bs_update_progress`.
 >    - **Stage 3–4 (Autonomous DuoDiscover RL Optimization & Victory Audit):** Once the user confirms budget/goal on Stage 2, dispatch the full DuoDiscover campaign brief (`[skip-interview]` + frozen contract + campaign dir + confirmed Git branch) via `invoke_subagent(TypeName="teamwork", Model="inherit")` by default (when `orchestrationMode` is `swarm-teamwork` or `teamwork`), or run directly as a native `/swarm` worker fleet (`workspace: "share"` per target + isolated Clean-Room Evaluator) when `orchestrationMode === "swarm"` or if `teamwork` is unavailable.
 
@@ -68,6 +69,48 @@ python3 "$OPT_CLI" --help
      - Check Antigravity's connected plugin accounts (`list_plugin_accounts`) and official live-docs plugins — **`google-cloud-developer`** (Google Developer Knowledge MCP, `agy plugin install google-cloud-developer`), **`data-agent-kit-plugin`**, **`cloudflare`**, and **`stripe`** — so Phase 00B research can ground recommendations in live official provider documentation alongside `search_web`.
      - If a detected cloud provider is NOT signed in and the user asks to sign in, guide them cleanly through the official sign-in flow (`gcloud auth login`, `aws sso login`, `wrangler login`, `vercel login`, `supabase login`, or Plugins Manager OAuth) and re-check status via `opt_detect_cloud_providers`.
      - If the user chose `baselineMode === "estimates-only"`, proceed transparently using code call-count analysis + published provider pricing + any monthly spend estimates they entered on `2. Cloud`, clearly labeling every cost figure as a modeled estimate rather than invoice telemetry.
+0b. **Phase 00-Bench · Existing Benchmarks & Custom Benchmark Harness (`Benchmark` tab / `subview: "benchmark-setup"`):**
+   - Immediately after `1. Goals` (and `2. Cloud` when `Lower Costs` is checked), run **`opt_detect_benchmarks({ projectPath? })`** to scan the repository read-only for existing benchmark suites (`package.json` bench scripts, `benchmarks/`/`benches/`, `Cargo.toml` `[[bench]]`, `pytest-benchmark`/`asv`, `BenchmarkDotNet`, `XCTMetric`, etc.) and open `open_builder_suite({ screen: "optimizer", subview: "benchmark-setup" })`.
+   - The user chooses one of 3 modes via `opt_save_benchmark_plan`:
+     1. **`Use Existing Benchmark(s)` (`existing`)** — pick from detected benchmark commands/suites.
+     2. **`Build a Custom Benchmark Harness` (`build-custom`)** — let Optimizer craft a deterministic benchmark tailored to their goals & platform (with optional custom workflow, metric, unit, direction, workload, and `saveLocation`: `repo-benchmarks` under `benchmarks/` vs. `campaign-only` inside `$CAMPAIGN_DIR`).
+     3. **`Both` (`both`)** — combine selected existing benchmark(s) with a new custom hash-locked harness.
+   - Mirror the confirmed plan into the campaign directory once `$CAMPAIGN_DIR` exists via:
+     ```bash
+     python3 "$OPT_CLI" record-benchmark-plan --campaign-dir "$CAMPAIGN_DIR" \
+       --mode <existing|build-custom|both> [--detected-benchmarks @detected.json] \
+       [--selected-existing "<csv>"] [--custom-name "<str>"] [--custom-workflow "<str>"] \
+       [--custom-metric "<str>"] [--custom-unit "<str>"] [--custom-direction <minimize|maximize>] \
+       [--custom-workload "<str>"] [--save-location <repo-benchmarks|campaign-only>] \
+       --status <designing|locked> [--confirmed]
+     ```
+   - **Designing, Calibrating & Hash-Locking a Custom Benchmark (`mode` is `build-custom` or `both` and `status === "designing"`):**
+     1. Write a deterministic, realistic, repeatable benchmark script (plus synthetic or pinned fixture if needed) aligned with the confirmed `optimization_criteria` and target platform.
+     2. Calibrate the harness across **`>= 4` untouched baseline runs** and verify noise stability (**`CV% <= 15%`**; refine warmups/iterations or isolate variance before proposing).
+     3. Push the proposed harness and calibration statistics to the Side Pane via:
+        ```json
+        opt_save_benchmark_plan({
+          "status": "ready-for-approval",
+          "proposedCommand": "<exact repeatable command>",
+          "proposedFiles": ["benchmarks/bench_hotpath.mjs", "benchmarks/fixture.json"],
+          "calibration": { "count": 4, "runs": [r1, r2, r3, r4], "mean": ..., "median": ..., "stdev": ..., "cvPct": ..., "maxCvPct": 15.0, "stable": true }
+        })
+        ```
+        and **pause cleanly** for the user's 1-click **`Approve & SHA-256 Hash-Lock Benchmark →`** (`opt_approve_custom_benchmark({ action: "approve" })`) — or iterate cleanly if the user requests a revision (`opt_approve_custom_benchmark({ action: "revise", userNotes })`).
+     4. **Mirror the SHA-256 Lock into `dd_campaign.py` (`lock-benchmark`):** As soon as `$CAMPAIGN_DIR` exists (and ALWAYS before `dd_campaign.py init` / Stage 2 / Stage 3), run:
+        ```bash
+        python3 "$OPT_CLI" lock-benchmark \
+          --campaign-dir "$CAMPAIGN_DIR" --repo-root "<REPO>" \
+          --command "<proposedCommand>" --files "<csv-of-repo-relative-paths>" \
+          --calibration-runs "[r1,r2,r3,r4]" --max-cv-pct 15.0 \
+          --name "<customName>" --metric "<customMetric>" --unit "<customUnit>" \
+          --direction <minimize|maximize> --workload "<customWorkload>" \
+          --save-location <repo-benchmarks|campaign-only>
+        ```
+        `lock-benchmark` mechanically enforces `>= 4` finite untouched calibration runs, checks `CV% <= 15%`, computes SHA-256 digests strictly inside `--repo-root` (rejecting traversal/symlinks), and writes `custom_benchmark.json` (`status: "locked"`). Thereafter:
+        - `dd_campaign.py init` mechanically rejects (`exit 2`, `ANTI_GAMING_ALLOWLIST_OVERLAP`) any `--allowlist` overlapping locked benchmark files.
+        - `dd_campaign.py cleanroom-audit` mechanically rejects (`exit 2`, `CUSTOM_BENCHMARK_TAMPERING` / `CUSTOM_BENCHMARK_HASH_MISMATCH`) any candidate `.patch` or on-disk worktree modification touching locked benchmark files!
+   - **Post-Benchmark Routing:** Once Benchmark setup is confirmed (and `status === "locked"` when building a custom harness), if **1. Feature Builder** is also enabled with no active contract and `refinement.status === "idle"`, Builder Suite routes cleanly to **`1. Feature Builder → 1. Refine`** first; otherwise it proceeds to **Stage 1 (`Targets`)**.
 1. **Stage 1 (Phase 00A → 00B → 00C) — Shared Context Map, Full Codebase Study, Very Deep External Research & Evidence-Backed Discovery (NO Budget Committed Yet):**
    - Read [references/discovery-and-budgeting.md](./references/discovery-and-budgeting.md) and run `python3 "$OPT_CLI" schema record-research` / `schema record-discovery`.
    - **Shared Context Map (Before Phase 00A):** Call **`bs_get_context_map`** once and include the concise `<200`-line repo map path/summary in every parallel Phase 00A lens auditor brief (`codebase`, `internal-resource`, `external-provider`) so workers share one grounded map instead of re-scanning the repository.

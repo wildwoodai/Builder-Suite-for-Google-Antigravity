@@ -323,7 +323,7 @@ async function main() {
           .string()
           .optional()
           .describe(
-            "Optional inner tab/subview within the selected tool (Optimizer: criteria, cloud, targets, roi, tuning, benchmarks, wins; Feature Builder: board, table, gates, verified; Error Checker: overview, checklist, matrix, ledger; Security Audit [Web Apps Only]: setup, findings, surface, posture, plan)."
+            "Optional inner tab/subview within the selected tool (Optimizer: criteria, cloud, targets, roi, tuning, benchmarks, wins; Feature Builder: refine, table, board, gates, verified; Error Checker: overview, checklist, matrix, ledger; Security Audit [Web Apps Only]: setup, findings, surface, posture, plan)."
           ),
         projectPath: z
           .string()
@@ -554,8 +554,20 @@ async function main() {
         const attachedRoots = await listAttachedRoots(server);
         const projectScope = resolveEffectiveScope(extra, args.projectPath || "", attachedRoots);
         const wf = manager.confirmWorkflow({ ...args, projectPath: projectScope || args.projectPath });
+        const optCriteriaUnconfirmed = Boolean(wf.tools.optimizer && !manager.optReadCriteria(projectScope).confirmed);
+        const fbNeedsRefine = Boolean(
+          wf.tools.featureBuilder &&
+            !manager.fbResolveContract({ projectScope }) &&
+            (manager.fbReadRefinement(projectScope).status || "idle") === "idle"
+        );
+        const focusScreen = optCriteriaUnconfirmed ? "optimizer" : wf.order[0];
+        const focusSubview = optCriteriaUnconfirmed
+          ? "criteria"
+          : wf.order[0] === "feature-builder" && fbNeedsRefine
+            ? "refine"
+            : null;
         const payload = boundPayloadForTrajectory(
-          manager.buildUnifiedPayload({ attachedRoots, projectScope, focusScreen: wf.order[0] })
+          manager.buildUnifiedPayload({ attachedRoots, projectScope, focusScreen, focusSubview })
         );
         return {
           content: [{ type: "text", text: summarizeSuite(payload, "Confirmed Builder Suite workflow.") }],
@@ -842,6 +854,320 @@ async function main() {
   // ==========================================================================
   // 2. FEATURE BUILDER TOOLS (formerly Task Adherence PM — `fb_*`)
   // ==========================================================================
+  server.registerTool(
+    "fb_configure_refinement",
+    {
+      title: "Feature Builder: Configure In-UI Grill Me+ Task Refinement",
+      description:
+        "Starts, skips, finishes early, reopens, updates notes/brief, or overrides an auto-discovered codebase fact for the active project's Phase 0 In-UI Grill Me+ Task Refinement interview.",
+      inputSchema: {
+        action: z
+          .enum(["start", "skip", "finish-early", "reopen", "override-fact", "update-notes"])
+          .describe("Refinement lifecycle action to perform."),
+        mode: z
+          .enum(["quick", "deep"])
+          .optional()
+          .describe("Interview depth when starting/reopening: quick (3-5 key decisions) or deep (full design tree)."),
+        taskBrief: z.string().optional().describe("User's initial feature or task brief."),
+        userNotes: z.string().optional().describe("Optional persistent user notes or constraints."),
+        factId: z.string().optional().describe("ID of the codebase fact to override (required for override-fact)."),
+        overrideText: z.string().optional().describe("User correction text for the targeted codebase fact."),
+        resetHistory: z
+          .boolean()
+          .optional()
+          .describe("Optional flag on start to clear previous interview branches, facts, and Q&A history."),
+        projectPath: z.string().optional().describe("Optional local project folder path or scope."),
+      },
+      _meta: { ui: { visibility: ["app", "model"] } },
+    },
+    async (args, extra) => {
+      try {
+        const attachedRoots = await listAttachedRoots(server);
+        const projectScope = resolveEffectiveScope(extra, args?.projectPath || "", attachedRoots);
+        const refinement = manager.fbConfigureRefinement(args, projectScope);
+        const nextSubview = args.action === "skip" ? "table" : "refine";
+        const payload = boundPayloadForTrajectory(
+          manager.buildUnifiedPayload({
+            attachedRoots,
+            projectScope,
+            focusScreen: "feature-builder",
+            focusSubview: nextSubview,
+          })
+        );
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Configured Feature Builder task refinement (${args.action} -> status: ${refinement.status}, mode: ${refinement.mode}).`,
+            },
+          ],
+          structuredContent: payload,
+        };
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+
+  server.registerTool(
+    "fb_ask_refinement_question",
+    {
+      title: "Feature Builder: Ask In-UI Grill Me+ Refinement Question",
+      description:
+        "Pushes ONE structured Grill Me+ design-tree question with 2-6 clickable options (with recommended choice), plain-English whyItMatters, live branch progress, and auto-discovered codebaseFacts directly into the Builder Suite Side Pane.",
+      inputSchema: {
+        id: z.string().optional().describe("Optional question ID (defaults to Q-1, Q-2, ...)."),
+        branchId: z.string().optional().describe("Design-tree branch ID this question resolves."),
+        branchTitle: z.string().optional().describe("Plain-English title of the active design branch."),
+        question: z.string().min(1).describe("Single focused question to present in the Side Pane."),
+        whyItMatters: z
+          .string()
+          .optional()
+          .describe("Plain-English explanation citing real codebase trade-offs for why this decision matters."),
+        multiSelect: z.boolean().optional().describe("Set true to allow selecting multiple options (default false)."),
+        allowCustom: z
+          .boolean()
+          .optional()
+          .describe("Set false to hide custom freeform answer input (default true)."),
+        mode: z.enum(["quick", "deep"]).optional().describe("Optional interview mode indicator."),
+        options: z
+          .array(
+            z.object({
+              id: z.string().min(1).optional(),
+              label: z.string().min(1),
+              description: z.string().optional(),
+              recommended: z.boolean().optional(),
+            })
+          )
+          .min(2)
+          .max(6)
+          .describe("2-6 clickable choice cards for the user."),
+        branches: z
+          .array(
+            z.object({
+              id: z.string().min(1),
+              title: z.string().min(1),
+              status: z.enum(["pending", "active", "resolved", "skipped"]).optional(),
+              summary: z.string().optional(),
+            })
+          )
+          .optional()
+          .describe("Updated design-tree branches to render as live progress pills."),
+        codebaseFacts: z
+          .array(
+            z.object({
+              id: z.string().optional(),
+              fact: z.string().min(1),
+              source: z.string().optional(),
+            })
+          )
+          .optional()
+          .describe("Auto-discovered codebase facts with file:line citations (preserves any user overrides)."),
+        projectPath: z.string().optional().describe("Optional local project folder path or scope."),
+      },
+      _meta: { ui: { visibility: ["model"] } },
+    },
+    async (args, extra) => {
+      try {
+        const attachedRoots = await listAttachedRoots(server);
+        const projectScope = resolveEffectiveScope(extra, args?.projectPath || "", attachedRoots);
+        const refinement = manager.fbAskRefinementQuestion(args, projectScope);
+        const payload = boundPayloadForTrajectory(
+          manager.buildUnifiedPayload({
+            attachedRoots,
+            projectScope,
+            focusScreen: "feature-builder",
+            focusSubview: "refine",
+          })
+        );
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Posted refinement question ${refinement.pendingQuestion?.id || ""} into Builder Suite UI ("${refinement.pendingQuestion?.question || ""}"). Pause and wait for the user's selection in the Side Pane.`,
+            },
+          ],
+          structuredContent: payload,
+        };
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+
+  server.registerTool(
+    "fb_answer_refinement",
+    {
+      title: "Feature Builder: Submit Answer to Pending Refinement Question",
+      description:
+        "Records the user's selected option(s) and/or custom answer for the active Grill Me+ refinement question, appends it to history, and sets awaitingAgent=true for the next branch or spec compilation.",
+      inputSchema: {
+        questionId: z.string().optional().describe("ID of the pending question being answered."),
+        selectedOptionIds: z.array(z.string()).optional().describe("Selected option ID(s) from the question card."),
+        selectedOptionId: z.string().optional().describe("Optional single selected option ID alias."),
+        customAnswer: z.string().optional().describe("Optional custom answer, nuance, or constraint typed by the user."),
+        resolveBranch: z
+          .boolean()
+          .optional()
+          .describe("Set true only when this answer finishes the matching design branch."),
+        projectPath: z.string().optional().describe("Optional local project folder path or scope."),
+      },
+      _meta: { ui: { visibility: ["app", "model"] } },
+    },
+    async (args, extra) => {
+      try {
+        const attachedRoots = await listAttachedRoots(server);
+        const projectScope = resolveEffectiveScope(extra, args?.projectPath || "", attachedRoots);
+        const { answeredEntry } = manager.fbAnswerRefinement(args, projectScope);
+        const payload = boundPayloadForTrajectory(
+          manager.buildUnifiedPayload({
+            attachedRoots,
+            projectScope,
+            focusScreen: "feature-builder",
+            focusSubview: "refine",
+          })
+        );
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Recorded answer for ${answeredEntry.id}: ${answeredEntry.answerSummary}`,
+            },
+          ],
+          structuredContent: payload,
+        };
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+
+  server.registerTool(
+    "fb_finalize_refinement",
+    {
+      title: "Feature Builder: Compile Final Refined Task Spec",
+      description:
+        "Compiles all locked Grill Me+ decisions, edge cases, explicit non-goals, protected areas (for Gates G5-G6), and proposed atomic requirements into a reviewable Refined Task Spec ready for 1-click user approval.",
+      inputSchema: {
+        title: z.string().optional().describe("Short task contract title for the Refined Task Spec."),
+        goal: z.string().min(1).describe("Concise plain-English goal statement synthesizing the task."),
+        decisions: z.array(z.string()).optional().describe("Locked architectural, UX, and behavioral decisions."),
+        edgeCases: z.array(z.string()).optional().describe("Edge cases and error-handling rules to cover."),
+        nonGoals: z.array(z.string()).optional().describe("Explicit out-of-scope items (Non-Goals)."),
+        protectedAreas: z
+          .array(z.string())
+          .optional()
+          .describe("Existing UI or feature areas that must NOT break (feeds Gates G5-G6)."),
+        proposedRequirements: z
+          .array(
+            z.object({
+              title: z.string().min(1),
+              criteria: z.string().min(1),
+              verify: z.string().min(1),
+              priority: z.enum(["critical", "high", "medium", "low"]).optional(),
+              category: z.string().optional(),
+              touchedFiles: z.array(z.string()).optional(),
+            })
+          )
+          .min(1)
+          .describe("Atomic proposed requirements that will seed REQ-01..REQ-N upon user approval."),
+        branches: z
+          .array(
+            z.object({
+              id: z.string().min(1),
+              title: z.string().min(1),
+              status: z.enum(["pending", "active", "resolved", "skipped"]).optional(),
+              summary: z.string().optional(),
+            })
+          )
+          .optional()
+          .describe("Optional final branch summary updates."),
+        codebaseFacts: z
+          .array(
+            z.object({
+              id: z.string().optional(),
+              fact: z.string().min(1),
+              source: z.string().optional(),
+            })
+          )
+          .optional()
+          .describe("Optional final auto-discovered codebase facts."),
+        projectPath: z.string().optional().describe("Optional local project folder path or scope."),
+      },
+      _meta: { ui: { visibility: ["model"] } },
+    },
+    async (args, extra) => {
+      try {
+        const attachedRoots = await listAttachedRoots(server);
+        const projectScope = resolveEffectiveScope(extra, args?.projectPath || "", attachedRoots);
+        const refinement = manager.fbFinalizeRefinement(args, projectScope);
+        const payload = boundPayloadForTrajectory(
+          manager.buildUnifiedPayload({
+            attachedRoots,
+            projectScope,
+            focusScreen: "feature-builder",
+            focusSubview: "refine",
+          })
+        );
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Compiled Refined Task Spec "${refinement.spec?.title || ""}" with ${refinement.spec?.proposedRequirements?.length || 0} proposed requirement(s). Ready for 1-click user approval in Builder Suite UI.`,
+            },
+          ],
+          structuredContent: payload,
+        };
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+
+  server.registerTool(
+    "fb_approve_refinement",
+    {
+      title: "Feature Builder: Approve Refined Spec & Seed Tasks",
+      description:
+        "Approves the compiled Refined Task Spec, initializes or reuses the project's Feature Builder contract, seeds REQ-01..REQ-N without duplicates, auto-clears Gate G3 Alignment so the user is never double-interviewed, and focuses the 2. Tasks PM table.",
+      inputSchema: {
+        userNotes: z.string().optional().describe("Optional final user notes to record on the approved spec and Gate G3 alignment."),
+        createNewContract: z
+          .boolean()
+          .optional()
+          .describe("Set true to force creating a fresh contract even if one already exists in this project scope."),
+        projectPath: z.string().optional().describe("Optional local project folder path or scope."),
+      },
+      _meta: { ui: { visibility: ["app", "model"] } },
+    },
+    async (args = {}, extra) => {
+      try {
+        const attachedRoots = await listAttachedRoots(server);
+        const projectScope = resolveEffectiveScope(extra, args?.projectPath || "", attachedRoots);
+        const { seededRequirementsCount, contractId } = manager.fbApproveRefinement(args, projectScope);
+        const payload = boundPayloadForTrajectory(
+          manager.buildUnifiedPayload({
+            attachedRoots,
+            projectScope,
+            focusScreen: "feature-builder",
+            focusSubview: "table",
+          })
+        );
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Approved Refined Task Spec, seeded ${seededRequirementsCount} requirement(s) into contract "${contractId}", and auto-cleared Gate G3 Alignment.`,
+            },
+          ],
+          structuredContent: payload,
+        };
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+
   server.registerTool(
     "fb_init_contract",
     {
@@ -1385,16 +1711,32 @@ async function main() {
         const projectScope = resolveEffectiveScope(extra, args.projectPath || "", attachedRoots);
         const saved = manager.optSaveCriteria(args, projectScope);
         const cloudState = manager.optReadCloudBaselines(projectScope);
-        const nextSubview = !saved.confirmed
-          ? "criteria"
-          : saved.goals.cost && !cloudState.confirmed
-            ? "cloud"
-            : "targets";
+        const benchState = manager.optReadBenchmarkPlan(projectScope);
+        const wf = manager.readWorkflowState(projectScope);
+        const needsCloud = Boolean(saved.goals.cost && !cloudState.confirmed);
+        const needsBench = Boolean(!needsCloud && !benchState.confirmed);
+        const fbNeedsRefine = Boolean(
+          wf.confirmed &&
+            wf.tools.featureBuilder &&
+            !manager.fbResolveContract({ projectScope }) &&
+            (manager.fbReadRefinement(projectScope).status || "idle") === "idle"
+        );
+        const goToRefine = Boolean(saved.confirmed && !needsCloud && !needsBench && fbNeedsRefine);
+        const nextScreen = goToRefine ? "feature-builder" : "optimizer";
+        const nextSubview = goToRefine
+          ? "refine"
+          : !saved.confirmed
+            ? "criteria"
+            : needsCloud
+              ? "cloud"
+              : needsBench
+                ? "benchmark-setup"
+                : "targets";
         const payload = boundPayloadForTrajectory(
           manager.buildUnifiedPayload({
             attachedRoots,
             projectScope,
-            focusScreen: "optimizer",
+            focusScreen: nextScreen,
             focusSubview: nextSubview,
           })
         );
@@ -1512,12 +1854,22 @@ async function main() {
         const attachedRoots = await listAttachedRoots(server);
         const projectScope = resolveEffectiveScope(extra, args.projectPath || "", attachedRoots);
         const saved = manager.optSaveCloudBaselines(args, projectScope);
+        const benchState = manager.optReadBenchmarkPlan(projectScope);
+        const wf = manager.readWorkflowState(projectScope);
+        const needsBench = Boolean(saved.confirmed && !benchState.confirmed);
+        const fbNeedsRefine = Boolean(
+          wf.confirmed &&
+            wf.tools.featureBuilder &&
+            !manager.fbResolveContract({ projectScope }) &&
+            (manager.fbReadRefinement(projectScope).status || "idle") === "idle"
+        );
+        const goToRefine = Boolean(saved.confirmed && !needsBench && fbNeedsRefine);
         const payload = boundPayloadForTrajectory(
           manager.buildUnifiedPayload({
             attachedRoots,
             projectScope,
-            focusScreen: "optimizer",
-            focusSubview: saved.confirmed ? "targets" : "cloud",
+            focusScreen: goToRefine ? "feature-builder" : "optimizer",
+            focusSubview: goToRefine ? "refine" : needsBench ? "benchmark-setup" : saved.confirmed ? "targets" : "cloud",
           })
         );
         const activeCount = (saved.providers || []).filter((p) => !p.skipped).length;
@@ -1573,6 +1925,183 @@ async function main() {
             ...payload,
             cloudCollection: collected.collection,
           },
+        };
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+
+  server.registerTool(
+    "opt_detect_benchmarks",
+    {
+      title: "Optimizer: Detect Existing Benchmarks in Project",
+      description:
+        "Strictly read-only scan of the active project root for existing benchmark scripts, npm/Cargo/pytest-benchmark/asv suites, and benchmark directories before deciding whether to build a custom benchmark harness.",
+      inputSchema: {
+        projectPath: z.string().optional(),
+      },
+      _meta: { ui: { visibility: ["model", "app"] } },
+    },
+    async (args = {}, extra) => {
+      try {
+        const attachedRoots = await listAttachedRoots(server);
+        const projectScope = resolveEffectiveScope(extra, args.projectPath || "", attachedRoots);
+        const bench = manager.optDetectBenchmarks(projectScope);
+        const payload = boundPayloadForTrajectory(
+          manager.buildUnifiedPayload({
+            attachedRoots,
+            projectScope,
+            focusScreen: "optimizer",
+            focusSubview: "benchmark-setup",
+          })
+        );
+        const count = (bench.detectedBenchmarks || []).length;
+        return {
+          content: [
+            {
+              type: "text",
+              text:
+                count > 0
+                  ? `Detected ${count} existing benchmark(s) in the project.`
+                  : "No existing benchmark suite detected — recommended to build a custom hash-locked benchmark harness.",
+            },
+          ],
+          structuredContent: payload,
+        };
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+
+  server.registerTool(
+    "opt_save_benchmark_plan",
+    {
+      title: "Optimizer: Save Benchmark Choice & Custom Benchmark Spec",
+      description:
+        "Persists whether Optimizer uses existing benchmarks, builds a custom hash-locked benchmark harness, or both — plus custom workflow, metric, unit, direction, workload, save location, calibration stats, and lifecycle status.",
+      inputSchema: {
+        projectPath: z.string().optional(),
+        mode: z.enum(["existing", "build-custom", "both"]).optional(),
+        selectedExisting: z.array(z.string()).optional(),
+        customName: z.string().optional(),
+        customWorkflow: z.string().optional(),
+        customMetric: z.string().optional(),
+        customUnit: z.string().optional(),
+        customDirection: z.enum(["minimize", "maximize"]).optional(),
+        customWorkload: z.string().optional(),
+        proposedCommand: z.string().optional(),
+        proposedFiles: z.array(z.string()).optional(),
+        saveLocation: z.enum(["repo-benchmarks", "campaign-only"]).optional(),
+        status: z.enum(["idle", "draft", "designing", "ready-for-approval", "locked"]).optional(),
+        calibration: z
+          .object({
+            count: z.number().optional(),
+            runs: z.array(z.number()).optional(),
+            mean: z.number().nullable().optional(),
+            median: z.number().nullable().optional(),
+            stdev: z.number().nullable().optional(),
+            cvPct: z.number().nullable().optional(),
+            maxCvPct: z.number().optional(),
+            stable: z.boolean().optional(),
+          })
+          .optional(),
+        lockedFiles: z.record(z.string(), z.string()).optional(),
+        userNotes: z.string().optional(),
+        confirmed: z.boolean().optional(),
+      },
+      _meta: { ui: { visibility: ["model", "app"] } },
+    },
+    async (args = {}, extra) => {
+      try {
+        const attachedRoots = await listAttachedRoots(server);
+        const projectScope = resolveEffectiveScope(extra, args.projectPath || "", attachedRoots);
+        const saved = manager.optSaveBenchmarkPlan(args, projectScope);
+        const wf = manager.readWorkflowState(projectScope);
+        const stayOnBenchSetup =
+          !saved.confirmed ||
+          ((saved.mode === "build-custom" || saved.mode === "both") && saved.status !== "locked");
+        const fbNeedsRefine = Boolean(
+          wf.confirmed &&
+            wf.tools.featureBuilder &&
+            !manager.fbResolveContract({ projectScope }) &&
+            (manager.fbReadRefinement(projectScope).status || "idle") === "idle"
+        );
+        const goToRefine = Boolean(!stayOnBenchSetup && fbNeedsRefine);
+        const nextScreen = goToRefine ? "feature-builder" : "optimizer";
+        const nextSubview = goToRefine ? "refine" : stayOnBenchSetup ? "benchmark-setup" : "targets";
+        const payload = boundPayloadForTrajectory(
+          manager.buildUnifiedPayload({
+            attachedRoots,
+            projectScope,
+            focusScreen: nextScreen,
+            focusSubview: nextSubview,
+          })
+        );
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Saved benchmark plan (mode=${saved.mode}, status=${saved.status}, saveLocation=${saved.saveLocation}).`,
+            },
+          ],
+          structuredContent: payload,
+        };
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+
+  server.registerTool(
+    "opt_approve_custom_benchmark",
+    {
+      title: "Optimizer: Approve & SHA-256 Hash-Lock Custom Benchmark",
+      description:
+        "Approves and SHA-256 hash-locks the newly calibrated custom benchmark harness as read-only before Stage 2/3 optimization, or requests a revision with user notes.",
+      inputSchema: {
+        projectPath: z.string().optional(),
+        action: z.enum(["approve", "revise"]).optional(),
+        userNotes: z.string().optional(),
+      },
+      _meta: { ui: { visibility: ["model", "app"] } },
+    },
+    async (args = {}, extra) => {
+      try {
+        const attachedRoots = await listAttachedRoots(server);
+        const projectScope = resolveEffectiveScope(extra, args.projectPath || "", attachedRoots);
+        const saved = manager.optApproveCustomBenchmark(args, projectScope);
+        const wf = manager.readWorkflowState(projectScope);
+        const fbNeedsRefine = Boolean(
+          wf.confirmed &&
+            wf.tools.featureBuilder &&
+            !manager.fbResolveContract({ projectScope }) &&
+            (manager.fbReadRefinement(projectScope).status || "idle") === "idle"
+        );
+        const approved = saved.status === "locked";
+        const goToRefine = Boolean(approved && fbNeedsRefine);
+        const nextScreen = goToRefine ? "feature-builder" : "optimizer";
+        const nextSubview = goToRefine ? "refine" : approved ? "targets" : "benchmark-setup";
+        const payload = boundPayloadForTrajectory(
+          manager.buildUnifiedPayload({
+            attachedRoots,
+            projectScope,
+            focusScreen: nextScreen,
+            focusSubview: nextSubview,
+          })
+        );
+        const lockedCount = Object.keys(saved.lockedFiles || {}).length;
+        return {
+          content: [
+            {
+              type: "text",
+              text: approved
+                ? `Approved & SHA-256 hash-locked custom benchmark "${saved.customName || "Custom Benchmark"}" (${lockedCount} file(s) locked read-only).`
+                : `Requested revision on custom benchmark (${saved.userNotes || "see user notes"}).`,
+            },
+          ],
+          structuredContent: payload,
         };
       } catch (err) {
         return errorResult(err);

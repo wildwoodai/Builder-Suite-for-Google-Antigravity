@@ -398,17 +398,24 @@ export function renderSetupToolsScreen(
   const optCriteriaConfirmed = Boolean(
     payload.optimizer?.criteria?.confirmed || payload.workflow?.optimizationCriteria?.confirmed
   );
-  const optGoalsNext = !draft.featureBuilder && draft.optimizer && !optCriteriaConfirmed;
-  const confirmWfBtn = guardedBtn(
-    "confirm-workflow",
-    guard,
-    optGoalsNext ? "Confirm Tools &amp; Pick Goals →" : "Confirm Tools &amp; Begin Workflow →",
-    {
-      busyText: optGoalsNext ? "Saving Tools…" : "Launching Workflow…",
-      sentText: optGoalsNext ? "Saved" : "Workflow Sent",
-      sendsPrompt: !optGoalsNext,
-    }
-  );
+  const optGoalsNext = draft.optimizer && !optCriteriaConfirmed;
+  const fbRefineStatus = payload.featureBuilder?.refinement?.status || "idle";
+  const fbRefineNext =
+    !optGoalsNext &&
+    draft.featureBuilder &&
+    !payload.featureBuilder?.hasContract &&
+    fbRefineStatus === "idle";
+  const wizardStepNext = optGoalsNext || fbRefineNext;
+  const confirmWfLabel = optGoalsNext
+    ? "Confirm Tools &amp; Pick Goals →"
+    : fbRefineNext
+      ? "Confirm Tools &amp; Refine Task →"
+      : "Confirm Tools &amp; Begin Workflow →";
+  const confirmWfBtn = guardedBtn("confirm-workflow", guard, confirmWfLabel, {
+    busyText: wizardStepNext ? "Saving Tools…" : "Launching Workflow…",
+    sentText: wizardStepNext ? "Saved" : "Workflow Sent",
+    sendsPrompt: !wizardStepNext,
+  });
   const order: Array<{
     num: number;
     id: "feature-builder" | "optimizer" | "error-checker" | "security-audit";
@@ -659,12 +666,18 @@ export function renderSetupToolsScreen(
         <div class="mf-action-now-title">${
           optGoalsNext
             ? 'Pick a preset or toggle tools below, then click "Confirm Tools &amp; Pick Goals →"'
-            : 'Pick a preset or toggle tools below, then click "Confirm Tools &amp; Begin Workflow →"'
+            : fbRefineNext
+              ? 'Pick a preset or toggle tools below, then click "Confirm Tools &amp; Refine Task →"'
+              : 'Pick a preset or toggle tools below, then click "Confirm Tools &amp; Begin Workflow →"'
         }</div>
         <div class="mf-action-now-text">${
           optGoalsNext
-            ? "Next screen: you'll choose your Optimization Goals (Speed, Hardware Efficiency, and/or Lower Costs) and connect cloud usage baselines if lowering costs — before any code study or benchmarks start."
-            : "Clicking Confirm sends your workflow directly to Gemini in your chat thread and immediately opens your first selected tool — no second confirmation needed."
+            ? draft.featureBuilder
+              ? "Next screen: you'll choose your Optimization Goals (Speed, Hardware Efficiency, and/or Lower Costs), then refine your Feature Builder task before any code edits or benchmarks start."
+              : "Next screen: you'll choose your Optimization Goals (Speed, Hardware Efficiency, and/or Lower Costs) and connect cloud usage baselines if lowering costs — before any code study or benchmarks start."
+            : fbRefineNext
+              ? "Next screen: Feature Builder will ask if you want a quick codebase-grounded refinement interview (one question at a time) or to skip straight to building."
+              : "Clicking Confirm sends your workflow directly to Gemini in your chat thread and immediately opens your first selected tool — no second confirmation needed."
         }</div>
       </div>
     </div>
@@ -1099,8 +1112,12 @@ export function renderSetupToolsScreen(
         order.length > 0
           ? `<div class="mf-mode-hint"><strong>What happens next when you click Confirm:</strong> ${
               optGoalsNext
-                ? `Builder Suite saves your tool selection and opens Optimizer's <strong>1. Goals</strong> screen so you choose Speed, Hardware Efficiency, and/or Lower Costs before discovery starts${order.length > 1 ? ` (then continues to ${order.slice(1).map((n) => `${n.num}. ${esc(n.label)}`).join(" → ")})` : ""}.`
-                : `${branchSummaryPhrase || "Gemini will "}immediately begin <strong>${order[0].num}. ${esc(order[0].label)}</strong> in your thread${order.length > 1 ? ` and hand off automatically through ${order.slice(1).map((n) => `${n.num}. ${esc(n.label)}`).join(" → ")}` : ""}.`
+                ? draft.featureBuilder
+                  ? `Builder Suite saves your tool selection and opens Optimizer's <strong>1. Goals</strong> screen so you set Speed, Hardware Efficiency, and/or Lower Costs first — then moves straight to Feature Builder's <strong>1. Refine</strong> screen so you can refine your task before Stage 1 building starts.`
+                  : `Builder Suite saves your tool selection and opens Optimizer's <strong>1. Goals</strong> screen so you choose Speed, Hardware Efficiency, and/or Lower Costs before discovery starts${order.length > 1 ? ` (then continues to ${order.slice(1).map((n) => `${n.num}. ${esc(n.label)}`).join(" → ")})` : ""}.`
+                : fbRefineNext
+                  ? `Builder Suite saves your tool selection and opens Feature Builder's <strong>1. Refine</strong> screen so you can decide whether to answer codebase-grounded refinement questions first or skip straight to building${order.length > 1 ? ` (followed automatically by ${order.slice(1).map((n) => `${n.num}. ${esc(n.label)}`).join(" → ")})` : ""}.`
+                  : `${branchSummaryPhrase || "Gemini will "}immediately begin <strong>${order[0].num}. ${esc(order[0].label)}</strong> in your thread${order.length > 1 ? ` and hand off automatically through ${order.slice(1).map((n) => `${n.num}. ${esc(n.label)}`).join(" → ")}` : ""}.`
             }</div>`
           : ""
       }

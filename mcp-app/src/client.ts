@@ -8,11 +8,15 @@ import {
   type FrostedRefractionHandle,
 } from "./convex-squircle-refract";
 import type {
+  BenchmarkSaveLocation,
+  BenchmarkSetupMode,
   BranchStrategy,
   ChromeMode,
   CloudAuthStatus,
   CloudBaselineMode,
+  CustomBenchmarkState,
   EcView,
+  FbRefinementMode,
   FbView,
   OptCriterion,
   OptView,
@@ -42,7 +46,9 @@ import {
 } from "./views/feature-builder-view";
 import {
   computeOptTotals,
+  defaultOptUiState,
   getSupportedCloudProviders,
+  isBenchmarkSetupComplete,
   renderOptimizerWorkspace,
   selectTopPilotTarget,
   type OptCloudProviderDraft,
@@ -274,7 +280,7 @@ const uiState = {
   } as SetupDraft,
 
   fb: {
-    view: "board" as FbView,
+    view: "table" as FbView,
     search: "",
     priority: "ALL",
     openOnly: false,
@@ -282,45 +288,22 @@ const uiState = {
     drawerTab: "thread" as "thread" | "diff" | "history",
     composerDraft: "",
     alignFeedbackDraft: "",
+    refineChoice: "yes" as "yes" | "no",
+    refineMode: "quick" as FbRefinementMode,
+    refineBriefDraft: "",
+    refineBriefDirty: false,
+    refineSelectedOptions: {} as Record<string, string[]>,
+    refineCustomDrafts: {} as Record<string, string>,
+    refineSpecNotesDraft: "",
+    refineSpecNotesDirty: false,
+    refineFactsOpen: false,
+    refineHistoryOpen: false,
+    refineEditingFactId: null as string | null,
+    refineFactDrafts: {} as Record<string, string>,
+    initializedRefineScopeKey: "",
   } as FbUiState,
 
-  opt: {
-    view: "criteria" as OptView,
-    selectedTargetIds: new Set<string>(),
-    selectedGoal: "ambitious" as "modest" | "ambitious" | "custom",
-    customGoalValue: "",
-    targetHours: {} as Record<string, number>,
-    targetFleet: {} as Record<string, number>,
-    assemblyEnabled: false,
-    maxHoursCap: "",
-    maxUltraPctCap: "",
-    steeringDraft: "",
-    initializedFromCampaign: "",
-    initializedGoalsForCampaign: "",
-    initializedScopeKey: "",
-    openResearchIds: new Set<string>(),
-    researchAccordionTouched: false,
-    rejectedOpen: false,
-    scopeDirtyForRerun: false,
-    criteriaDraft: {
-      performance: true,
-      efficiency: false,
-      cost: false,
-      tradeoffPriority: "pareto-choose" as TradeoffPriority,
-      notes: "",
-    },
-    criteriaDirty: false,
-    perTargetTradeoffs: {} as Record<string, string>,
-    cloudProvidersDraft: [] as OptCloudProviderDraft[],
-    cloudBaselineMode: "live-cloud" as CloudBaselineMode,
-    cloudCustomBudgetUsd: "",
-    cloudBillingNotes: "",
-    cloudDirty: false,
-    cloudDetecting: false,
-    cloudCollecting: false,
-    cloudCheckedAt: null as string | null,
-    freshAssessmentPending: false,
-  } as OptUiState,
+  opt: defaultOptUiState(),
 
   ec: {
     view: "overview" as EcView,
@@ -363,6 +346,9 @@ const PROJECT_SCOPED_TOOLS = new Set([
   "bs_reset_session",
   "fb_init_contract",
   "fb_switch_contract",
+  "fb_configure_refinement",
+  "fb_answer_refinement",
+  "fb_approve_refinement",
   "opt_select_goal",
   "opt_post_steering",
   "opt_save_benchmark_scope",
@@ -373,6 +359,9 @@ const PROJECT_SCOPED_TOOLS = new Set([
   "opt_detect_cloud_providers",
   "opt_collect_cloud_baselines",
   "opt_save_cloud_baselines",
+  "opt_detect_benchmarks",
+  "opt_save_benchmark_plan",
+  "opt_approve_custom_benchmark",
   "opt_export_pdf",
   "ec_get_state",
   "ec_get_media",
@@ -388,6 +377,9 @@ const OPT_PROJECT_ONLY_TOOLS = new Set([
   "opt_detect_cloud_providers",
   "opt_collect_cloud_baselines",
   "opt_save_cloud_baselines",
+  "opt_detect_benchmarks",
+  "opt_save_benchmark_plan",
+  "opt_approve_custom_benchmark",
 ]);
 
 function isValidTradeoffPriority(v: unknown): v is TradeoffPriority {
@@ -530,13 +522,139 @@ function mergeDetectedCloudIntoDraft(
   }
 }
 
+function hydrateBenchmarkDraftFromState(
+  bench: CustomBenchmarkState | undefined,
+  opts: { resetDirty?: boolean } = {}
+): void {
+  const detected = Array.isArray(bench?.detectedBenchmarks) ? bench.detectedBenchmarks : [];
+  const rawMode = bench?.mode;
+  let mode: BenchmarkSetupMode =
+    rawMode === "existing" || rawMode === "build-custom" || rawMode === "both"
+      ? rawMode
+      : detected.length > 0
+        ? "existing"
+        : "build-custom";
+  if (detected.length === 0 && !bench?.confirmed && (mode === "existing" || mode === "both")) {
+    mode = "build-custom";
+  }
+  const selectedExisting =
+    Array.isArray(bench?.selectedExisting) && bench.selectedExisting.length > 0
+      ? bench.selectedExisting.map(String)
+      : detected.map((d) => d.command || d.path || d.id).filter(Boolean);
+
+  uiState.opt.benchMode = mode;
+  uiState.opt.benchSelectedExisting = selectedExisting;
+  uiState.opt.benchCustomName = typeof bench?.customName === "string" ? bench.customName : "";
+  uiState.opt.benchCustomWorkflow = typeof bench?.customWorkflow === "string" ? bench.customWorkflow : "";
+  uiState.opt.benchCustomMetric = typeof bench?.customMetric === "string" ? bench.customMetric : "";
+  uiState.opt.benchCustomUnit = typeof bench?.customUnit === "string" ? bench.customUnit : "";
+  uiState.opt.benchCustomDirection = bench?.customDirection === "maximize" ? "maximize" : "minimize";
+  uiState.opt.benchCustomWorkload = typeof bench?.customWorkload === "string" ? bench.customWorkload : "";
+  uiState.opt.benchSaveLocation = bench?.saveLocation === "campaign-only" ? "campaign-only" : "repo-benchmarks";
+  if (opts.resetDirty) {
+    uiState.opt.benchDirty = false;
+  }
+}
+
+function resetLocalOptBenchmarkDrafts(): void {
+  const fresh = defaultOptUiState();
+  uiState.opt.benchMode = fresh.benchMode;
+  uiState.opt.benchSelectedExisting = [];
+  uiState.opt.benchCustomName = "";
+  uiState.opt.benchCustomWorkflow = "";
+  uiState.opt.benchCustomMetric = "";
+  uiState.opt.benchCustomUnit = "";
+  uiState.opt.benchCustomDirection = "minimize";
+  uiState.opt.benchCustomWorkload = "";
+  uiState.opt.benchSaveLocation = "repo-benchmarks";
+  uiState.opt.benchRevisionNotes = "";
+  uiState.opt.benchDetecting = false;
+  uiState.opt.benchDirty = false;
+  uiState.opt.benchHydratedScope = "";
+  uiState.opt.benchEditMode = false;
+}
+
 function optCriteriaWizardComplete(payload: SuitePayload | null): boolean {
   if (!payload?.optimizer) return false;
   const c = payload.optimizer.criteria;
   const cb = payload.optimizer.cloudBaselines;
+  const bench = payload.optimizer.customBenchmark;
   if (!c?.confirmed) return false;
   if (c.goals?.cost && !cb?.confirmed) return false;
+  if (!isBenchmarkSetupComplete(bench)) return false;
   return true;
+}
+
+function isFbRefinementPendingAfterGoals(payload: SuitePayload | null): boolean {
+  return Boolean(
+    payload?.workflow?.tools?.featureBuilder &&
+      !payload?.featureBuilder?.hasContract &&
+      (payload?.featureBuilder?.refinement?.status || "idle") === "idle"
+  );
+}
+
+function resetLocalFbRefinementDrafts(taskBrief = "", mode: FbRefinementMode = "quick", userNotes = ""): void {
+  uiState.fb.refineChoice = "yes";
+  uiState.fb.refineMode = mode;
+  uiState.fb.refineBriefDraft = taskBrief;
+  uiState.fb.refineBriefDirty = false;
+  uiState.fb.refineSelectedOptions = {};
+  uiState.fb.refineCustomDrafts = {};
+  uiState.fb.refineSpecNotesDraft = userNotes;
+  uiState.fb.refineSpecNotesDirty = false;
+  uiState.fb.refineFactsOpen = false;
+  uiState.fb.refineHistoryOpen = false;
+  uiState.fb.refineEditingFactId = null;
+  uiState.fb.refineFactDrafts = {};
+}
+
+function buildFbWorkflowContextLines(p: SuitePayload): string[] {
+  const proj = p.project;
+  const wf = p.workflow;
+  const hasGitRepo = Boolean(proj.isGitRepo || proj.branch || proj.sourceType === "github");
+  const currentBranch = proj.branch || "main";
+  const branchDirective = !hasGitRepo
+    ? null
+    : wf.branchStrategy === "new"
+      ? `- Git Branch: Create and switch to new branch \`${wf.targetBranch || suggestDefaultBranchName(uiState.setup)}\` from \`${wf.currentBranch || currentBranch}\` before editing any files.`
+      : wf.branchStrategy === "existing"
+        ? `- Git Branch: Switch to existing branch \`${wf.targetBranch || currentBranch}\` before editing any files (protect any uncommitted changes first).`
+        : `- Git Branch: Stay on current branch \`${wf.currentBranch || currentBranch}\` (do not switch branches).`;
+
+  const orchMode = wf.orchestrationMode || uiState.setup.orchestrationMode || "swarm-teamwork";
+  const orchDirective =
+    orchMode === "single"
+      ? "- Multi-Agent Execution: **Single Agent** (run sequentially in this thread without spawning `/swarm` or `/teamwork`)."
+      : orchMode === "swarm"
+        ? "- Multi-Agent Execution: **/swarm Only** — explicitly use Antigravity's native `swarm` tool (`swarm(action=\"title\")` + `swarm(action=\"add\")` with `model` omitted and `workspace=\"share\"` for disjoint authors / `inherit` for verifiers)."
+        : orchMode === "teamwork"
+          ? "- Multi-Agent Execution: **/teamwork Only** — delegate execution via `invoke_subagent(TypeName=\"teamwork\", Model=\"inherit\", Prompt=\"[skip-interview] ...\")` (falling back to native `swarm` if unavailable)."
+          : "- Multi-Agent Execution: **/swarm + /teamwork (Default)** — explicitly use Antigravity's native `swarm` tool (parallel shared-board workers, `model` omitted) for live discovery/building/blind QA AND `invoke_subagent(TypeName=\"teamwork\", Model=\"inherit\", Prompt=\"[skip-interview] ...\")` for heavy autonomous campaigns, keeping zero file collisions and zero autonomous `git commit`.";
+
+  const optConfirmed = Boolean(p.optimizer?.criteria?.confirmed || wf.optimizationCriteria?.confirmed);
+  const criteriaLines = wf.tools.optimizer && optConfirmed ? buildOptCriteriaPromptLines(p) : [];
+  const downstream = (wf.order || []).filter((id) => id !== "feature-builder");
+  const downstreamLine =
+    downstream.length > 0
+      ? `- Downstream Stages After Feature Builder: ${downstream
+          .map((id) =>
+            id === "optimizer"
+              ? "2. Optimizer"
+              : id === "security-audit"
+                ? "4. Security Audit"
+                : "3. Error Checker"
+          )
+          .join(" → ")}`
+      : null;
+
+  return [
+    proj.localPath ? `- Local Folder: \`${proj.localPath}\`` : null,
+    proj.githubUrl ? `- GitHub Repo: ${proj.githubUrl}` : null,
+    branchDirective,
+    orchDirective,
+    downstreamLine,
+    ...criteriaLines,
+  ].filter((x): x is string => Boolean(x));
 }
 
 function buildOptCriteriaPromptLines(payload: SuitePayload): string[] {
@@ -591,6 +709,37 @@ function buildOptCriteriaPromptLines(payload: SuitePayload): string[] {
       lines.push(`- Skipped Cloud Providers: ${skipped.map((p) => p.name).join(", ")}`);
     }
   }
+  const bench = payload.optimizer?.customBenchmark;
+  if (bench?.confirmed) {
+    const modeDesc =
+      bench.mode === "existing"
+        ? "Existing Benchmark(s) Only"
+        : bench.mode === "both"
+          ? "Existing + Custom Hash-Locked Benchmark"
+          : "Custom Hash-Locked Benchmark";
+    lines.push(`- Confirmed Benchmark Mode: **${modeDesc}** (status: \`${bench.status}\`, save: \`${bench.saveLocation}\`)`);
+    if (bench.selectedExisting?.length && (bench.mode === "existing" || bench.mode === "both")) {
+      lines.push(`- Confirmed Existing Benchmarks: ${bench.selectedExisting.map((c) => `\`${c}\``).join(", ")}`);
+    }
+    if (bench.proposedCommand && (bench.mode === "build-custom" || bench.mode === "both")) {
+      lines.push(`- Locked Custom Benchmark Command: \`${bench.proposedCommand}\``);
+    }
+    if (bench.calibration?.median != null) {
+      const unit = bench.customUnit ? ` ${bench.customUnit}` : "";
+      const cvPart = bench.calibration.cvPct != null ? `, CV=${bench.calibration.cvPct}%` : "";
+      lines.push(
+        `- Calibrated Baseline (${bench.calibration.count}× runs): Median \`${bench.calibration.median}${unit}\`${cvPart} (${bench.calibration.stable ? "Stable" : "High Variance"})`
+      );
+    }
+    const lockedKeys = Object.keys(bench.lockedFiles || {});
+    if (lockedKeys.length > 0) {
+      lines.push(
+        `- SHA-256 Hash-Locked Benchmark Files (READ-ONLY — NEVER MODIFY): ${lockedKeys
+          .map((k) => `\`${k}\` (${String(bench.lockedFiles[k]).slice(0, 12)}…)`)
+          .join(", ")}`
+      );
+    }
+  }
   return lines;
 }
 
@@ -621,7 +770,15 @@ function computePayloadFingerprint(payload: SuitePayload | null): string {
       lastCompletedActivity: payload.lastCompletedActivity,
       agentNote: payload.agentNote,
       featureBuilder: payload.featureBuilder,
-      optimizer: payload.optimizer ? { ...payload.optimizer, updated_at: "" } : null,
+      optimizer: payload.optimizer
+        ? {
+            ...payload.optimizer,
+            updated_at: "",
+            customBenchmark: payload.optimizer.customBenchmark
+              ? { ...payload.optimizer.customBenchmark, checkedAt: "" }
+              : null,
+          }
+        : null,
       errorChecker: payload.errorChecker,
       securityAudit: payload.securityAudit,
     });
@@ -747,6 +904,44 @@ function syncDraftsFromPayload(payload: SuitePayload, forceScreen = false, pinPr
     }
   }
 
+  // Hydrate Feature Builder refinement local drafts once per project scope (so live polls NEVER wipe user typing/selections!)
+  const fb = payload.featureBuilder;
+  const fbRef = fb?.refinement;
+  const fbScopeKey = `${p.localPath || p.githubUrl || p.sourceType || "none"}::${p.projectName || ""}`;
+  const isNewFbScope = !prev || projectChanged || uiState.fb.initializedRefineScopeKey !== fbScopeKey;
+  if (isNewFbScope) {
+    uiState.fb.initializedRefineScopeKey = fbScopeKey;
+    resetLocalFbRefinementDrafts(
+      fbRef?.taskBrief || wf.taskBrief || "",
+      fbRef?.mode === "deep" ? "deep" : "quick",
+      fbRef?.userNotes || ""
+    );
+    const refStatus = fbRef?.status || "idle";
+    if (!fb?.hasContract && (refStatus === "idle" || refStatus === "interviewing" || refStatus === "spec-ready")) {
+      uiState.fb.view = "refine";
+    } else if (fb?.hasContract) {
+      uiState.fb.view = "table";
+    }
+  } else {
+    if (
+      !uiState.fb.refineBriefDirty &&
+      fbRef &&
+      prev?.featureBuilder?.refinement?.taskBrief !== fbRef.taskBrief
+    ) {
+      uiState.fb.refineBriefDraft = fbRef.taskBrief || wf.taskBrief || "";
+    }
+    if (
+      !uiState.fb.refineSpecNotesDirty &&
+      fbRef &&
+      prev?.featureBuilder?.refinement?.userNotes !== fbRef.userNotes
+    ) {
+      uiState.fb.refineSpecNotesDraft = fbRef.userNotes || "";
+    }
+    if (prev && !prev.featureBuilder?.hasContract && fb?.hasContract && !payload.focusSubview) {
+      uiState.fb.view = "table";
+    }
+  }
+
   // Hydrate Optimizer criteria & cloud baselines once per project scope (so live polls never clobber user toggles/typing!)
   const opt = payload.optimizer;
   const optScopeKey = `${p.localPath || p.githubUrl || p.sourceType || "none"}::${p.projectName || ""}`;
@@ -783,9 +978,15 @@ function syncDraftsFromPayload(payload: SuitePayload, forceScreen = false, pinPr
     uiState.opt.cloudBillingNotes = typeof cb?.billingNotes === "string" ? cb.billingNotes : "";
     uiState.opt.cloudCheckedAt = cb?.checkedAt || null;
 
+    uiState.opt.benchHydratedScope = optScopeKey;
+    uiState.opt.benchEditMode = false;
+    uiState.opt.benchRevisionNotes = "";
+    hydrateBenchmarkDraftFromState(opt?.customBenchmark, { resetDirty: true });
+
     if (!opt?.has_campaign) {
       if (!c?.confirmed) uiState.opt.view = "criteria";
       else if (c.goals?.cost && !cb?.confirmed) uiState.opt.view = "cloud";
+      else if (!isBenchmarkSetupComplete(opt?.customBenchmark)) uiState.opt.view = "benchmark-setup";
       else uiState.opt.view = "targets";
     }
   } else {
@@ -817,6 +1018,22 @@ function syncDraftsFromPayload(payload: SuitePayload, forceScreen = false, pinPr
         uiState.opt.cloudBaselineMode = cb.baselineMode;
       }
       uiState.opt.cloudCheckedAt = cb.checkedAt || null;
+    }
+    const bench = opt?.customBenchmark;
+    const prevBench = prev?.optimizer?.customBenchmark;
+    if (bench && prevBench?.status === "designing" && bench.status === "ready-for-approval") {
+      uiState.opt.benchEditMode = false;
+    }
+    if (
+      !uiState.opt.benchDirty &&
+      bench &&
+      (uiState.opt.benchHydratedScope !== optScopeKey ||
+        prevBench?.updatedAt !== bench.updatedAt ||
+        prevBench?.status !== bench.status ||
+        (prevBench?.detectedBenchmarks?.length ?? 0) !== (bench.detectedBenchmarks?.length ?? 0))
+    ) {
+      uiState.opt.benchHydratedScope = optScopeKey;
+      hydrateBenchmarkDraftFromState(bench);
     }
   }
 
@@ -937,12 +1154,17 @@ function syncDraftsFromPayload(payload: SuitePayload, forceScreen = false, pinPr
     uiState.modalError = "";
   }
   if (payload.focusSubview) {
-    if (uiState.screen === "feature-builder" && ["board", "table", "gates", "verified"].includes(payload.focusSubview)) {
+    if (
+      uiState.screen === "feature-builder" &&
+      ["refine", "table", "board", "gates", "verified"].includes(payload.focusSubview)
+    ) {
       uiState.fb.view = payload.focusSubview as FbView;
     }
     if (
       uiState.screen === "optimizer" &&
-      ["criteria", "cloud", "targets", "roi", "tuning", "benchmarks", "wins"].includes(payload.focusSubview)
+      ["criteria", "cloud", "benchmark-setup", "targets", "roi", "tuning", "benchmarks", "wins"].includes(
+        payload.focusSubview
+      )
     ) {
       uiState.opt.view = payload.focusSubview as OptView;
     }
@@ -1099,13 +1321,28 @@ function syncLivePolling(): void {
   const doneTool = p?.lastCompletedActivity?.tool || "";
   const wfTs = Date.parse(p?.workflow?.confirmedAt || "");
   const wfFresh = Number.isNaN(wfTs) ? false : Date.now() - wfTs <= STALE_LAUNCH_POLL_MS;
+  const optBenchStatus = p?.optimizer?.customBenchmark?.status || "idle";
+  const optBenchDesigning = Boolean(uiState.screen === "optimizer" && optBenchStatus === "designing");
   const optWaitingOnWizard =
     uiState.screen === "optimizer" &&
-    (uiState.opt.view === "criteria" || uiState.opt.view === "cloud" || !optCriteriaWizardComplete(p));
+    (uiState.opt.view === "criteria" ||
+      uiState.opt.view === "cloud" ||
+      uiState.opt.view === "benchmark-setup" ||
+      !optCriteriaWizardComplete(p));
+  const fbRef = p?.featureBuilder?.refinement;
+  const fbRefStatus = fbRef?.status || "idle";
+  const fbAwaitingRefine = Boolean(
+    uiState.screen === "feature-builder" &&
+      fbRefStatus === "interviewing" &&
+      (fbRef?.awaitingAgent || !fbRef?.pendingQuestion)
+  );
   const wfLaunching = Boolean(
     p?.workflow?.confirmed &&
       wfFresh &&
-      ((uiState.screen === "feature-builder" && !p.featureBuilder?.hasContract && doneTool !== "feature-builder") ||
+      ((uiState.screen === "feature-builder" &&
+        !p.featureBuilder?.hasContract &&
+        (fbRefStatus === "skipped" || fbRefStatus === "approved") &&
+        doneTool !== "feature-builder") ||
         (uiState.screen === "optimizer" && !p.optimizer?.has_campaign && !optWaitingOnWizard && doneTool !== "optimizer") ||
         (uiState.screen === "error-checker" && !p.errorChecker?.hasSession && doneTool !== "error-checker") ||
         (uiState.screen === "security-audit" &&
@@ -1114,7 +1351,7 @@ function syncLivePolling(): void {
           !p.securityAudit?.hasReport &&
           doneTool !== "security-audit"))
   );
-  const shouldPoll = uiState.canServerTools && (actActive || wfLaunching);
+  const shouldPoll = uiState.canServerTools && (actActive || wfLaunching || fbAwaitingRefine || optBenchDesigning);
 
   if (shouldPoll && pollTimer === null) {
     pollTimer = window.setInterval(async () => {
@@ -1131,13 +1368,26 @@ function syncLivePolling(): void {
             return;
           }
           const prevFb = Boolean(uiState.payload?.featureBuilder?.hasContract);
+          const prevRefQId = uiState.payload?.featureBuilder?.refinement?.pendingQuestion?.id || "";
+          const prevRefStatus = uiState.payload?.featureBuilder?.refinement?.status || "idle";
+          const prevBenchStatus = uiState.payload?.optimizer?.customBenchmark?.status || "idle";
           const prevOpt = Boolean(uiState.payload?.optimizer?.has_campaign);
           const prevCampDir = uiState.payload?.optimizer?.campaign_dir || "";
           const prevEc = Boolean(uiState.payload?.errorChecker?.hasSession);
           const prevSec = Boolean(uiState.payload?.securityAudit?.hasReport);
           syncDraftsFromPayload(res, false, false);
+          const nextRefQId = res.featureBuilder?.refinement?.pendingQuestion?.id || "";
+          const nextRefStatus = res.featureBuilder?.refinement?.status || "idle";
+          const nextBenchStatus = res.optimizer?.customBenchmark?.status || "idle";
           // Clear initial "launching" banner automatically once real workspace data appears
-          if (
+          if (prevBenchStatus === "designing" && nextBenchStatus === "ready-for-approval") {
+            uiState.opt.benchEditMode = false;
+            showToast("Custom benchmark calibrated & ready for SHA-256 hash-lock ✓", "success");
+          } else if (nextRefQId && nextRefQId !== prevRefQId) {
+            showToast("Next refinement question is ready ✓", "success");
+          } else if (nextRefStatus === "spec-ready" && prevRefStatus !== "spec-ready") {
+            showToast("Refined Task Spec ready for review ✓", "success");
+          } else if (
             (!prevFb && res.featureBuilder?.hasContract) ||
             (!prevOpt && res.optimizer?.has_campaign) ||
             (prevCampDir && res.optimizer?.campaign_dir && res.optimizer.campaign_dir !== prevCampDir) ||
@@ -1151,8 +1401,10 @@ function syncLivePolling(): void {
           }
           render();
         }
-      } catch {
-        // silent poll retry
+      } catch (err) {
+        if (err instanceof Error && err.message) {
+          lastPollFingerprint = "";
+        }
       } finally {
         pollInFlight = false;
       }
@@ -1164,10 +1416,18 @@ function syncLivePolling(): void {
 
   if (shouldPoll && tickTimer === null) {
     tickTimer = window.setInterval(() => {
-      if (uiState.payload?.activity?.active || wfLaunching) {
+      if (uiState.payload?.activity?.active || wfLaunching || fbAwaitingRefine || optBenchDesigning) {
         const badges = document.querySelectorAll<HTMLElement>('[data-live-elapsed="true"]');
         if (badges.length > 0 && uiState.payload) {
           const started =
+            (optBenchDesigning
+              ? uiState.payload.optimizer?.customBenchmark?.updatedAt ||
+                uiState.payload.optimizer?.customBenchmark?.confirmedAt
+              : null) ||
+            (fbAwaitingRefine
+              ? uiState.payload.featureBuilder?.refinement?.updatedAt ||
+                uiState.payload.featureBuilder?.refinement?.startedAt
+              : null) ||
             uiState.payload.activity?.startedAt ||
             uiState.payload.activity?.updatedAt ||
             uiState.payload.workflow?.confirmedAt;
@@ -1252,6 +1512,9 @@ function toolNavBadge(
     if (!wf.tools.featureBuilder && wf.confirmed) return { text: "Off", cls: "mf-nav-badge-off" };
     const ev = p.featureBuilder?.evaluation;
     if (ev) return { text: `${ev.passedReqs}/${ev.totalReqs}`, cls: ev.passed ? "mf-nav-badge-ok" : "" };
+    const refStatus = p.featureBuilder?.refinement?.status || "idle";
+    if (refStatus === "spec-ready") return { text: "Spec", cls: "mf-nav-badge-warn" };
+    if (refStatus === "interviewing") return { text: "Refine", cls: "" };
     return { text: "1", cls: "" };
   }
   if (id === "optimizer") {
@@ -1431,23 +1694,80 @@ function renderFloatingDock(guard: ActionGuardState): string {
       (uiState.setup.errorChecker ? 1 : 0) +
       (p.project.platform === "web" && uiState.setup.securityAudit ? 1 : 0);
     const optGoalsNext =
-      !uiState.setup.featureBuilder &&
       uiState.setup.optimizer &&
       !(p.optimizer?.criteria?.confirmed || p.workflow?.optimizationCriteria?.confirmed);
+    const fbRefineNext =
+      !optGoalsNext &&
+      uiState.setup.featureBuilder &&
+      !p.featureBuilder?.hasContract &&
+      (p.featureBuilder?.refinement?.status || "idle") === "idle";
+    const wizardStepNext = optGoalsNext || fbRefineNext;
     statText = `Step 2 of 2 · ${count} tool${count === 1 ? "" : "s"} selected`;
     ctaId = "dock-confirm-workflow";
-    ctaLabel = optGoalsNext ? "Confirm Tools &amp; Pick Goals →" : "Confirm Tools &amp; Begin Workflow →";
+    ctaLabel = optGoalsNext
+      ? "Confirm Tools &amp; Pick Goals →"
+      : fbRefineNext
+        ? "Confirm Tools &amp; Refine Task →"
+        : "Confirm Tools &amp; Begin Workflow →";
     actionKey = "confirm-workflow";
-    busyText = optGoalsNext ? "Saving Tools…" : "Launching Workflow…";
-    sentText = optGoalsNext ? "Saved" : "Workflow Sent";
-    sendsPrompt = !optGoalsNext;
+    busyText = wizardStepNext ? "Saving Tools…" : "Launching Workflow…";
+    sentText = wizardStepNext ? "Saved" : "Workflow Sent";
+    sendsPrompt = !wizardStepNext;
+  } else if (uiState.screen === "feature-builder") {
+    const fb = p.featureBuilder;
+    const ref = fb?.refinement;
+    const refStatus = ref?.status || "idle";
+    const showingRefine =
+      uiState.fb.view === "refine" ||
+      (!fb?.hasContract && (refStatus === "idle" || refStatus === "interviewing" || refStatus === "spec-ready"));
+    if (showingRefine) {
+      if (refStatus === "interviewing" && ref?.pendingQuestion && !ref.awaitingAgent) {
+        const q = ref.pendingQuestion;
+        const selCount = (uiState.fb.refineSelectedOptions[q.id] || []).length;
+        const customLen = (uiState.fb.refineCustomDrafts[q.id] || "").trim().length;
+        const canSubmit = selCount > 0 || customLen > 0;
+        statText = `Question #${(ref.history || []).length + 1}${q.branchTitle ? ` · ${q.branchTitle}` : ""}`;
+        ctaId = "dock-fb-refine-submit-answer";
+        ctaLabel = "Submit Answer →";
+        actionKey = "fb-refine-submit-answer";
+        busyText = "Submitting…";
+        sentText = "Answer Sent";
+        sendsPrompt = true;
+        if (!canSubmit) ctaExtraAttrs = "disabled";
+      } else if (refStatus === "spec-ready" && ref?.spec) {
+        const taskCount = (ref.spec.proposedRequirements || []).length;
+        statText = `Refined Spec Ready · ${taskCount} atomic task${taskCount === 1 ? "" : "s"}`;
+        ctaId = "dock-fb-refine-approve";
+        ctaLabel = "Approve Spec &amp; Start Building →";
+        actionKey = "fb-refine-approve";
+        busyText = "Approving &amp; Seeding…";
+        sentText = "Approved &amp; Sent";
+        sendsPrompt = true;
+      } else if (refStatus === "idle" || (refStatus === "skipped" && !ref?.spec)) {
+        const isYes = uiState.fb.refineChoice === "yes";
+        statText = isYes
+          ? `Grill Me+ · ${uiState.fb.refineMode === "deep" ? "Deep Grill" : "Quick (3–5 Qs)"}`
+          : "Fast Start · Skip Pre-Build Questions";
+        ctaId = "dock-fb-refine-start";
+        ctaLabel = isYes ? "Start Refinement Interview →" : "Skip &amp; Start Building →";
+        actionKey = "fb-refine-start";
+        busyText = isYes ? "Starting Interview…" : "Starting Build…";
+        sentText = isYes ? "Interview Sent" : "Build Sent";
+        sendsPrompt = true;
+      }
+    }
   } else if (uiState.screen === "optimizer" && uiState.opt.view === "criteria") {
     const d = uiState.opt.criteriaDraft;
     const labels: string[] = [];
     if (d.performance) labels.push("Speed");
     if (d.efficiency) labels.push("Efficiency");
     if (d.cost) labels.push("Lower Costs");
-    statText = labels.length === 0 ? "Select at least 1 goal to continue" : `Step 1 · ${labels.join(" + ")}`;
+    const fbRefineNext = isFbRefinementPendingAfterGoals(p);
+    const benchNeedsSetup = !isBenchmarkSetupComplete(p.optimizer?.customBenchmark);
+    statText =
+      labels.length === 0
+        ? "Select at least 1 goal to continue"
+        : `Step 1 of ${d.cost ? "3" : "2"} · ${labels.join(" + ")}`;
     if (d.cost) {
       ctaId = "dock-opt-criteria-next-cloud";
       ctaLabel = "Next: Connect Cloud Providers →";
@@ -1455,13 +1775,20 @@ function renderFloatingDock(guard: ActionGuardState): string {
       busyText = "Scanning Cloud…";
       sentText = "Saved";
       sendsPrompt = false;
+    } else if (benchNeedsSetup) {
+      ctaId = "dock-opt-criteria-start";
+      ctaLabel = "Next: Benchmark Setup →";
+      actionKey = "opt-criteria-start";
+      busyText = "Scanning Benchmarks…";
+      sentText = "Saved";
+      sendsPrompt = false;
     } else {
       ctaId = "dock-opt-criteria-start";
-      ctaLabel = "Save Goals &amp; Start Discovery →";
+      ctaLabel = fbRefineNext ? "Save Goals &amp; Refine Feature Task →" : "Save Goals &amp; Start Discovery →";
       actionKey = "opt-criteria-start";
-      busyText = "Starting Discovery…";
-      sentText = "Discovery Sent";
-      sendsPrompt = true;
+      busyText = fbRefineNext ? "Saving Goals…" : "Starting Discovery…";
+      sentText = fbRefineNext ? "Goals Saved" : "Discovery Sent";
+      sendsPrompt = !fbRefineNext;
     }
     if (labels.length === 0) {
       ctaExtraAttrs = "disabled";
@@ -1469,16 +1796,81 @@ function renderFloatingDock(guard: ActionGuardState): string {
   } else if (uiState.screen === "optimizer" && uiState.opt.view === "cloud") {
     const activeProvs = uiState.opt.cloudProvidersDraft.filter((pr) => !pr.skipped);
     const signedInCount = activeProvs.filter((pr) => pr.authStatus === "signed-in").length;
+    const fbRefineNext = isFbRefinementPendingAfterGoals(p);
+    const benchNeedsSetup = !isBenchmarkSetupComplete(p.optimizer?.customBenchmark);
     statText =
       uiState.opt.cloudBaselineMode === "estimates-only"
-        ? "Step 2 · Code & Spend Estimates Mode"
-        : `Step 2 · ${signedInCount} of ${activeProvs.length} provider${activeProvs.length === 1 ? "" : "s"} signed in`;
+        ? "Step 2 of 3 · Code & Spend Estimates Mode"
+        : `Step 2 of 3 · ${signedInCount} of ${activeProvs.length} provider${activeProvs.length === 1 ? "" : "s"} signed in`;
     ctaId = "dock-opt-cloud-start";
-    ctaLabel = "Save Cloud Baselines &amp; Start Discovery →";
-    actionKey = "opt-cloud-start";
-    busyText = "Starting Discovery…";
-    sentText = "Discovery Sent";
-    sendsPrompt = true;
+    if (benchNeedsSetup) {
+      ctaLabel = "Next: Benchmark Setup →";
+      actionKey = "opt-cloud-start";
+      busyText = "Scanning Benchmarks…";
+      sentText = "Saved";
+      sendsPrompt = false;
+    } else {
+      ctaLabel = fbRefineNext
+        ? "Save Cloud &amp; Refine Feature Task →"
+        : "Save Cloud Baselines &amp; Start Discovery →";
+      actionKey = "opt-cloud-start";
+      busyText = fbRefineNext ? "Saving Cloud…" : "Starting Discovery…";
+      sentText = fbRefineNext ? "Cloud Saved" : "Discovery Sent";
+      sendsPrompt = !fbRefineNext;
+    }
+  } else if (uiState.screen === "optimizer" && uiState.opt.view === "benchmark-setup") {
+    const cb = p.optimizer?.customBenchmark;
+    const status = cb?.status || "idle";
+    const showCloud = Boolean(uiState.opt.criteriaDraft.cost || p.optimizer?.criteria?.goals?.cost);
+    const stepPrefix = showCloud ? "Step 3 of 3" : "Step 2 of 2";
+    const fbRefineNext = isFbRefinementPendingAfterGoals(p);
+    const showStateA = uiState.opt.benchEditMode || status === "idle" || status === "draft";
+    if (showStateA) {
+      const detected = Array.isArray(cb?.detectedBenchmarks) ? cb.detectedBenchmarks : [];
+      const hasDetected = detected.length > 0;
+      const effectiveMode: BenchmarkSetupMode =
+        !hasDetected && (uiState.opt.benchMode === "existing" || uiState.opt.benchMode === "both")
+          ? "build-custom"
+          : uiState.opt.benchMode;
+      const isBuildingCustom = effectiveMode === "build-custom" || effectiveMode === "both";
+      const selectedSet = new Set(uiState.opt.benchSelectedExisting);
+      const selectedDetectedCount = detected.filter((d) => selectedSet.has(d.command || d.path || d.id)).length;
+      const missingExisting = (effectiveMode === "existing" || effectiveMode === "both") && selectedDetectedCount === 0;
+      statText = isBuildingCustom
+        ? `${stepPrefix} · Custom Benchmark (${uiState.opt.benchSaveLocation === "campaign-only" ? "Temporary" : "benchmarks/"})`
+        : `${stepPrefix} · ${selectedDetectedCount} Existing Benchmark${selectedDetectedCount === 1 ? "" : "s"}`;
+      ctaId = "dock-opt-bench-save";
+      ctaLabel = isBuildingCustom ? "Save &amp; Build Custom Benchmark →" : "Confirm Benchmarks &amp; Continue →";
+      actionKey = "opt-bench-save";
+      busyText = isBuildingCustom ? "Starting Builder…" : fbRefineNext ? "Saving…" : "Starting Discovery…";
+      sentText = isBuildingCustom ? "Sent to Gemini" : fbRefineNext ? "Saved" : "Discovery Sent";
+      sendsPrompt = isBuildingCustom || !fbRefineNext;
+      if (missingExisting) ctaExtraAttrs = "disabled";
+    } else if (status === "designing") {
+      statText = `${stepPrefix} · Calibrating custom benchmark (≥4× untouched runs)…`;
+      ctaId = "dock-opt-bench-refresh";
+      ctaLabel = "↻ Refresh Now";
+      actionKey = "opt-bench-refresh";
+      busyText = "Refreshing…";
+      sentText = "Checked ✓";
+    } else if (status === "ready-for-approval") {
+      const cal = cb?.calibration;
+      statText =
+        cal && cal.cvPct != null
+          ? `Calibrated (${cal.count}× runs · CV ${cal.cvPct}% · ${cal.stable ? "Stable ✓" : "High Variance"})`
+          : "Custom benchmark ready for review & SHA-256 hash-lock";
+      ctaId = "dock-opt-bench-approve";
+      ctaLabel = "Approve &amp; SHA-256 Hash-Lock Benchmark →";
+      actionKey = "opt-bench-approve";
+      busyText = "Hash-Locking…";
+      sentText = "Hash-Locked ✓";
+      sendsPrompt = !fbRefineNext;
+    } else if (status === "locked") {
+      statText = "Benchmark SHA-256 Hash-Locked · Read-Only ✓";
+      ctaId = "dock-opt-bench-continue";
+      ctaLabel = "Continue to Targets →";
+      ctaExtraAttrs = `data-opt-view="targets"`;
+    }
   } else if (uiState.screen === "optimizer" && p.optimizer?.has_campaign) {
     const opt = p.optimizer;
     const wins: any[] = opt.wins || [];
@@ -1601,6 +1993,15 @@ function isShowingDedicatedLaunchCard(): boolean {
   if (!p) return false;
   const wf = p.workflow;
   if (uiState.screen === "feature-builder" && !p.featureBuilder?.hasContract) {
+    const refStatus = p.featureBuilder?.refinement?.status || "idle";
+    if (
+      uiState.fb.view === "refine" ||
+      refStatus === "idle" ||
+      refStatus === "interviewing" ||
+      refStatus === "spec-ready"
+    ) {
+      return false;
+    }
     return Boolean((wf.confirmed && wf.tools.featureBuilder) || (p.activity?.active && p.activity.tool === "feature-builder"));
   }
   if (uiState.screen === "optimizer" && !p.optimizer?.has_campaign) {
@@ -1966,6 +2367,10 @@ function render(): void {
   }
   const liveRej = document.getElementById("details-opt-rejected") as HTMLDetailsElement | null;
   if (liveRej) uiState.opt.rejectedOpen = liveRej.open;
+  const liveRefineFacts = document.getElementById("details-fb-refine-facts") as HTMLDetailsElement | null;
+  if (liveRefineFacts) uiState.fb.refineFactsOpen = liveRefineFacts.open;
+  const liveRefineHistory = document.getElementById("details-fb-refine-history") as HTMLDetailsElement | null;
+  if (liveRefineHistory) uiState.fb.refineHistoryOpen = liveRefineHistory.open;
 
   if (!uiState.payload) {
     root.innerHTML = `
@@ -2237,12 +2642,17 @@ async function handleConfirmWorkflow(): Promise<void> {
   }
 
   const optGoalsFirstBeforeCall =
-    !uiState.setup.featureBuilder &&
     uiState.setup.optimizer &&
     !Boolean(
       uiState.payload?.optimizer?.criteria?.confirmed ||
         uiState.payload?.workflow?.optimizationCriteria?.confirmed
     );
+  const fbRefineFirstBeforeCall =
+    !optGoalsFirstBeforeCall &&
+    uiState.setup.featureBuilder &&
+    !uiState.payload?.featureBuilder?.hasContract &&
+    (uiState.payload?.featureBuilder?.refinement?.status || "idle") === "idle";
+  const wizardStepBeforeCall = optGoalsFirstBeforeCall || fbRefineFirstBeforeCall;
 
   await runGuardedAction(
     "confirm-workflow",
@@ -2279,23 +2689,43 @@ async function handleConfirmWorkflow(): Promise<void> {
 
         const p = uiState.payload!.project;
         const wf = uiState.payload!.workflow;
-        const firstStage = wf.order[0];
         const optCriteriaConfirmed = Boolean(
           uiState.payload?.optimizer?.criteria?.confirmed || wf.optimizationCriteria?.confirmed
         );
+        const fbRefStatus = uiState.payload?.featureBuilder?.refinement?.status || "idle";
 
-        // Dedicated Optimizer Step 1 handoff: let user pick Optimization Goals (and Cloud Baselines) BEFORE discovery starts!
-        if (firstStage === "optimizer" && !optCriteriaConfirmed) {
+        // Dedicated Optimizer Step 1 handoff: let user pick Optimization Goals (and Cloud Baselines) BEFORE Feature Builder Refinement or Discovery!
+        if (wf.tools.optimizer && !optCriteriaConfirmed) {
           uiState.screen = "optimizer";
           uiState.opt.view = "criteria";
           uiState.opt.freshAssessmentPending = uiState.setup.assessmentDecision === "fresh";
           setFeedbackBanner(
             "royal",
             "Tools Confirmed · Next Step",
-            "Pick your Optimization Goals before discovery starts",
-            "Choose Speed, Hardware Efficiency, and/or Lower Costs below. If you select Lower Costs, we'll connect your cloud providers next for a real usage baseline."
+            "Pick your Optimization Goals before building or discovery starts",
+            wf.tools.featureBuilder
+              ? "Choose Speed, Hardware Efficiency, and/or Lower Costs below (and cloud baselines if lowering costs). Right after that, you'll refine your Feature Builder task before Stage 1 starts."
+              : "Choose Speed, Hardware Efficiency, and/or Lower Costs below. If you select Lower Costs, we'll connect your cloud providers next for a real usage baseline."
           );
           showToast("Tools confirmed — pick your Optimization Goals next", "success");
+          return true;
+        }
+
+        // Dedicated Feature Builder Phase 0 handoff: ask whether the user wants in-UI Grill Me+ refinement or to skip straight to building!
+        if (wf.tools.featureBuilder && !uiState.payload?.featureBuilder?.hasContract && fbRefStatus === "idle") {
+          uiState.screen = "feature-builder";
+          uiState.fb.view = "refine";
+          if (!uiState.fb.refineBriefDirty) {
+            uiState.fb.refineBriefDraft =
+              uiState.payload?.featureBuilder?.refinement?.taskBrief || wf.taskBrief || uiState.setup.taskBrief || "";
+          }
+          setFeedbackBanner(
+            "royal",
+            "Tools Confirmed · Next Step",
+            "Refine your Feature Builder task or skip straight to building",
+            "Decide below whether Gemini should ask codebase-grounded refinement questions (one at a time, right here in this pane) or jump straight into building."
+          );
+          showToast("Tools confirmed — refine your Feature Builder task next", "success");
           return true;
         }
 
@@ -2392,7 +2822,7 @@ async function handleConfirmWorkflow(): Promise<void> {
         return false;
       }
     },
-    optGoalsFirstBeforeCall
+    wizardStepBeforeCall
       ? {
           cooldownMs: 2000,
           sendsPrompt: false,
@@ -2981,16 +3411,36 @@ function bindEvents(): void {
     btn.addEventListener("click", () => {
       const next = btn.dataset.handoffNext as TopScreen;
       const pCur = uiState.payload!;
-      if (next === "optimizer" && !pCur.optimizer?.criteria?.confirmed) {
+      if (next === "optimizer" && !optCriteriaWizardComplete(pCur)) {
         navigateToScreen("optimizer");
-        uiState.opt.view = "criteria";
-        setFeedbackBanner(
-          "royal",
-          "Next Stage · 2. Optimizer",
-          "Pick your Optimization Goals before discovery starts",
-          "Select Speed, Hardware Efficiency, and/or Lower Costs below so Optimizer benchmarks the exact outcomes you care about."
-        );
-        showToast("Pick your Optimization Goals next", "success");
+        if (!pCur.optimizer?.criteria?.confirmed) {
+          uiState.opt.view = "criteria";
+          setFeedbackBanner(
+            "royal",
+            "Next Stage · 2. Optimizer",
+            "Pick your Optimization Goals before discovery starts",
+            "Select Speed, Hardware Efficiency, and/or Lower Costs below so Optimizer benchmarks the exact outcomes you care about."
+          );
+          showToast("Pick your Optimization Goals next", "success");
+        } else if (pCur.optimizer?.criteria?.goals?.cost && !pCur.optimizer?.cloudBaselines?.confirmed) {
+          uiState.opt.view = "cloud";
+          setFeedbackBanner(
+            "royal",
+            "Next Stage · 2. Optimizer",
+            "Connect your cloud providers before discovery starts",
+            "Review your cloud providers or spend estimates below, then set up your benchmark harness."
+          );
+          showToast("Confirm Cloud Baselines next", "success");
+        } else {
+          uiState.opt.view = "benchmark-setup";
+          setFeedbackBanner(
+            "royal",
+            "Next Stage · 2. Optimizer",
+            "Confirm or build your SHA-256 hash-locked benchmark harness",
+            "Reuse existing repo benchmarks or let Gemini build and calibrate a custom benchmark harness before discovery starts."
+          );
+          showToast("Set up your benchmark harness next", "success");
+        }
         render();
         return;
       }
@@ -3083,11 +3533,580 @@ function bindEvents(): void {
     }
   });
   document.querySelectorAll<HTMLElement>("[data-fb-open-req]").forEach((card) => {
-    card.addEventListener("click", () => {
+    card.addEventListener("click", (e) => {
+      e.stopPropagation();
       uiState.fb.drawerReqId = card.dataset.fbOpenReq || null;
       uiState.fb.drawerTab = "thread";
       if (uiState.fb.drawerReqId) ensureFbScreenshotsLoaded(uiState.fb.drawerReqId);
       render();
+    });
+  });
+
+  // ── FEATURE BUILDER IN-UI GRILL ME+ TASK REFINEMENT EVENTS ────────────────
+  document.querySelectorAll<HTMLElement>("[data-fb-refine-choice]").forEach((card) => {
+    const selectChoice = () => {
+      const ch = card.dataset.fbRefineChoice === "no" ? "no" : "yes";
+      uiState.fb.refineChoice = ch;
+      render();
+    };
+    card.addEventListener("click", selectChoice);
+    card.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        selectChoice();
+      }
+    });
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-fb-refine-mode]").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const mode: FbRefinementMode = btn.dataset.fbRefineMode === "deep" ? "deep" : "quick";
+      uiState.fb.refineChoice = "yes";
+      uiState.fb.refineMode = mode;
+      render();
+    });
+  });
+
+  document.getElementById("fb-refine-brief")?.addEventListener("input", (e) => {
+    uiState.fb.refineBriefDraft = (e.target as HTMLTextAreaElement).value;
+    uiState.fb.refineBriefDirty = true;
+  });
+
+  const handleFbRefineStart = () =>
+    runGuardedAction(
+      "fb-refine-start",
+      async () => {
+        const p = uiState.payload!;
+        const ref = p.featureBuilder?.refinement;
+        const brief = (
+          uiState.fb.refineBriefDirty
+            ? uiState.fb.refineBriefDraft
+            : ref?.taskBrief || p.workflow?.taskBrief || uiState.setup.taskBrief || ""
+        ).trim();
+        const isYes = uiState.fb.refineChoice === "yes";
+        const mode = uiState.fb.refineMode;
+
+        try {
+          if (isYes) {
+            if (uiState.canServerTools) {
+              const res = await callServer("fb_configure_refinement", {
+                action: "start",
+                mode,
+                taskBrief: brief,
+              });
+              uiState.fb.refineBriefDirty = false;
+              if (res) syncDraftsFromPayload(res, false);
+            } else if (uiState.payload?.featureBuilder) {
+              const nowIso = new Date().toISOString();
+              uiState.fb.refineBriefDirty = false;
+              uiState.payload.featureBuilder.refinement = {
+                ...(uiState.payload.featureBuilder.refinement || {
+                  branches: [],
+                  codebaseFacts: [],
+                  history: [],
+                  userNotes: "",
+                  approvedAt: null,
+                }),
+                status: "interviewing",
+                mode,
+                taskBrief: brief,
+                pendingQuestion: null,
+                spec: null,
+                awaitingAgent: true,
+                awaitingMessage: "Studying codebase & mapping design-tree branches for Question 1…",
+                startedAt: nowIso,
+                updatedAt: nowIso,
+              };
+            }
+            uiState.fb.view = "refine";
+            const modeDesc =
+              mode === "deep"
+                ? "Deep Grill (walk every dependent branch of the design tree — edge cases, error states, UX details, non-goals, and protected areas)"
+                : "Quick Mode (resolve the 3–5 highest-leverage architectural, UX, and edge-case decisions)";
+            const prompt = [
+              `[Feature Builder · Phase 0 In-UI Grill Me+ Task Refinement] Start a codebase-grounded task refinement interview for **${p.project.projectName}** (${p.project.platformLabel}):`,
+              ...buildFbWorkflowContextLines(p),
+              brief ? `- Task Brief: ${brief}` : "- Task Brief: (use the request in this thread)",
+              `- Refinement Depth: **${modeDesc}**`,
+              `\nInstructions:`,
+              `1. Read \`skills/feature-builder/references/GRILL-ME-REFINEMENT.md\` first.`,
+              `2. Call \`bs_get_context_map\` and read the relevant files/screens/routes/types in the codebase FIRST so you never ask anything already answered by code.`,
+              `3. Map 3–5 dependency-ordered design-tree \`branches\` and record concrete \`codebaseFacts\` (with \`file:line\` citations).`,
+              `4. Push **Question #1** directly into the Builder Suite UI using \`fb_ask_refinement_question\` (with \`whyItMatters\`, 2–4 concrete \`options\` with \`recommended: true\` on the strongest codebase-grounded choice, and \`allowCustom: true\`), then refresh \`open_builder_suite({ screen: "feature-builder", subview: "refine" })\`.`,
+              `5. Do NOT dump a wall of questions into chat — post a concise 1-line note pointing me to the question card in the Builder Suite pane and pause for my selection.`,
+            ].join("\n");
+
+            const outcome = await sendThreadMessage(prompt, "fb-refine-start");
+            if (outcome === "sent") {
+              setFeedbackBanner(
+                "royal",
+                "Refinement Started ✓",
+                `Gemini is studying ${p.project.projectName} for Question #1`,
+                "Your first codebase-grounded question card will appear right here automatically — nothing needed in chat.",
+                true
+              );
+              showToast("Started Grill Me+ task refinement interview ✓", "success");
+            }
+            return outcome === "sent" || outcome === "deduped";
+          }
+
+          // Skip refinement questions and start Feature Builder immediately!
+          if (uiState.canServerTools) {
+            const res = await callServer("fb_configure_refinement", {
+              action: "skip",
+              taskBrief: brief,
+            });
+            uiState.fb.refineBriefDirty = false;
+            if (res) syncDraftsFromPayload(res, false);
+            try {
+              const upd = await callServer("bs_update_progress", {
+                tool: "feature-builder",
+                kind: "launching",
+                title: `Starting 1. Feature Builder on ${p.project.projectName}…`,
+                step: "Skipped Phase 0 refinement — capturing baseline & seeding 2. Tasks…",
+                percent: 15,
+              });
+              if (upd) syncDraftsFromPayload(upd, false);
+            } catch (progressErr) {
+              const progressMsg = progressErr instanceof Error ? progressErr.message : String(progressErr);
+              showToast(`Progress update warning: ${progressMsg}`, "default");
+            }
+          } else if (uiState.payload?.featureBuilder) {
+            const nowIso = new Date().toISOString();
+            uiState.fb.refineBriefDirty = false;
+            uiState.payload.featureBuilder.refinement = {
+              ...(uiState.payload.featureBuilder.refinement || {
+                mode: "quick",
+                branches: [],
+                codebaseFacts: [],
+                history: [],
+                spec: null,
+                userNotes: "",
+                startedAt: null,
+                approvedAt: null,
+              }),
+              status: "skipped",
+              taskBrief: brief,
+              pendingQuestion: null,
+              awaitingAgent: false,
+              awaitingMessage: "",
+              updatedAt: nowIso,
+            };
+          }
+          uiState.fb.view = "table";
+
+          const skipPrompt = [
+            `Start **1. Feature Builder** on **${p.project.projectName}** (${p.project.platformLabel}) — user chose to **skip Phase 0 refinement questions** and start building directly:`,
+            ...buildFbWorkflowContextLines(p),
+            brief ? `- Task Brief: ${brief}` : null,
+            `\nPlease capture the Phase 1 baseline, initialize the contract & atomic requirements (\`REQ-01..REQ-N\`), keep **2. Tasks** (\`subview: "table"\`) live-updated (\`IN_PROGRESS\` via \`fb_update_requirement\` while working so the spinning indicator shows, and \`PASS\` via \`fb_record_check\` once live-verified so the green checkmark shows), stream progress via \`bs_update_progress\`, and call \`open_builder_suite({ screen: "feature-builder", subview: "table" })\`.`,
+          ]
+            .filter(Boolean)
+            .join("\n");
+
+          const outcome = await sendThreadMessage(skipPrompt, "workflow-launch");
+          if (outcome === "sent") {
+            setFeedbackBanner(
+              "success",
+              "Building Started ✓",
+              `Skipped refinement — Gemini is starting 1. Feature Builder on ${p.project.projectName}`,
+              "Your 2. Tasks PM to-do list will populate automatically with live spinners and green checkmarks as each task is verified.",
+              true
+            );
+            showToast("Skipped refinement — started Feature Builder ✓", "success");
+          }
+          return outcome === "sent" || outcome === "deduped";
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          setFeedbackBanner("error", "Could Not Start", "Could not save Feature Builder refinement choice", msg);
+          showToast(msg, "error");
+          return false;
+        }
+      },
+      { cooldownMs: 12_000, alsoCooldownKeys: ["btn-fb-start-thread"], sendsPrompt: true, setGlobalBusy: true }
+    );
+
+  document.getElementById("btn-fb-refine-start")?.addEventListener("click", handleFbRefineStart);
+  document.getElementById("dock-fb-refine-start")?.addEventListener("click", handleFbRefineStart);
+
+  document.querySelectorAll<HTMLElement>("[data-fb-q-opt]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const optId = btn.dataset.fbQOpt || "";
+      const qId = btn.dataset.questionId || "";
+      const isMulti = btn.dataset.multi === "true";
+      if (!optId || !qId) return;
+      const cur = uiState.fb.refineSelectedOptions[qId] || [];
+      if (isMulti) {
+        uiState.fb.refineSelectedOptions[qId] = cur.includes(optId)
+          ? cur.filter((id) => id !== optId)
+          : [...cur, optId];
+      } else {
+        uiState.fb.refineSelectedOptions[qId] = [optId];
+      }
+      render();
+    });
+  });
+
+  document.getElementById("fb-refine-custom-answer")?.addEventListener("input", (e) => {
+    const el = e.target as HTMLTextAreaElement;
+    const qId = el.dataset.questionId || uiState.payload?.featureBuilder?.refinement?.pendingQuestion?.id || "";
+    if (!qId) return;
+    uiState.fb.refineCustomDrafts[qId] = el.value;
+    const hasSel = (uiState.fb.refineSelectedOptions[qId] || []).length > 0;
+    const canSubmit = hasSel || el.value.trim().length > 0;
+    const submitBtn = document.getElementById("btn-fb-refine-submit-answer") as HTMLButtonElement | null;
+    if (submitBtn && !inFlightActions.has("fb-refine-submit-answer") && getCooldownRemainingSec("fb-refine-submit-answer") === 0) {
+      submitBtn.disabled = !canSubmit;
+    }
+    const dockSubmitBtn = document.getElementById("dock-fb-refine-submit-answer") as HTMLButtonElement | null;
+    if (dockSubmitBtn && !inFlightActions.has("fb-refine-submit-answer") && getCooldownRemainingSec("fb-refine-submit-answer") === 0) {
+      dockSubmitBtn.disabled = !canSubmit;
+    }
+  });
+
+  const handleFbRefineSubmitAnswer = () => {
+    const q = uiState.payload?.featureBuilder?.refinement?.pendingQuestion;
+    if (!q) return;
+    const selectedOptionIds = uiState.fb.refineSelectedOptions[q.id] || [];
+    const customAnswer = (uiState.fb.refineCustomDrafts[q.id] || "").trim();
+    if (selectedOptionIds.length === 0 && !customAnswer) {
+      showToast("Pick at least one option or enter a custom answer first.", "error");
+      return;
+    }
+    const selectedLabels = (q.options || [])
+      .filter((o) => selectedOptionIds.includes(o.id))
+      .map((o) => o.label);
+
+    return runGuardedAction(
+      "fb-refine-submit-answer",
+      async () => {
+        const qNum = (uiState.payload?.featureBuilder?.refinement?.history?.length || 0) + 1;
+        try {
+          if (uiState.canServerTools) {
+            const res = await callServer("fb_answer_refinement", {
+              questionId: q.id,
+              selectedOptionIds,
+              customAnswer: customAnswer || undefined,
+            });
+            if (res) syncDraftsFromPayload(res, false);
+          } else if (uiState.payload?.featureBuilder?.refinement) {
+            const nowIso = new Date().toISOString();
+            const refObj = uiState.payload.featureBuilder.refinement;
+            const summaryParts = [...selectedLabels];
+            if (customAnswer) summaryParts.push(customAnswer);
+            refObj.history = [
+              ...(refObj.history || []),
+              {
+                id: q.id,
+                branchId: q.branchId,
+                branchTitle: q.branchTitle,
+                question: q.question,
+                whyItMatters: q.whyItMatters,
+                selectedOptionIds,
+                selectedLabels,
+                customAnswer: customAnswer || undefined,
+                answerSummary: summaryParts.join(" — "),
+                answeredAt: nowIso,
+              },
+            ];
+            refObj.pendingQuestion = null;
+            refObj.awaitingAgent = true;
+            refObj.awaitingMessage = "Analyzing your answer & mapping the next design branch…";
+            refObj.updatedAt = nowIso;
+          }
+          delete uiState.fb.refineSelectedOptions[q.id];
+          delete uiState.fb.refineCustomDrafts[q.id];
+          uiState.fb.view = "refine";
+
+          const answerParts = [
+            selectedLabels.length > 0 ? `Selected: **${selectedLabels.join(" + ")}**` : null,
+            customAnswer ? `Custom nuance: ${customAnswer}` : null,
+          ].filter(Boolean);
+
+          const prompt = [
+            `[Feature Builder Refinement · Answer to Question #${qNum}${q.branchTitle ? ` (${q.branchTitle})` : ""}]`,
+            `- Question: ${q.question}`,
+            `- User Answer: ${answerParts.join(" · ")}`,
+            `\nPlease inspect any newly relevant files if needed, update the design-tree branches, and either push the next single codebase-grounded question via \`fb_ask_refinement_question\` (if meaningful ambiguity remains) OR compile the Refined Task Spec via \`fb_finalize_refinement\` (with \`decisions\`, \`edgeCases\`, \`nonGoals\`, \`protectedAreas\`, and atomic \`proposedRequirements\`), then refresh \`open_builder_suite({ screen: "feature-builder", subview: "refine" })\`.`,
+          ].join("\n");
+
+          const outcome = await sendThreadMessage(prompt);
+          if (outcome === "sent") {
+            setFeedbackBanner(
+              "royal",
+              "Answer Recorded ✓",
+              `Sent answer for Question #${qNum} — Gemini is preparing the next step`,
+              "Either the next refinement question or your compiled Refined Task Spec will appear right here automatically.",
+              true
+            );
+            showToast(`Submitted answer for Question #${qNum} ✓`, "success");
+          }
+          return outcome === "sent" || outcome === "deduped";
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          showToast(msg, "error");
+          return false;
+        }
+      },
+      { cooldownMs: 4000, sendsPrompt: true }
+    );
+  };
+
+  document.getElementById("btn-fb-refine-submit-answer")?.addEventListener("click", handleFbRefineSubmitAnswer);
+  document.getElementById("dock-fb-refine-submit-answer")?.addEventListener("click", handleFbRefineSubmitAnswer);
+
+  const handleFbRefineFinishEarly = () =>
+    runGuardedAction(
+      "fb-refine-finish-early",
+      async () => {
+        try {
+          if (uiState.canServerTools) {
+            const res = await callServer("fb_configure_refinement", { action: "finish-early" });
+            if (res) syncDraftsFromPayload(res, false);
+          } else if (uiState.payload?.featureBuilder?.refinement) {
+            const refObj = uiState.payload.featureBuilder.refinement;
+            refObj.pendingQuestion = null;
+            refObj.awaitingAgent = true;
+            refObj.awaitingMessage = "Compiling your Refined Task Spec from locked decisions…";
+            refObj.updatedAt = new Date().toISOString();
+          }
+          uiState.fb.view = "refine";
+          const prompt = [
+            `[Feature Builder Refinement · Stop Asking & Compile Spec Now]`,
+            `I have answered enough questions — please stop asking further refinement questions immediately.`,
+            `Call \`fb_finalize_refinement\` now using all locked decisions from my answers (plus explicit, sensible codebase-grounded defaults for any remaining minor branches), including concrete \`decisions\`, \`edgeCases\`, \`nonGoals\`, \`protectedAreas\`, and atomic \`proposedRequirements\`, then refresh \`open_builder_suite({ screen: "feature-builder", subview: "refine" })\`.`,
+          ].join("\n");
+          const outcome = await sendThreadMessage(prompt);
+          if (outcome === "sent") {
+            setFeedbackBanner(
+              "royal",
+              "Compiling Spec…",
+              "Asked Gemini to lock your Refined Task Spec now",
+              "Your structured spec and proposed task list will appear right here automatically for 1-click approval.",
+              true
+            );
+            showToast("Compiling your Refined Task Spec now ✓", "success");
+          }
+          return outcome === "sent" || outcome === "deduped";
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          showToast(msg, "error");
+          return false;
+        }
+      },
+      { cooldownMs: 6000, sendsPrompt: true }
+    );
+
+  document.querySelectorAll<HTMLElement>("[data-fb-refine-finish-early]").forEach((btn) => {
+    btn.addEventListener("click", handleFbRefineFinishEarly);
+  });
+
+  document.getElementById("fb-refine-spec-notes")?.addEventListener("input", (e) => {
+    uiState.fb.refineSpecNotesDraft = (e.target as HTMLInputElement).value;
+    uiState.fb.refineSpecNotesDirty = true;
+  });
+
+  const handleFbRefineApprove = () =>
+    runGuardedAction(
+      "fb-refine-approve",
+      async () => {
+        const p = uiState.payload!;
+        const ref = p.featureBuilder?.refinement;
+        const userNotes = (
+          uiState.fb.refineSpecNotesDirty ? uiState.fb.refineSpecNotesDraft : ref?.userNotes || ""
+        ).trim();
+        try {
+          if (uiState.canServerTools) {
+            const res = await callServer("fb_approve_refinement", {
+              userNotes: userNotes || undefined,
+            });
+            uiState.fb.refineSpecNotesDirty = false;
+            if (res) syncDraftsFromPayload(res, false);
+          } else if (uiState.payload?.featureBuilder?.refinement) {
+            const nowIso = new Date().toISOString();
+            const refObj = uiState.payload.featureBuilder.refinement;
+            refObj.status = "approved";
+            refObj.userNotes = userNotes;
+            refObj.approvedAt = nowIso;
+            refObj.updatedAt = nowIso;
+            refObj.awaitingAgent = false;
+            refObj.awaitingMessage = "";
+          }
+          uiState.fb.view = "table";
+
+          const spec = uiState.payload?.featureBuilder?.refinement?.spec;
+          const seededCount =
+            uiState.payload?.featureBuilder?.ledger?.requirements?.length ||
+            spec?.proposedRequirements?.length ||
+            0;
+          const prompt = [
+            `[Feature Builder · Refined Task Spec Approved — Start Building Now]`,
+            `Approved Refined Task Spec **${spec?.title || p.project.projectName}** (${seededCount} atomic task${seededCount === 1 ? "" : "s"} seeded in **2. Tasks**):`,
+            ...buildFbWorkflowContextLines(p),
+            spec?.goal ? `- Goal: ${spec.goal}` : null,
+            userNotes ? `- Final User Notes: ${userNotes}` : null,
+            `- **Gate G3 Alignment is ALREADY APPROVED** via the Refined Task Spec — do NOT re-interview me in Phase 3.`,
+            `\nPlease proceed directly to Phase 1 Baseline + Phase 4 Implementation & Live Verification:`,
+            `- Before editing each task, mark it \`IN_PROGRESS\` via \`fb_update_requirement\` so **2. Tasks** shows the live spinning indicator.`,
+            `- Once live-verified, record \`PASS\` via \`fb_record_check\` so **2. Tasks** shows the green checkmark.`,
+            `- Stream progress via \`bs_update_progress\` and keep \`open_builder_suite({ screen: "feature-builder", subview: "table" })\` updated.`,
+          ]
+            .filter(Boolean)
+            .join("\n");
+
+          const outcome = await sendThreadMessage(prompt, "workflow-launch");
+          if (outcome === "sent") {
+            setFeedbackBanner(
+              "success",
+              "Spec Approved · Building Started ✓",
+              `Seeded ${seededCount} task${seededCount === 1 ? "" : "s"} into 2. Tasks — Gemini is building now`,
+              "Gate G3 Alignment is auto-cleared. Watch live spinners and green checkmarks update in 2. Tasks below.",
+              true
+            );
+            showToast("Spec approved — building started in 2. Tasks ✓", "success");
+          }
+          return outcome === "sent" || outcome === "deduped";
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          showToast(msg, "error");
+          return false;
+        }
+      },
+      { cooldownMs: 12_000, alsoCooldownKeys: ["btn-fb-start-thread"], sendsPrompt: true, setGlobalBusy: true }
+    );
+
+  document.getElementById("btn-fb-refine-approve")?.addEventListener("click", handleFbRefineApprove);
+  document.getElementById("dock-fb-refine-approve")?.addEventListener("click", handleFbRefineApprove);
+
+  document.getElementById("btn-fb-refine-reopen")?.addEventListener("click", () =>
+    runGuardedAction(
+      "fb-refine-reopen",
+      async () => {
+        const notes = (
+          uiState.fb.refineSpecNotesDirty
+            ? uiState.fb.refineSpecNotesDraft
+            : uiState.payload?.featureBuilder?.refinement?.userNotes || ""
+        ).trim();
+        try {
+          if (uiState.canServerTools) {
+            const res = await callServer("fb_configure_refinement", { action: "reopen" });
+            if (res) syncDraftsFromPayload(res, false);
+          } else if (uiState.payload?.featureBuilder?.refinement) {
+            const refObj = uiState.payload.featureBuilder.refinement;
+            refObj.status = "interviewing";
+            refObj.pendingQuestion = null;
+            refObj.awaitingAgent = true;
+            refObj.awaitingMessage = "Preparing follow-up refinement question…";
+            refObj.updatedAt = new Date().toISOString();
+          }
+          uiState.fb.view = "refine";
+          const prompt = [
+            `[Feature Builder Refinement · Reopen for Follow-Up Question]`,
+            notes ? `- User Note: ${notes}` : null,
+            `Please ask one focused follow-up refinement question via \`fb_ask_refinement_question\` (based on the current spec and my note above) and refresh \`open_builder_suite({ screen: "feature-builder", subview: "refine" })\`.`,
+          ]
+            .filter(Boolean)
+            .join("\n");
+          const outcome = await sendThreadMessage(prompt);
+          if (outcome === "sent") {
+            setFeedbackBanner(
+              "royal",
+              "Reopened Interview ✓",
+              "Asked Gemini for a follow-up refinement question",
+              "The follow-up question card will appear right here automatically.",
+              true
+            );
+            showToast("Reopened refinement for a follow-up question ✓", "success");
+          }
+          return outcome === "sent" || outcome === "deduped";
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          showToast(msg, "error");
+          return false;
+        }
+      },
+      { cooldownMs: 6000, sendsPrompt: true }
+    )
+  );
+
+  document.getElementById("details-fb-refine-facts")?.addEventListener("toggle", (e) => {
+    uiState.fb.refineFactsOpen = (e.target as HTMLDetailsElement).open;
+  });
+  document.getElementById("details-fb-refine-history")?.addEventListener("toggle", (e) => {
+    uiState.fb.refineHistoryOpen = (e.target as HTMLDetailsElement).open;
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-fb-edit-fact]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const factId = btn.dataset.fbEditFact || "";
+      if (!factId) return;
+      const fact = (uiState.payload?.featureBuilder?.refinement?.codebaseFacts || []).find((f) => f.id === factId);
+      uiState.fb.refineEditingFactId = factId;
+      uiState.fb.refineFactDrafts[factId] = fact?.overriddenByUser || fact?.fact || "";
+      uiState.fb.refineFactsOpen = true;
+      render();
+    });
+  });
+
+  document.querySelectorAll<HTMLInputElement>("[data-fb-fact-input]").forEach((inp) => {
+    inp.addEventListener("input", () => {
+      const factId = inp.dataset.fbFactInput || "";
+      if (factId) uiState.fb.refineFactDrafts[factId] = inp.value;
+    });
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-fb-cancel-fact]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      uiState.fb.refineEditingFactId = null;
+      render();
+    });
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-fb-override-fact]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const factId = btn.dataset.fbOverrideFact || "";
+      if (!factId) return;
+      const overrideText = (uiState.fb.refineFactDrafts[factId] || "").trim();
+      if (!overrideText) {
+        showToast("Enter your correction before saving.", "error");
+        return;
+      }
+      return runGuardedAction(
+        `fb-override-fact:${factId}`,
+        async () => {
+          try {
+            if (uiState.canServerTools) {
+              const res = await callServer("fb_configure_refinement", {
+                action: "override-fact",
+                factId,
+                overrideText,
+              });
+              if (res) syncDraftsFromPayload(res, false);
+            } else if (uiState.payload?.featureBuilder?.refinement?.codebaseFacts) {
+              const target = uiState.payload.featureBuilder.refinement.codebaseFacts.find((f) => f.id === factId);
+              if (target) target.overriddenByUser = overrideText;
+            }
+            uiState.fb.refineEditingFactId = null;
+            uiState.fb.refineFactsOpen = true;
+            if (
+              uiState.payload?.featureBuilder?.refinement?.status === "interviewing" &&
+              uiState.canMessage
+            ) {
+              await sendThreadMessage(
+                `[Feature Builder Refinement · Codebase Fact Corrected (${factId})] Please treat this user correction as authoritative: ${overrideText}`
+              );
+            }
+            showToast("Saved codebase fact correction ✓", "success");
+            return true;
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            showToast(msg, "error");
+            return false;
+          }
+        },
+        { cooldownMs: 2000 }
+      );
     });
   });
   document.getElementById("btn-fb-close-drawer")?.addEventListener("click", () => {
@@ -3334,6 +4353,8 @@ function bindEvents(): void {
         uiState.fb.drawerReqId = null;
         uiState.fb.composerDraft = "";
         uiState.fb.alignFeedbackDraft = "";
+        uiState.fb.initializedRefineScopeKey = "";
+        resetLocalFbRefinementDrafts();
         uiState.ec.drawerCauseId = null;
         uiState.sec.drawerFingerprint = null;
         uiState.sec.configDirty = false;
@@ -3345,6 +4366,7 @@ function bindEvents(): void {
         uiState.opt.cloudDirty = false;
         uiState.opt.scopeDirtyForRerun = false;
         uiState.opt.freshAssessmentPending = false;
+        resetLocalOptBenchmarkDrafts();
         uiState.setup.blockerMessage = "";
         uiState.setup.branchTouched = false;
         uiState.setup.sourceExpanded = null;
@@ -3377,6 +4399,25 @@ function bindEvents(): void {
             lastCompletedActivity: null,
             agentNote: null,
             focusScreen: "setup-project",
+            featureBuilder: {
+              ...(uiState.payload.featureBuilder || { hasContract: false }),
+              refinement: {
+                status: "idle",
+                mode: "quick",
+                taskBrief: "",
+                branches: [],
+                codebaseFacts: [],
+                pendingQuestion: null,
+                history: [],
+                spec: null,
+                userNotes: "",
+                awaitingAgent: false,
+                awaitingMessage: "",
+                startedAt: null,
+                updatedAt: null,
+                approvedAt: null,
+              },
+            },
           };
           lastPollFingerprint = computePayloadFingerprint(uiState.payload);
         }
@@ -3625,6 +4666,47 @@ function bindEvents(): void {
     }
   };
 
+  const triggerBenchmarkDetection = async (): Promise<number> => {
+    if (!uiState.canServerTools) {
+      return uiState.payload?.optimizer?.customBenchmark?.detectedBenchmarks?.length || 0;
+    }
+    uiState.opt.benchDetecting = true;
+    render();
+    try {
+      const res = await callServer("opt_detect_benchmarks", {});
+      if (res) {
+        if (res.project && res.workflow) {
+          uiState.payload = res as SuitePayload;
+          lastPollFingerprint = computePayloadFingerprint(uiState.payload);
+        }
+        const bench: CustomBenchmarkState | undefined = res.optimizer?.customBenchmark;
+        if (bench) {
+          if (!uiState.opt.benchDirty) {
+            hydrateBenchmarkDraftFromState(bench);
+          } else {
+            // Preserve user's unsaved form text, but ensure mode isn't stuck on an impossible choice
+            const detected = Array.isArray(bench.detectedBenchmarks) ? bench.detectedBenchmarks : [];
+            if (detected.length === 0 && (uiState.opt.benchMode === "existing" || uiState.opt.benchMode === "both")) {
+              uiState.opt.benchMode = "build-custom";
+            } else if (detected.length > 0 && uiState.opt.benchSelectedExisting.length === 0) {
+              uiState.opt.benchSelectedExisting = detected
+                .map((d) => d.command || d.path || d.id)
+                .filter(Boolean);
+            }
+          }
+          return Array.isArray(bench.detectedBenchmarks) ? bench.detectedBenchmarks.length : 0;
+        }
+      }
+      return 0;
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err), "error");
+      return 0;
+    } finally {
+      uiState.opt.benchDetecting = false;
+      render();
+    }
+  };
+
   document.querySelectorAll<HTMLElement>("[data-opt-view]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const nextView = btn.dataset.optView as OptView;
@@ -3637,6 +4719,12 @@ function bindEvents(): void {
         uiState.canServerTools
       ) {
         triggerCloudDetection();
+      } else if (
+        nextView === "benchmark-setup" &&
+        !uiState.payload?.optimizer?.customBenchmark?.checkedAt &&
+        uiState.canServerTools
+      ) {
+        triggerBenchmarkDetection();
       }
     });
   });
@@ -3804,6 +4892,33 @@ function bindEvents(): void {
 
     const wasFresh = uiState.opt.freshAssessmentPending;
     uiState.opt.freshAssessmentPending = false;
+
+    // If Feature Builder is enabled and hasn't refined or started a contract yet, route straight to 1. Refine (Stage 1 runs BEFORE Optimizer Stage 2!)
+    if (isFbRefinementPendingAfterGoals(uiState.payload)) {
+      navigateToScreen("feature-builder");
+      uiState.fb.view = "refine";
+      if (!uiState.fb.refineBriefDirty) {
+        uiState.fb.refineBriefDraft =
+          uiState.payload?.featureBuilder?.refinement?.taskBrief ||
+          uiState.payload?.workflow?.taskBrief ||
+          uiState.setup.taskBrief ||
+          "";
+      }
+      setFeedbackBanner(
+        "royal",
+        includeCloudBaselines ? "Goals & Cloud Saved · Stage 1 Next" : "Optimization Goals Saved · Stage 1 Next",
+        "Now refine your Feature Builder task before building starts",
+        "Your Optimization Goals are locked in for Stage 2. Decide below whether Gemini should ask codebase-grounded refinement questions first or skip straight to building."
+      );
+      showToast(
+        includeCloudBaselines
+          ? "Saved cloud baselines — refine your Feature Builder task next ✓"
+          : "Saved optimization goals — refine your Feature Builder task next ✓",
+        "success"
+      );
+      return true;
+    }
+
     const sc = p.workflow.optimizerScope === "entire-app" ? "Entire App" : "Task-Related Area Only";
     const upd = await callServer("bs_update_progress", {
       tool: "optimizer",
@@ -3854,19 +4969,110 @@ function bindEvents(): void {
     return outcome === "sent" || outcome === "deduped";
   };
 
-  const handleCriteriaStart = () =>
-    runGuardedAction(
+  const saveGoalsAndGoToBenchmarkSetup = async (includeCloudBaselines: boolean): Promise<boolean> => {
+    const d = uiState.opt.criteriaDraft;
+    if (!d.performance && !d.efficiency && !d.cost) {
+      showToast("Select at least one optimization goal first.", "error");
+      return false;
+    }
+    if (uiState.canServerTools) {
+      const savedCriteria = await callServer("opt_save_criteria", {
+        performance: d.performance,
+        efficiency: d.efficiency,
+        cost: d.cost,
+        tradeoffPriority: d.tradeoffPriority,
+        notes: d.notes.trim(),
+        perTargetTradeoffs: uiState.opt.perTargetTradeoffs,
+        confirmed: true,
+      });
+      if (savedCriteria) {
+        uiState.opt.criteriaDirty = false;
+        syncDraftsFromPayload(savedCriteria, false);
+      }
+      if (includeCloudBaselines) {
+        const budgetNum =
+          uiState.opt.cloudCustomBudgetUsd.trim() === ""
+            ? null
+            : Number(uiState.opt.cloudCustomBudgetUsd.trim());
+        const savedCloud = await callServer("opt_save_cloud_baselines", {
+          baselineMode: uiState.opt.cloudBaselineMode,
+          providers: serializeCloudProvidersDraft(uiState.opt.cloudProvidersDraft),
+          customMonthlyBudgetUsd: budgetNum !== null && Number.isFinite(budgetNum) ? budgetNum : null,
+          billingNotes: uiState.opt.cloudBillingNotes.trim(),
+          confirmed: true,
+        });
+        if (savedCloud) {
+          uiState.opt.cloudDirty = false;
+          syncDraftsFromPayload(savedCloud, false);
+        }
+      }
+    } else {
+      uiState.opt.criteriaDirty = false;
+      if (uiState.payload?.optimizer) {
+        uiState.payload.optimizer.criteria = {
+          confirmed: true,
+          confirmedAt: new Date().toISOString(),
+          goals: { performance: d.performance, efficiency: d.efficiency, cost: d.cost },
+          tradeoffPriority: d.tradeoffPriority,
+          notes: d.notes.trim(),
+          perTargetTradeoffs: { ...uiState.opt.perTargetTradeoffs },
+          updatedAt: new Date().toISOString(),
+        };
+        if (includeCloudBaselines) {
+          uiState.opt.cloudDirty = false;
+          uiState.payload.optimizer.cloudBaselines = {
+            confirmed: true,
+            confirmedAt: new Date().toISOString(),
+            checkedAt: uiState.opt.cloudCheckedAt,
+            baselineMode: uiState.opt.cloudBaselineMode,
+            providers: serializeCloudProvidersDraft(uiState.opt.cloudProvidersDraft) as any,
+            billingNotes: uiState.opt.cloudBillingNotes.trim(),
+            updatedAt: new Date().toISOString(),
+          };
+        }
+      }
+    }
+
+    uiState.opt.view = "benchmark-setup";
+    setFeedbackBanner(
+      "royal",
+      includeCloudBaselines ? "Step 2 Saved · Benchmark Setup" : "Step 1 Saved · Benchmark Setup",
+      "Choose an existing benchmark or build a SHA-256 hash-locked custom benchmark",
+      "Optimizer scans your repository for existing benchmark suites, or lets Gemini build and calibrate a deterministic custom harness automatically."
+    );
+    showToast(
+      includeCloudBaselines
+        ? "Cloud baselines saved — set up your benchmark harness next ✓"
+        : "Goals saved — set up your benchmark harness next ✓",
+      "success"
+    );
+    if (uiState.canServerTools && !uiState.payload?.optimizer?.customBenchmark?.checkedAt) {
+      await triggerBenchmarkDetection();
+    }
+    return true;
+  };
+
+  const handleCriteriaStart = () => {
+    const fbRefineNext = isFbRefinementPendingAfterGoals(uiState.payload);
+    const benchNeedsSetup = !isBenchmarkSetupComplete(uiState.payload?.optimizer?.customBenchmark);
+    return runGuardedAction(
       "opt-criteria-start",
       async () => {
         try {
+          if (benchNeedsSetup) {
+            return await saveGoalsAndGoToBenchmarkSetup(false);
+          }
           return await launchDiscoveryWithGoals(false);
         } catch (err) {
           showToast(err instanceof Error ? err.message : String(err), "error");
           return false;
         }
       },
-      { cooldownMs: 15_000, alsoCooldownKeys: ["btn-opt-start-discovery"], sendsPrompt: true, setGlobalBusy: true }
+      benchNeedsSetup || fbRefineNext
+        ? { cooldownMs: 2000, sendsPrompt: false, setGlobalBusy: true }
+        : { cooldownMs: 15_000, alsoCooldownKeys: ["btn-opt-start-discovery"], sendsPrompt: true, setGlobalBusy: true }
     );
+  };
   document.getElementById("btn-opt-criteria-start")?.addEventListener("click", handleCriteriaStart);
   document.getElementById("dock-opt-criteria-start")?.addEventListener("click", handleCriteriaStart);
 
@@ -4061,21 +5267,564 @@ function bindEvents(): void {
     render();
   });
 
-  const handleCloudStart = () =>
-    runGuardedAction(
+  const handleCloudStart = () => {
+    const fbRefineNext = isFbRefinementPendingAfterGoals(uiState.payload);
+    const benchNeedsSetup = !isBenchmarkSetupComplete(uiState.payload?.optimizer?.customBenchmark);
+    return runGuardedAction(
       "opt-cloud-start",
       async () => {
         try {
+          if (benchNeedsSetup) {
+            return await saveGoalsAndGoToBenchmarkSetup(true);
+          }
           return await launchDiscoveryWithGoals(true);
         } catch (err) {
           showToast(err instanceof Error ? err.message : String(err), "error");
           return false;
         }
       },
-      { cooldownMs: 15_000, alsoCooldownKeys: ["btn-opt-start-discovery"], sendsPrompt: true, setGlobalBusy: true }
+      benchNeedsSetup || fbRefineNext
+        ? { cooldownMs: 2000, sendsPrompt: false, setGlobalBusy: true }
+        : { cooldownMs: 15_000, alsoCooldownKeys: ["btn-opt-start-discovery"], sendsPrompt: true, setGlobalBusy: true }
     );
+  };
   document.getElementById("btn-opt-cloud-start")?.addEventListener("click", handleCloudStart);
   document.getElementById("dock-opt-cloud-start")?.addEventListener("click", handleCloudStart);
+
+  // ── OPTIMIZER SCREEN C (BENCHMARK SETUP & SHA-256 HASH-LOCK) EVENTS ──────
+  document.getElementById("btn-opt-detect-benchmarks")?.addEventListener("click", () =>
+    runGuardedAction(
+      "opt-detect-benchmarks",
+      async () => {
+        const count = await triggerBenchmarkDetection();
+        showToast(
+          count > 0
+            ? `Found ${count} existing benchmark${count === 1 ? "" : "s"} in repository ✓`
+            : "Repo scanned — no existing benchmark suite found (custom harness recommended)",
+          "success"
+        );
+        return true;
+      },
+      { cooldownMs: 2500 }
+    )
+  );
+
+  document.querySelectorAll<HTMLInputElement>("[data-opt-bench-existing]").forEach((chk) => {
+    chk.addEventListener("change", () => {
+      const key = chk.dataset.optBenchExisting || "";
+      if (!key) return;
+      const set = new Set(uiState.opt.benchSelectedExisting);
+      if (chk.checked) set.add(key);
+      else set.delete(key);
+      uiState.opt.benchSelectedExisting = Array.from(set);
+      uiState.opt.benchDirty = true;
+      render();
+    });
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-opt-bench-mode]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if ((btn as HTMLButtonElement).disabled) return;
+      const mode = btn.dataset.optBenchMode;
+      if (mode !== "existing" && mode !== "build-custom" && mode !== "both") return;
+      uiState.opt.benchMode = mode;
+      uiState.opt.benchDirty = true;
+      render();
+    });
+  });
+
+  document.getElementById("input-opt-bench-workflow")?.addEventListener("input", (e) => {
+    uiState.opt.benchCustomWorkflow = (e.target as HTMLTextAreaElement).value;
+    uiState.opt.benchDirty = true;
+  });
+  document.getElementById("input-opt-bench-name")?.addEventListener("input", (e) => {
+    uiState.opt.benchCustomName = (e.target as HTMLInputElement).value;
+    uiState.opt.benchDirty = true;
+  });
+  document.getElementById("input-opt-bench-metric")?.addEventListener("input", (e) => {
+    uiState.opt.benchCustomMetric = (e.target as HTMLInputElement).value;
+    uiState.opt.benchDirty = true;
+  });
+  document.getElementById("input-opt-bench-unit")?.addEventListener("input", (e) => {
+    uiState.opt.benchCustomUnit = (e.target as HTMLInputElement).value;
+    uiState.opt.benchDirty = true;
+  });
+  document.getElementById("select-opt-bench-direction")?.addEventListener("change", (e) => {
+    const val = (e.target as HTMLSelectElement).value;
+    uiState.opt.benchCustomDirection = val === "maximize" ? "maximize" : "minimize";
+    uiState.opt.benchDirty = true;
+  });
+  document.getElementById("input-opt-bench-workload")?.addEventListener("input", (e) => {
+    uiState.opt.benchCustomWorkload = (e.target as HTMLInputElement).value;
+    uiState.opt.benchDirty = true;
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-opt-bench-save]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const loc = btn.dataset.optBenchSave;
+      if (loc !== "repo-benchmarks" && loc !== "campaign-only") return;
+      uiState.opt.benchSaveLocation = loc as BenchmarkSaveLocation;
+      uiState.opt.benchDirty = true;
+      render();
+    });
+  });
+
+  document.getElementById("btn-opt-bench-back")?.addEventListener("click", () => {
+    uiState.opt.benchEditMode = false;
+    const costOn = Boolean(uiState.opt.criteriaDraft.cost || uiState.payload?.optimizer?.criteria?.goals?.cost);
+    uiState.opt.view = costOn ? "cloud" : "criteria";
+    render();
+  });
+
+  document.getElementById("btn-opt-bench-cancel-edit")?.addEventListener("click", () => {
+    uiState.opt.benchEditMode = false;
+    uiState.opt.benchDirty = false;
+    hydrateBenchmarkDraftFromState(uiState.payload?.optimizer?.customBenchmark, { resetDirty: true });
+    render();
+  });
+
+  document.getElementById("btn-opt-bench-edit")?.addEventListener("click", () => {
+    uiState.opt.benchEditMode = true;
+    hydrateBenchmarkDraftFromState(uiState.payload?.optimizer?.customBenchmark, { resetDirty: true });
+    render();
+  });
+
+  document.getElementById("input-opt-bench-revision-notes")?.addEventListener("input", (e) => {
+    uiState.opt.benchRevisionNotes = (e.target as HTMLInputElement).value;
+  });
+
+  const handleBenchmarkSave = () => {
+    const p = uiState.payload!;
+    const cb = p.optimizer?.customBenchmark;
+    const detected = Array.isArray(cb?.detectedBenchmarks) ? cb.detectedBenchmarks : [];
+    const hasDetected = detected.length > 0;
+    const effectiveMode: BenchmarkSetupMode =
+      !hasDetected && (uiState.opt.benchMode === "existing" || uiState.opt.benchMode === "both")
+        ? "build-custom"
+        : uiState.opt.benchMode;
+    const isBuildingCustom = effectiveMode === "build-custom" || effectiveMode === "both";
+    const selectedSet = new Set(uiState.opt.benchSelectedExisting);
+    const validSelected = detected
+      .map((d) => d.command || d.path || d.id)
+      .filter((k) => Boolean(k) && selectedSet.has(k));
+    const fbRefineNext = isFbRefinementPendingAfterGoals(p);
+
+    return runGuardedAction(
+      "opt-bench-save",
+      async () => {
+        try {
+          if ((effectiveMode === "existing" || effectiveMode === "both") && validSelected.length === 0) {
+            showToast("Select at least one existing benchmark first, or choose Build a Custom Benchmark.", "error");
+            return false;
+          }
+
+          const nextStatus = isBuildingCustom ? "designing" : "locked";
+          if (uiState.canServerTools) {
+            const saved = await callServer("opt_save_benchmark_plan", {
+              mode: effectiveMode,
+              selectedExisting: validSelected,
+              customName: uiState.opt.benchCustomName.trim(),
+              customWorkflow: uiState.opt.benchCustomWorkflow.trim(),
+              customMetric: uiState.opt.benchCustomMetric.trim(),
+              customUnit: uiState.opt.benchCustomUnit.trim(),
+              customDirection: uiState.opt.benchCustomDirection,
+              customWorkload: uiState.opt.benchCustomWorkload.trim(),
+              saveLocation: uiState.opt.benchSaveLocation,
+              status: nextStatus,
+              confirmed: true,
+            });
+            if (saved) {
+              uiState.opt.benchDirty = false;
+              uiState.opt.benchEditMode = false;
+              syncDraftsFromPayload(saved, false);
+            }
+          } else {
+            uiState.opt.benchDirty = false;
+            uiState.opt.benchEditMode = false;
+            if (uiState.payload?.optimizer) {
+              const now = new Date().toISOString();
+              uiState.payload.optimizer.customBenchmark = {
+                checkedAt: cb?.checkedAt || now,
+                detectedBenchmarks: detected,
+                mode: effectiveMode,
+                selectedExisting: validSelected,
+                customName: uiState.opt.benchCustomName.trim(),
+                customWorkflow: uiState.opt.benchCustomWorkflow.trim(),
+                customMetric: uiState.opt.benchCustomMetric.trim(),
+                customUnit: uiState.opt.benchCustomUnit.trim(),
+                customDirection: uiState.opt.benchCustomDirection,
+                customWorkload: uiState.opt.benchCustomWorkload.trim(),
+                proposedCommand: cb?.proposedCommand || "",
+                proposedFiles: cb?.proposedFiles || [],
+                saveLocation: uiState.opt.benchSaveLocation,
+                status: nextStatus,
+                confirmed: true,
+                confirmedAt: now,
+                lockedAt: isBuildingCustom ? null : now,
+                calibration: cb?.calibration || null,
+                lockedFiles: cb?.lockedFiles || {},
+                userNotes: "",
+                updatedAt: now,
+              };
+            }
+          }
+
+          const latestPayload = uiState.payload!;
+          const sc = latestPayload.workflow.optimizerScope === "entire-app" ? "Entire App" : "Task-Related Area Only";
+
+          if (isBuildingCustom) {
+            uiState.opt.view = "benchmark-setup";
+            await callServer("bs_update_progress", {
+              tool: "optimizer",
+              kind: "benchmark-design",
+              title: `Designing & Calibrating Custom Benchmark for ${latestPayload.project.projectName}…`,
+              step: "Building deterministic custom benchmark harness & running ≥4× untouched calibration runs…",
+              percent: 15,
+            }).catch(() => null);
+
+            const criteriaLines = buildOptCriteriaPromptLines(latestPayload);
+            const saveDesc =
+              uiState.opt.benchSaveLocation === "campaign-only"
+                ? "Campaign-Only (temporary inside Builder Suite campaign folder — zero working tree diff)"
+                : "Keep in Repo (`benchmarks/` directory — reusable for future runs & CI)";
+            const customSpecLines = [
+              `- Benchmark Mode: **${effectiveMode === "both" ? "Both (Existing + Custom Benchmark)" : "Build a Custom Benchmark Harness"}**`,
+              effectiveMode === "both" && validSelected.length > 0
+                ? `- Selected Existing Benchmarks: ${validSelected.map((c) => `\`${c}\``).join(", ")}`
+                : null,
+              uiState.opt.benchCustomName.trim()
+                ? `- Custom Benchmark Name: **${uiState.opt.benchCustomName.trim()}**`
+                : null,
+              uiState.opt.benchCustomWorkflow.trim()
+                ? `- Workflow / Screen / API / Dataset to Measure: ${uiState.opt.benchCustomWorkflow.trim()}`
+                : `- Workflow / Screen / API / Dataset to Measure: *(Not specified — auto-design the highest-signal deterministic benchmark from the confirmed Goals & read-only codebase scan)*`,
+              uiState.opt.benchCustomMetric.trim()
+                ? `- Primary Metric: \`${uiState.opt.benchCustomMetric.trim()}\`${uiState.opt.benchCustomUnit.trim() ? ` (unit: \`${uiState.opt.benchCustomUnit.trim()}\`)` : ""} · Direction: **${uiState.opt.benchCustomDirection === "maximize" ? "Higher is better" : "Lower is better"}**`
+                : `- Metric Direction Preference: **${uiState.opt.benchCustomDirection === "maximize" ? "Higher is better" : "Lower is better"}**`,
+              uiState.opt.benchCustomWorkload.trim()
+                ? `- Workload / Fixture Size: ${uiState.opt.benchCustomWorkload.trim()}`
+                : null,
+              `- Save Location: **${saveDesc}**`,
+            ].filter((x): x is string => Boolean(x));
+
+            const prompt = [
+              `[Optimizer Custom Benchmark Setup] Design, build, and calibrate a deterministic custom benchmark harness for **${latestPayload.project.projectName}** (${latestPayload.project.platformLabel}, Scope: **${sc}**).`,
+              ...criteriaLines,
+              ...customSpecLines,
+              `Instructions: Do NOT modify application source code yet. Author a repeatable benchmark harness at the chosen save location, run **≥4× untouched calibration runs** to compute mean, median, stdev, and CV% stability, then call \`opt_save_benchmark_plan(status="ready-for-approval", customName, proposedCommand, proposedFiles, customMetric, customUnit, customDirection, customWorkload, calibration={ count, runs, mean, median, stdev, cvPct, maxCvPct, stable }, confirmed=true)\` so I can inspect the results and 1-click SHA-256 hash-lock it in Builder Suite before Discovery/Optimization proceeds.`,
+            ].join("\n");
+
+            const outcome = await sendThreadMessage(prompt, "opt-bench-design");
+            if (outcome === "sent") {
+              setFeedbackBanner(
+                "royal",
+                "Custom Benchmark Requested ✓",
+                "Gemini is designing & calibrating your custom benchmark (≥4× untouched runs)",
+                "Zero edits to your app code yet. Once calibrated, the exact command, files, and CV% stability stats will appear here for your 1-click SHA-256 hash-lock.",
+                true
+              );
+              showToast("Sent custom benchmark build request to Gemini ✓", "success");
+            }
+            return outcome === "sent" || outcome === "deduped";
+          }
+
+          // Existing-only benchmark confirmed -> proceed cleanly to Feature Builder Refine (if pending) or Optimizer Discovery!
+          if (uiState.opt.freshAssessmentPending && uiState.canServerTools) {
+            uiState.pinnedCampaignDir = "";
+            const freshRes = await callServer("opt_set_assessment_choice", { decision: "fresh" }).catch(() => null);
+            if (freshRes) syncDraftsFromPayload(freshRes, false);
+          }
+          const wasFresh = uiState.opt.freshAssessmentPending;
+          uiState.opt.freshAssessmentPending = false;
+
+          if (isFbRefinementPendingAfterGoals(uiState.payload)) {
+            navigateToScreen("feature-builder");
+            uiState.fb.view = "refine";
+            if (!uiState.fb.refineBriefDirty) {
+              uiState.fb.refineBriefDraft =
+                uiState.payload?.featureBuilder?.refinement?.taskBrief ||
+                uiState.payload?.workflow?.taskBrief ||
+                uiState.setup.taskBrief ||
+                "";
+            }
+            setFeedbackBanner(
+              "royal",
+              "Benchmarks Confirmed · Stage 1 Next",
+              "Now refine your Feature Builder task before building starts",
+              "Your Optimizer goals and existing benchmarks are locked in for Stage 2. Decide below whether Gemini should run pre-build refinement questions first."
+            );
+            showToast("Benchmarks confirmed — refine your Feature Builder task next ✓", "success");
+            return true;
+          }
+
+          const upd = await callServer("bs_update_progress", {
+            tool: "optimizer",
+            kind: "discovering",
+            title: `Studying ${latestPayload.project.projectName} & Researching Optimizations…`,
+            step: `Confirmed goals & existing benchmarks (${sc}) — launching Phase 00A/00B discovery…`,
+            percent: 15,
+          }).catch(() => null);
+          if (upd) syncDraftsFromPayload(upd, false);
+          uiState.opt.view = "targets";
+
+          const orchMode = latestPayload.workflow.orchestrationMode || uiState.setup.orchestrationMode || "swarm-teamwork";
+          const orchSuffix =
+            orchMode === "single"
+              ? ""
+              : orchMode === "teamwork"
+                ? " Use `/teamwork` (`invoke_subagent(TypeName=\"teamwork\", Model=\"inherit\", Prompt=\"[skip-interview] ...\")`) by default."
+                : " Run Phase 00A/00B across parallel native `/swarm` workers (`swarm` tool, `model` omitted) by default.";
+          const criteriaLines = buildOptCriteriaPromptLines(uiState.payload!);
+          const header = wasFresh
+            ? `[Optimizer Fresh Assessment] Start a brand-new Optimizer assessment in a fresh campaign directory for **${latestPayload.project.projectName}** (${latestPayload.project.platformLabel}, Scope: **${sc}**).`
+            : `Start **2. Optimizer** on **${latestPayload.project.projectName}** (${latestPayload.project.platformLabel}) with scope: **${sc}**.`;
+          const outcome = await sendThreadMessage(
+            [
+              header,
+              ...criteriaLines,
+              `Use the confirmed existing benchmark(s) above as the integrity anchor. Execute **Phase 00A** (exhaustive read-only codebase study) followed by **Phase 00B** (mandatory deep external SOTA research via \`dd_campaign.py record-research\`), then publish evidence-backed targets with \`criteria_impacts\` and honest \`tradeoff_options\` via \`record-discovery\` to Builder Suite.${orchSuffix}`,
+            ].join("\n"),
+            "workflow-launch"
+          );
+          if (outcome === "sent") {
+            setFeedbackBanner(
+              "success",
+              "Benchmarks Confirmed & Discovery Started ✓",
+              "Gemini is studying your codebase & running deep SOTA research",
+              "Zero RL budget spent yet. Your Research Dossier and benchmarkable targets will populate here automatically.",
+              true
+            );
+            showToast("Confirmed benchmarks & started Optimizer discovery ✓", "success");
+          }
+          return outcome === "sent" || outcome === "deduped";
+        } catch (err) {
+          showToast(err instanceof Error ? err.message : String(err), "error");
+          return false;
+        }
+      },
+      isBuildingCustom
+        ? { cooldownMs: 12_000, sendsPrompt: true, setGlobalBusy: true }
+        : fbRefineNext
+          ? { cooldownMs: 2000, sendsPrompt: false, setGlobalBusy: true }
+          : { cooldownMs: 15_000, alsoCooldownKeys: ["btn-opt-start-discovery"], sendsPrompt: true, setGlobalBusy: true }
+    );
+  };
+  document.getElementById("btn-opt-bench-save")?.addEventListener("click", handleBenchmarkSave);
+  document.getElementById("dock-opt-bench-save")?.addEventListener("click", handleBenchmarkSave);
+
+  const handleBenchmarkRefresh = () =>
+    runGuardedAction(
+      "opt-bench-refresh",
+      async () => {
+        if (!uiState.canServerTools) {
+          showToast("Live refresh requires an active MCP server connection.", "default");
+          return false;
+        }
+        try {
+          const prevStatus = uiState.payload?.optimizer?.customBenchmark?.status || "idle";
+          const res = await callServer("bs_get_state", { focusScreen: "optimizer" });
+          if (res) {
+            syncDraftsFromPayload(res, false, false);
+            const nextStatus = res.optimizer?.customBenchmark?.status || "idle";
+            if (prevStatus === "designing" && nextStatus === "ready-for-approval") {
+              uiState.opt.benchEditMode = false;
+              showToast("Custom benchmark calibrated & ready for approval ✓", "success");
+            } else if (nextStatus === "locked") {
+              showToast("Custom benchmark is SHA-256 hash-locked ✓", "success");
+            } else {
+              showToast("Refreshed — Gemini is still calibrating your custom benchmark…", "default");
+            }
+          }
+          return true;
+        } catch (err) {
+          showToast(err instanceof Error ? err.message : String(err), "error");
+          return false;
+        }
+      },
+      { cooldownMs: 2000 }
+    );
+  document.getElementById("btn-opt-bench-refresh")?.addEventListener("click", handleBenchmarkRefresh);
+  document.getElementById("dock-opt-bench-refresh")?.addEventListener("click", handleBenchmarkRefresh);
+
+  const handleBenchmarkApprove = () => {
+    const fbRefineNext = isFbRefinementPendingAfterGoals(uiState.payload);
+    return runGuardedAction(
+      "opt-bench-approve",
+      async () => {
+        try {
+          const notes = uiState.opt.benchRevisionNotes.trim();
+          if (uiState.canServerTools) {
+            const res = await callServer("opt_approve_custom_benchmark", {
+              action: "approve",
+              userNotes: notes || undefined,
+            });
+            if (res) {
+              uiState.opt.benchRevisionNotes = "";
+              uiState.opt.benchDirty = false;
+              uiState.opt.benchEditMode = false;
+              syncDraftsFromPayload(res, true);
+            }
+          } else if (uiState.payload?.optimizer?.customBenchmark) {
+            const now = new Date().toISOString();
+            uiState.payload.optimizer.customBenchmark = {
+              ...uiState.payload.optimizer.customBenchmark,
+              status: "locked",
+              confirmed: true,
+              lockedAt: now,
+              userNotes: notes || uiState.payload.optimizer.customBenchmark.userNotes,
+              updatedAt: now,
+            };
+            uiState.opt.benchRevisionNotes = "";
+            uiState.opt.benchDirty = false;
+            uiState.opt.benchEditMode = false;
+          }
+
+          if (uiState.opt.freshAssessmentPending && uiState.canServerTools) {
+            uiState.pinnedCampaignDir = "";
+            const freshRes = await callServer("opt_set_assessment_choice", { decision: "fresh" }).catch(() => null);
+            if (freshRes) syncDraftsFromPayload(freshRes, false);
+          }
+          const wasFresh = uiState.opt.freshAssessmentPending;
+          uiState.opt.freshAssessmentPending = false;
+
+          if (isFbRefinementPendingAfterGoals(uiState.payload)) {
+            navigateToScreen("feature-builder");
+            uiState.fb.view = "refine";
+            if (!uiState.fb.refineBriefDirty) {
+              uiState.fb.refineBriefDraft =
+                uiState.payload?.featureBuilder?.refinement?.taskBrief ||
+                uiState.payload?.workflow?.taskBrief ||
+                uiState.setup.taskBrief ||
+                "";
+            }
+            setFeedbackBanner(
+              "success",
+              "Benchmark SHA-256 Hash-Locked · Stage 1 Next ✓",
+              "Your custom benchmark is locked read-only — now refine your Feature Builder task",
+              "Optimizer will reuse this SHA-256 hash-locked benchmark automatically once Feature Builder completes."
+            );
+            showToast("Custom benchmark SHA-256 hash-locked — refine Feature Builder task next ✓", "success");
+            return true;
+          }
+
+          const latestPayload = uiState.payload!;
+          const sc = latestPayload.workflow.optimizerScope === "entire-app" ? "Entire App" : "Task-Related Area Only";
+          const upd = await callServer("bs_update_progress", {
+            tool: "optimizer",
+            kind: "discovering",
+            title: `Studying ${latestPayload.project.projectName} & Researching Optimizations…`,
+            step: `Custom benchmark SHA-256 hash-locked (${sc}) — proceeding to Phase 00A/00B discovery…`,
+            percent: 20,
+          }).catch(() => null);
+          if (upd) syncDraftsFromPayload(upd, false);
+          uiState.opt.view = "targets";
+
+          const orchMode = latestPayload.workflow.orchestrationMode || uiState.setup.orchestrationMode || "swarm-teamwork";
+          const orchSuffix =
+            orchMode === "single"
+              ? ""
+              : orchMode === "teamwork"
+                ? " Use `/teamwork` (`invoke_subagent(TypeName=\"teamwork\", Model=\"inherit\", Prompt=\"[skip-interview] ...\")`) by default."
+                : " Run Phase 00A/00B across parallel native `/swarm` workers (`swarm` tool, `model` omitted) by default.";
+          const criteriaLines = buildOptCriteriaPromptLines(latestPayload);
+          const header = wasFresh
+            ? `[Optimizer Benchmark Approved & Fresh Assessment] Approved and SHA-256 hash-locked the custom benchmark for **${latestPayload.project.projectName}** (${latestPayload.project.platformLabel}, Scope: **${sc}**).`
+            : `[Optimizer Benchmark Approved & Hash-Locked] Approved and SHA-256 hash-locked the custom benchmark for **${latestPayload.project.projectName}** (${latestPayload.project.platformLabel}, Scope: **${sc}**).`;
+          const promptLines = [
+            header,
+            ...criteriaLines,
+            notes ? `- Approval Note: ${notes}` : null,
+            `Treat every SHA-256 hash-locked benchmark file above as strictly READ-ONLY (never edit or weaken it). Proceed immediately with **Phase 00A** (exhaustive codebase study) and **Phase 00B** (mandatory deep external SOTA research via \`dd_campaign.py record-research\`), then publish evidence-backed targets via \`record-discovery\` to Builder Suite.${orchSuffix}`,
+          ].filter((x): x is string => Boolean(x));
+
+          const outcome = await sendThreadMessage(promptLines.join("\n"), "opt-bench-approve");
+          if (outcome === "sent") {
+            setFeedbackBanner(
+              "success",
+              "Benchmark SHA-256 Hash-Locked ✓",
+              "Approved & locked read-only — Gemini is now running Optimizer discovery",
+              "Every candidate win will be verified against your hash-locked benchmark with zero benchmark tampering.",
+              true
+            );
+            showToast("Custom benchmark SHA-256 hash-locked & discovery started ✓", "success");
+          }
+          return outcome === "sent" || outcome === "deduped";
+        } catch (err) {
+          showToast(err instanceof Error ? err.message : String(err), "error");
+          return false;
+        }
+      },
+      fbRefineNext
+        ? { cooldownMs: 2500, sendsPrompt: false, setGlobalBusy: true }
+        : { cooldownMs: 12_000, alsoCooldownKeys: ["btn-opt-start-discovery"], sendsPrompt: true, setGlobalBusy: true }
+    );
+  };
+  document.getElementById("btn-opt-bench-approve")?.addEventListener("click", handleBenchmarkApprove);
+  document.getElementById("dock-opt-bench-approve")?.addEventListener("click", handleBenchmarkApprove);
+
+  document.getElementById("btn-opt-bench-revise")?.addEventListener("click", () =>
+    runGuardedAction(
+      "opt-bench-revise",
+      async () => {
+        try {
+          const notes = uiState.opt.benchRevisionNotes.trim();
+          if (uiState.canServerTools) {
+            const res = await callServer("opt_approve_custom_benchmark", {
+              action: "revise",
+              userNotes: notes || "Please refine the custom benchmark harness and re-calibrate.",
+            });
+            if (res) {
+              uiState.opt.benchRevisionNotes = "";
+              uiState.opt.benchEditMode = false;
+              syncDraftsFromPayload(res, false);
+            }
+          } else if (uiState.payload?.optimizer?.customBenchmark) {
+            uiState.payload.optimizer.customBenchmark = {
+              ...uiState.payload.optimizer.customBenchmark,
+              status: "designing",
+              lockedAt: null,
+              lockedFiles: {},
+              userNotes: notes,
+              updatedAt: new Date().toISOString(),
+            };
+            uiState.opt.benchRevisionNotes = "";
+            uiState.opt.benchEditMode = false;
+          }
+          uiState.opt.view = "benchmark-setup";
+
+          const p = uiState.payload!;
+          const cb = p.optimizer?.customBenchmark;
+          const prompt = [
+            `[Optimizer Custom Benchmark Revision] Please revise the custom benchmark harness **${cb?.customName || "Custom Benchmark"}** for **${p.project.projectName}** before SHA-256 hash-locking.`,
+            notes
+              ? `- Requested Changes: ${notes}`
+              : `- Requested Changes: Improve determinism / stability and tighten measurement accuracy.`,
+            cb?.proposedCommand ? `- Current Command: \`${cb.proposedCommand}\`` : null,
+            `Keep app source code untouched, update the benchmark harness, re-run **≥4× untouched calibration passes**, and publish the updated spec via \`opt_save_benchmark_plan(status="ready-for-approval", ...)\` for re-approval in Builder Suite.`,
+          ]
+            .filter((x): x is string => Boolean(x))
+            .join("\n");
+
+          const outcome = await sendThreadMessage(prompt, "opt-bench-revise");
+          if (outcome === "sent") {
+            setFeedbackBanner(
+              "royal",
+              "Revision Requested ✓",
+              "Sent your custom benchmark revision notes to Gemini",
+              "Gemini is updating the harness and re-running ≥4× untouched calibration passes. Updated results will appear here automatically.",
+              true
+            );
+            showToast("Sent custom benchmark revision request to Gemini ✓", "success");
+          }
+          return outcome === "sent" || outcome === "deduped";
+        } catch (err) {
+          showToast(err instanceof Error ? err.message : String(err), "error");
+          return false;
+        }
+      },
+      { cooldownMs: 10_000, sendsPrompt: true, setGlobalBusy: true }
+    )
+  );
 
   document.querySelectorAll<HTMLElement>("[data-opt-target-tradeoff]").forEach((btn) => {
     btn.addEventListener("click", async () => {

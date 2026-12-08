@@ -42880,6 +42880,10 @@ var VALID_SEC_AUDIT_SCOPES = /* @__PURE__ */ new Set(["repo-only", "repo-and-url
 var VALID_SEC_FINDING_STATUSES = /* @__PURE__ */ new Set(["open", "confirmed", "false-positive", "fixed"]);
 var VALID_SEC_SEVERITIES = new Set(SEVERITY_ORDER);
 var VALID_SEC_PHASES = /* @__PURE__ */ new Set(["P0", "P1", "P2", "P3"]);
+var VALID_FB_REFINE_STATUSES = /* @__PURE__ */ new Set(["idle", "interviewing", "spec-ready", "approved", "skipped"]);
+var VALID_FB_REFINE_MODES = /* @__PURE__ */ new Set(["quick", "deep"]);
+var VALID_FB_REFINE_BRANCH_STATUSES = /* @__PURE__ */ new Set(["pending", "active", "resolved", "skipped"]);
+var VALID_FB_REFINE_PRIORITIES = /* @__PURE__ */ new Set(["critical", "high", "medium", "low"]);
 var VALID_CLOUD_AUTH_STATUSES = /* @__PURE__ */ new Set([
   "signed-in",
   "not-signed-in",
@@ -42943,6 +42947,202 @@ function defaultSecurityAuditConfig() {
     useBaseline: true,
     confirmed: false,
     updatedAt: null
+  };
+}
+function defaultFbRefinement(taskBrief = "") {
+  return {
+    status: "idle",
+    mode: "quick",
+    taskBrief: redactPotentialSecrets(taskBrief || "", 2e3),
+    branches: [],
+    codebaseFacts: [],
+    pendingQuestion: null,
+    history: [],
+    spec: null,
+    userNotes: "",
+    awaitingAgent: false,
+    awaitingMessage: "",
+    startedAt: null,
+    updatedAt: null,
+    approvedAt: null
+  };
+}
+function sanitizeFbRefinementBranch(raw, idx = 0) {
+  if (!raw || typeof raw !== "object") return null;
+  const title = redactPotentialSecrets(raw.title || "", 160);
+  if (!title) return null;
+  const id = String(raw.id || "").trim().slice(0, 64) || `branch-${idx + 1}`;
+  const status = VALID_FB_REFINE_BRANCH_STATUSES.has(raw.status) ? raw.status : "pending";
+  const summary = redactPotentialSecrets(raw.summary || "", 400);
+  return {
+    id,
+    title,
+    status,
+    ...summary ? { summary } : {}
+  };
+}
+function sanitizeFbCodebaseFact(raw, idx = 0, existingOverride = "") {
+  if (!raw || typeof raw !== "object") return null;
+  const fact = redactPotentialSecrets(raw.fact || "", 600);
+  if (!fact) return null;
+  const id = String(raw.id || "").trim().slice(0, 64) || `fact-${idx + 1}`;
+  const source = redactPotentialSecrets(raw.source || "", 200);
+  const incomingOverride = raw.overriddenByUser !== void 0 ? redactPotentialSecrets(raw.overriddenByUser || "", 600) : "";
+  const overriddenByUser = existingOverride || incomingOverride;
+  return {
+    id,
+    fact,
+    ...source ? { source } : {},
+    ...overriddenByUser ? { overriddenByUser } : {}
+  };
+}
+function sanitizeFbRefinementOption(raw, idx = 0) {
+  if (!raw || typeof raw !== "object") return null;
+  const label = redactPotentialSecrets(raw.label || "", 180);
+  if (!label) return null;
+  const id = String(raw.id || "").trim().slice(0, 64) || `opt-${idx + 1}`;
+  const description = redactPotentialSecrets(raw.description || "", 400);
+  return {
+    id,
+    label,
+    ...description ? { description } : {},
+    recommended: Boolean(raw.recommended)
+  };
+}
+function sanitizeFbRefinementQuestion(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const question = redactPotentialSecrets(raw.question || "", 600);
+  if (!question) return null;
+  const seenOptIds = /* @__PURE__ */ new Set();
+  const options = [];
+  for (let i = 0; i < (Array.isArray(raw.options) ? raw.options.length : 0); i++) {
+    const clean = sanitizeFbRefinementOption(raw.options[i], i);
+    if (!clean || seenOptIds.has(clean.id)) continue;
+    seenOptIds.add(clean.id);
+    options.push(clean);
+    if (options.length >= 6) break;
+  }
+  if (options.length < 2) return null;
+  const id = String(raw.id || "").trim().slice(0, 64) || "Q-1";
+  const branchId = String(raw.branchId || "").trim().slice(0, 64);
+  const branchTitle = redactPotentialSecrets(raw.branchTitle || "", 160);
+  const whyItMatters = redactPotentialSecrets(raw.whyItMatters || "", 600);
+  return {
+    id,
+    ...branchId ? { branchId } : {},
+    ...branchTitle ? { branchTitle } : {},
+    question,
+    ...whyItMatters ? { whyItMatters } : {},
+    multiSelect: Boolean(raw.multiSelect),
+    options,
+    allowCustom: raw.allowCustom !== false,
+    askedAt: raw.askedAt || utcNow4()
+  };
+}
+function sanitizeFbRefinementHistoryEntry(raw, idx = 0) {
+  if (!raw || typeof raw !== "object") return null;
+  const question = redactPotentialSecrets(raw.question || "", 600);
+  if (!question) return null;
+  const id = String(raw.id || "").trim().slice(0, 64) || `Q-${idx + 1}`;
+  const branchId = String(raw.branchId || "").trim().slice(0, 64);
+  const branchTitle = redactPotentialSecrets(raw.branchTitle || "", 160);
+  const whyItMatters = redactPotentialSecrets(raw.whyItMatters || "", 600);
+  const selectedOptionIds = Array.isArray(raw.selectedOptionIds) ? [...new Set(raw.selectedOptionIds.map((v2) => String(v2 || "").trim().slice(0, 64)).filter(Boolean))].slice(0, 12) : [];
+  const selectedLabels = Array.isArray(raw.selectedLabels) ? raw.selectedLabels.map((v2) => redactPotentialSecrets(v2 || "", 200)).filter(Boolean).slice(0, 12) : [];
+  const customAnswer = redactPotentialSecrets(raw.customAnswer || "", 1200);
+  const answerSummary = redactPotentialSecrets(raw.answerSummary || "", 1600) || [selectedLabels.join("; "), customAnswer].filter(Boolean).join(" \u2014 ");
+  return {
+    id,
+    ...branchId ? { branchId } : {},
+    ...branchTitle ? { branchTitle } : {},
+    question,
+    ...whyItMatters ? { whyItMatters } : {},
+    selectedOptionIds,
+    selectedLabels,
+    ...customAnswer ? { customAnswer } : {},
+    answerSummary,
+    answeredAt: raw.answeredAt || utcNow4()
+  };
+}
+function sanitizeFbRefinementProposedReq(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const title = redactPotentialSecrets(raw.title || "", 160);
+  const criteria = redactPotentialSecrets(raw.criteria || "", 600);
+  const verify = redactPotentialSecrets(raw.verify || "", 600);
+  if (!title || !criteria || !verify) return null;
+  const rawPriority = String(raw.priority || "high").trim().toLowerCase();
+  const priority = VALID_FB_REFINE_PRIORITIES.has(rawPriority) ? rawPriority : "high";
+  const category = redactPotentialSecrets(raw.category || "Feature", 80) || "Feature";
+  const touchedFiles = Array.isArray(raw.touchedFiles) ? [...new Set(raw.touchedFiles.map((f2) => redactPotentialSecrets(f2 || "", 240)).filter(Boolean))].slice(0, 30) : [];
+  return {
+    title,
+    criteria,
+    verify,
+    priority,
+    category,
+    touchedFiles
+  };
+}
+function sanitizeFbRefinementStringList(list, maxItems = 40, maxLen = 500) {
+  if (!Array.isArray(list)) return [];
+  return [...new Set(list.map((s) => redactPotentialSecrets(s || "", maxLen)).filter(Boolean))].slice(0, maxItems);
+}
+function sanitizeFbRefinementSpec(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const goal = redactPotentialSecrets(raw.goal || "", 1200);
+  if (!goal) return null;
+  const title = redactPotentialSecrets(raw.title || "", 160) || "Refined Feature Task";
+  const proposedRequirements = Array.isArray(raw.proposedRequirements) ? raw.proposedRequirements.map((r2) => sanitizeFbRefinementProposedReq(r2)).filter(Boolean).slice(0, 40) : [];
+  return {
+    title,
+    goal,
+    decisions: sanitizeFbRefinementStringList(raw.decisions, 40, 500),
+    edgeCases: sanitizeFbRefinementStringList(raw.edgeCases, 40, 500),
+    nonGoals: sanitizeFbRefinementStringList(raw.nonGoals, 40, 500),
+    protectedAreas: sanitizeFbRefinementStringList(raw.protectedAreas, 40, 300),
+    proposedRequirements,
+    compiledAt: raw.compiledAt || utcNow4()
+  };
+}
+function normalizeFbRefinement(raw, fallbackTaskBrief = "") {
+  const base = defaultFbRefinement(fallbackTaskBrief);
+  if (!raw || typeof raw !== "object") return base;
+  const status = VALID_FB_REFINE_STATUSES.has(raw.status) ? raw.status : base.status;
+  const mode = VALID_FB_REFINE_MODES.has(raw.mode) ? raw.mode : base.mode;
+  const seenBranches = /* @__PURE__ */ new Set();
+  const branches = [];
+  for (let i = 0; i < (Array.isArray(raw.branches) ? raw.branches.length : 0); i++) {
+    const clean = sanitizeFbRefinementBranch(raw.branches[i], i);
+    if (!clean || seenBranches.has(clean.id)) continue;
+    seenBranches.add(clean.id);
+    branches.push(clean);
+    if (branches.length >= 20) break;
+  }
+  const seenFacts = /* @__PURE__ */ new Set();
+  const codebaseFacts = [];
+  for (let i = 0; i < (Array.isArray(raw.codebaseFacts) ? raw.codebaseFacts.length : 0); i++) {
+    const clean = sanitizeFbCodebaseFact(raw.codebaseFacts[i], i);
+    if (!clean || seenFacts.has(clean.id)) continue;
+    seenFacts.add(clean.id);
+    codebaseFacts.push(clean);
+    if (codebaseFacts.length >= 40) break;
+  }
+  const history = Array.isArray(raw.history) ? raw.history.map((h2, i) => sanitizeFbRefinementHistoryEntry(h2, i)).filter(Boolean).slice(-40) : [];
+  return {
+    status,
+    mode,
+    taskBrief: raw.taskBrief !== void 0 ? redactPotentialSecrets(raw.taskBrief || "", 2e3) : base.taskBrief,
+    branches,
+    codebaseFacts,
+    pendingQuestion: sanitizeFbRefinementQuestion(raw.pendingQuestion),
+    history,
+    spec: sanitizeFbRefinementSpec(raw.spec),
+    userNotes: redactPotentialSecrets(raw.userNotes || "", 2e3),
+    awaitingAgent: Boolean(raw.awaitingAgent),
+    awaitingMessage: redactPotentialSecrets(raw.awaitingMessage || "", 300),
+    startedAt: raw.startedAt || null,
+    updatedAt: raw.updatedAt || null,
+    approvedAt: raw.approvedAt || null
   };
 }
 function defaultOptimizationCriteria() {
@@ -43301,6 +43501,264 @@ function isFile(p2) {
 }
 function sha16(str) {
   return crypto3.createHash("sha256").update(str).digest("hex").slice(0, 16);
+}
+var VALID_BENCH_MODES = /* @__PURE__ */ new Set(["existing", "build-custom", "both"]);
+var VALID_BENCH_SAVE_LOCATIONS = /* @__PURE__ */ new Set(["repo-benchmarks", "campaign-only"]);
+var VALID_BENCH_STATUSES = /* @__PURE__ */ new Set(["idle", "draft", "designing", "ready-for-approval", "locked"]);
+function defaultCustomBenchmark() {
+  return {
+    checkedAt: null,
+    detectedBenchmarks: [],
+    mode: "build-custom",
+    selectedExisting: [],
+    customName: "",
+    customWorkflow: "",
+    customMetric: "",
+    customUnit: "",
+    customDirection: "minimize",
+    customWorkload: "",
+    proposedCommand: "",
+    proposedFiles: [],
+    saveLocation: "repo-benchmarks",
+    status: "idle",
+    confirmed: false,
+    confirmedAt: null,
+    lockedAt: null,
+    calibration: null,
+    lockedFiles: {},
+    userNotes: "",
+    updatedAt: null
+  };
+}
+function normalizeCustomBenchmark(raw) {
+  const base = defaultCustomBenchmark();
+  if (!raw || typeof raw !== "object") return base;
+  const mode = VALID_BENCH_MODES.has(String(raw.mode || "").toLowerCase()) ? String(raw.mode).toLowerCase() : base.mode;
+  const saveLocation = VALID_BENCH_SAVE_LOCATIONS.has(String(raw.saveLocation || raw.save_location || "").toLowerCase()) ? String(raw.saveLocation || raw.save_location).toLowerCase() : base.saveLocation;
+  const status = VALID_BENCH_STATUSES.has(String(raw.status || "").toLowerCase()) ? String(raw.status).toLowerCase() : base.status;
+  const direction = String(raw.customDirection || raw.custom_direction || "minimize").toLowerCase() === "maximize" ? "maximize" : "minimize";
+  const detectedRaw = Array.isArray(raw.detectedBenchmarks) ? raw.detectedBenchmarks : Array.isArray(raw.detected_benchmarks) ? raw.detected_benchmarks : [];
+  const detectedBenchmarks = detectedRaw.filter((d2) => d2 && typeof d2 === "object").slice(0, 24).map((d2) => ({
+    id: String(d2.id || slugify3(d2.path || d2.command || "bench")),
+    label: String(d2.label || d2.path || d2.command || "Benchmark").slice(0, 140),
+    kind: String(d2.kind || "script").slice(0, 40),
+    path: String(d2.path || "").slice(0, 240),
+    command: String(d2.command || "").slice(0, 260),
+    framework: String(d2.framework || "").slice(0, 60)
+  }));
+  const selectedExisting = Array.isArray(raw.selectedExisting || raw.selected_existing) ? (raw.selectedExisting || raw.selected_existing).map((s) => String(s || "").trim()).filter(Boolean).slice(0, 24) : [];
+  const proposedFiles = Array.isArray(raw.proposedFiles || raw.custom_files) ? (raw.proposedFiles || raw.custom_files).map((s) => String(s || "").trim().replace(/\\/g, "/").replace(/^\.\/+/, "")).filter(Boolean).slice(0, 32) : [];
+  const lockedFiles = {};
+  const rawLocked = raw.lockedFiles || raw.locked_files;
+  if (rawLocked && typeof rawLocked === "object" && !Array.isArray(rawLocked)) {
+    for (const [k2, v2] of Object.entries(rawLocked)) {
+      const ck = String(k2 || "").trim().replace(/\\/g, "/").replace(/^\.\/+/, "");
+      const cv = String(v2 || "").trim();
+      if (ck && cv) lockedFiles[ck] = cv;
+    }
+  }
+  const calRaw = raw.calibration;
+  let calibration = null;
+  if (calRaw && typeof calRaw === "object") {
+    const runs = Array.isArray(calRaw.runs) ? calRaw.runs.map((n) => Number(n)).filter((n) => Number.isFinite(n)) : [];
+    const count = Number.isFinite(Number(calRaw.count)) ? Number(calRaw.count) : runs.length;
+    const mean = Number.isFinite(Number(calRaw.mean)) ? Number(calRaw.mean) : null;
+    const median = Number.isFinite(Number(calRaw.median)) ? Number(calRaw.median) : null;
+    const stdev = Number.isFinite(Number(calRaw.stdev)) ? Number(calRaw.stdev) : null;
+    const cvPct = Number.isFinite(Number(calRaw.cv_pct ?? calRaw.cvPct)) ? Number(calRaw.cv_pct ?? calRaw.cvPct) : null;
+    const maxCvPct = Number.isFinite(Number(calRaw.max_cv_pct ?? calRaw.maxCvPct)) ? Number(calRaw.max_cv_pct ?? calRaw.maxCvPct) : 15;
+    calibration = {
+      count,
+      runs,
+      mean,
+      median,
+      stdev,
+      cvPct,
+      maxCvPct,
+      stable: typeof calRaw.stable === "boolean" ? calRaw.stable : cvPct !== null ? cvPct <= maxCvPct : count >= 4
+    };
+  }
+  return {
+    checkedAt: raw.checkedAt || null,
+    detectedBenchmarks,
+    mode,
+    selectedExisting,
+    customName: String(raw.customName || raw.custom_name || "").slice(0, 140),
+    customWorkflow: String(raw.customWorkflow || raw.custom_workflow || "").slice(0, 600),
+    customMetric: String(raw.customMetric || raw.custom_metric || "").slice(0, 100),
+    customUnit: String(raw.customUnit || raw.custom_unit || "").slice(0, 40),
+    customDirection: direction,
+    customWorkload: String(raw.customWorkload || raw.custom_workload || "").slice(0, 400),
+    proposedCommand: String(raw.proposedCommand || raw.custom_command || "").slice(0, 300),
+    proposedFiles,
+    saveLocation,
+    status,
+    confirmed: Boolean(raw.confirmed),
+    confirmedAt: raw.confirmedAt || raw.confirmed_at || null,
+    lockedAt: raw.lockedAt || raw.locked_at || null,
+    calibration,
+    lockedFiles,
+    userNotes: String(raw.userNotes || "").slice(0, 600),
+    updatedAt: raw.updatedAt || raw.updated_at || null
+  };
+}
+function detectProjectBenchmarks(localPath) {
+  const found = [];
+  if (!localPath || !isDir(localPath)) return found;
+  const seen = /* @__PURE__ */ new Set();
+  const pushItem = (item) => {
+    const key = `${item.kind}:${item.path || item.command}`.toLowerCase();
+    if (seen.has(key) || found.length >= 20) return;
+    seen.add(key);
+    found.push({
+      id: slugify3(`${item.kind}-${item.path || item.command}`),
+      ...item
+    });
+  };
+  const pkgPath = path7.join(localPath, "package.json");
+  if (isFile(pkgPath)) {
+    const pkg = readJson(pkgPath, null);
+    if (pkg && typeof pkg === "object") {
+      const scripts = pkg.scripts && typeof pkg.scripts === "object" ? pkg.scripts : {};
+      for (const [name, cmd] of Object.entries(scripts)) {
+        if (/bench|perf|lighthouse|k6|loadtest|profile/i.test(name)) {
+          pushItem({
+            label: `npm run ${name}`,
+            kind: "npm-script",
+            path: "package.json",
+            command: `npm run ${name}`,
+            framework: String(cmd || "").slice(0, 56)
+          });
+        }
+      }
+      const deps = { ...pkg.dependencies || {}, ...pkg.devDependencies || {} };
+      for (const fw of ["tinybench", "mitata", "benchmark", "autocannon", "@lhci/cli", "k6"]) {
+        if (deps[fw]) {
+          pushItem({
+            label: `${fw} benchmark dependency`,
+            kind: "framework",
+            path: "package.json",
+            command: `npx ${fw}`,
+            framework: fw
+          });
+        }
+      }
+    }
+  }
+  const cargoPath = path7.join(localPath, "Cargo.toml");
+  if (isFile(cargoPath)) {
+    try {
+      const txt = fs7.readFileSync(cargoPath, "utf8").slice(0, 65536);
+      if (/\[\[bench\]\]|criterion|divan/i.test(txt)) {
+        pushItem({
+          label: "Cargo benchmark suite (cargo bench)",
+          kind: "cargo-bench",
+          path: "Cargo.toml",
+          command: "cargo bench",
+          framework: /criterion/i.test(txt) ? "Criterion" : /divan/i.test(txt) ? "Divan" : "Cargo"
+        });
+      }
+    } catch {
+    }
+  }
+  const pyprojPath = path7.join(localPath, "pyproject.toml");
+  if (isFile(pyprojPath)) {
+    try {
+      const txt = fs7.readFileSync(pyprojPath, "utf8").slice(0, 65536);
+      if (/pytest-benchmark/i.test(txt)) {
+        pushItem({
+          label: "pytest-benchmark suite",
+          kind: "python-bench",
+          path: "pyproject.toml",
+          command: "pytest --benchmark-only",
+          framework: "pytest-benchmark"
+        });
+      } else if (/\basv\b/i.test(txt)) {
+        pushItem({
+          label: "Airspeed Velocity (asv) benchmarks",
+          kind: "python-bench",
+          path: "pyproject.toml",
+          command: "asv run",
+          framework: "asv"
+        });
+      }
+    } catch {
+    }
+  }
+  const SKIP_SCAN_DIRS = /* @__PURE__ */ new Set([
+    ".git",
+    "node_modules",
+    "dist",
+    "build",
+    ".next",
+    ".nuxt",
+    "target",
+    ".qa",
+    ".duodiscover",
+    "__pycache__",
+    ".venv",
+    "venv",
+    "DerivedData",
+    "Pods"
+  ]);
+  const walk = (dir, depth) => {
+    if (depth > 3 || found.length >= 20) return;
+    let entries = [];
+    try {
+      entries = fs7.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const ent of entries) {
+      if (found.length >= 20) break;
+      if (ent.isSymbolicLink()) continue;
+      const full = path7.join(dir, ent.name);
+      const rel = path7.relative(localPath, full).replace(/\\/g, "/");
+      if (ent.isDirectory()) {
+        if (SKIP_SCAN_DIRS.has(ent.name)) continue;
+        walk(full, depth + 1);
+      } else if (ent.isFile()) {
+        const isBenchDir = /^(?:benchmarks?|benches|perf)\//i.test(rel);
+        const isBenchFile = /(?:\.bench|_bench|benchmark)\.(?:[cm]?[jt]sx?|py|rs|go|swift|cs|sh)$/i.test(ent.name);
+        if (isBenchDir || isBenchFile) {
+          const ext = path7.extname(ent.name).toLowerCase();
+          let cmd = rel;
+          let fw = "Custom Script";
+          if ([".js", ".mjs", ".cjs"].includes(ext)) {
+            cmd = `node ${rel}`;
+            fw = "Node.js";
+          } else if (ext === ".ts") {
+            cmd = `npx tsx ${rel}`;
+            fw = "TypeScript";
+          } else if (ext === ".py") {
+            cmd = `python3 ${rel}`;
+            fw = "Python";
+          } else if (ext === ".go") {
+            cmd = "go test -bench=. ./...";
+            fw = "Go testing.B";
+          } else if (ext === ".rs") {
+            cmd = "cargo bench";
+            fw = "Rust";
+          } else if (ext === ".swift") {
+            cmd = "swift test --filter Benchmark";
+            fw = "Swift";
+          } else if (ext === ".cs") {
+            cmd = "dotnet run -c Release";
+            fw = "BenchmarkDotNet";
+          }
+          pushItem({
+            label: rel,
+            kind: "file",
+            path: rel,
+            command: cmd,
+            framework: fw
+          });
+        }
+      }
+    }
+  };
+  walk(localPath, 0);
+  return found;
 }
 function estimateNeonBudget(wallHours, fleetSize = 4, cacheHitRate = 0.85, overheadMultiplier = 1.15) {
   const hours = Math.max(0.05, Number(wallHours || 0));
@@ -44146,9 +44604,21 @@ var BuilderSuiteManager = class {
       } catch {
       }
     }
+    if (tools.featureBuilder && scopeTarget && String(taskBrief || "").trim()) {
+      const prevRefine = this.fbReadRefinement(scopeTarget);
+      if (prevRefine.status === "idle" && !prevRefine.taskBrief) {
+        this.fbSaveRefinement(
+          { ...prevRefine, taskBrief: redactPotentialSecrets(String(taskBrief || "").trim(), 2e3) },
+          scopeTarget
+        );
+      }
+    }
     const firstTool = order[0];
-    const optCriteriaConfirmed = firstTool === "optimizer" ? this.optReadCriteria(scopeTarget).confirmed : true;
-    if (firstTool === "optimizer" && !optCriteriaConfirmed) {
+    const optCriteriaUnconfirmed = Boolean(tools.optimizer && !this.optReadCriteria(scopeTarget).confirmed);
+    const fbAwaitingRefine = Boolean(
+      firstTool === "feature-builder" && !this.fbResolveContract({ projectScope: scopeTarget }) && (this.fbReadRefinement(scopeTarget).status || "idle") === "idle"
+    );
+    if (optCriteriaUnconfirmed || fbAwaitingRefine) {
       this.clearActivity(scopeTarget || null);
     } else {
       const firstLabel = firstTool === "feature-builder" ? "1. Feature Builder" : firstTool === "optimizer" ? "2. Optimizer" : firstTool === "error-checker" ? "3. Error Checker" : "4. Security Audit";
@@ -44596,6 +45066,7 @@ var BuilderSuiteManager = class {
         };
       }
     });
+    const refinement = this.fbReadRefinement(effScope);
     if (!entry || !isFile(entry.filePath)) {
       return {
         hasContract: false,
@@ -44606,7 +45077,8 @@ var BuilderSuiteManager = class {
         evaluation: null,
         phase: 1,
         markdown: "",
-        touchedFiles: []
+        touchedFiles: [],
+        refinement
       };
     }
     const ledger = this.engines.fbLedger.loadLedger(entry.filePath);
@@ -44626,7 +45098,587 @@ var BuilderSuiteManager = class {
       evaluation,
       phase,
       markdown,
-      touchedFiles: [...touchedSet]
+      touchedFiles: [...touchedSet],
+      refinement
+    };
+  }
+  fbInitContract({ title, target, contractPath } = {}, projectScope = null) {
+    const effScope = this._resolveEffectiveProjectScope(projectScope);
+    if (!effScope) {
+      throw new Error("Active project scope is required to initialize a Feature Builder contract.");
+    }
+    const cleanTitle = redactPotentialSecrets(title || "", 160);
+    const cleanTarget = redactPotentialSecrets(target || "", 200);
+    if (!cleanTitle) throw new Error("Contract title is required.");
+    if (!cleanTarget) throw new Error("Contract target is required.");
+    const id = `${slugify3(cleanTitle)}-${crypto3.randomBytes(2).toString("hex")}`;
+    const defaultContractsDir = path7.join(this.fbContractsDir, this.projectScopeKey(effScope));
+    let filePath = path7.join(defaultContractsDir, `${id}.json`);
+    if (contractPath && String(contractPath).trim()) {
+      const rawContractPath = String(contractPath).trim();
+      if (rawContractPath.includes("\0")) {
+        throw new Error("Invalid contractPath: NUL byte rejected.");
+      }
+      const absCandidate = path7.resolve(rawContractPath);
+      if (fs7.existsSync(absCandidate) && fs7.lstatSync(absCandidate).isSymbolicLink()) {
+        throw new Error(`Forbidden: refusing to write through symlink: ${absCandidate}`);
+      }
+      filePath = canonicalPath6(rawContractPath);
+      if (!filePath) {
+        throw new Error("Invalid contractPath: could not resolve canonical path.");
+      }
+      if (path7.extname(filePath).toLowerCase() !== ".json") {
+        throw new Error(`Forbidden: contractPath must have a .json extension: ${filePath}`);
+      }
+      if (this.isGlobalRegistryPath(filePath)) {
+        throw new Error(`Forbidden: contractPath cannot overwrite a Builder Suite registry file: ${filePath}`);
+      }
+      if (!this.fbIsPathAllowed(filePath, effScope)) {
+        throw new Error(
+          `Forbidden: contractPath must be inside the active project root or its scoped Builder Suite directory: ${filePath}`
+        );
+      }
+      const idx = this.fbReadIndex();
+      const existing = idx.contracts.find((c) => sameCanonicalPath(c.filePath, filePath));
+      if (existing && !this.fbContractMatchesScope(existing, effScope)) {
+        throw new Error("Forbidden: contractPath belongs to a different project scope.");
+      }
+    }
+    fs7.mkdirSync(path7.dirname(filePath), { recursive: true });
+    this.engines.fbLedger.initLedger(filePath, { title: cleanTitle, target: cleanTarget });
+    return this.fbUpsertContract(filePath, { id, setActive: true, projectScope: effScope });
+  }
+  fbAddRequirement(input2 = {}, projectScope = null) {
+    const effScope = this._resolveEffectiveProjectScope(projectScope || input2?.projectPath || null);
+    if (!effScope) {
+      throw new Error("Active project scope is required to add a Feature Builder requirement.");
+    }
+    const entry = this.fbResolveContract({
+      contractId: input2.contractId,
+      contractPath: input2.contractPath,
+      projectScope: effScope
+    });
+    if (!entry) {
+      throw new Error("No active Feature Builder contract. Call fb_init_contract first.");
+    }
+    this.fbValidateScreenshotPaths(input2.beforeScreenshots || [], effScope, "beforeScreenshots");
+    const { ledger, requirement } = this.engines.fbLedger.addRequirement(entry.filePath, {
+      id: input2.id,
+      title: input2.title,
+      quote: input2.quote,
+      criteria: input2.criteria,
+      verify: input2.verify,
+      priority: input2.priority || "medium",
+      category: input2.category || "General",
+      beforeScreenshots: input2.beforeScreenshots || [],
+      touchedFiles: input2.touchedFiles || [],
+      actor: input2.actor || "agent"
+    });
+    this.fbUpsertContract(entry.filePath, { id: entry.id, setActive: true, projectScope: effScope });
+    return { entry, ledger, requirement };
+  }
+  fbSetAlignment(input2 = {}, projectScope = null) {
+    const effScope = this._resolveEffectiveProjectScope(projectScope || input2?.projectPath || null);
+    if (!effScope) {
+      throw new Error("Active project scope is required to update Feature Builder alignment.");
+    }
+    const entry = this.fbResolveContract({
+      contractId: input2.contractId,
+      contractPath: input2.contractPath,
+      projectScope: effScope
+    });
+    if (!entry) {
+      throw new Error("No active Feature Builder contract.");
+    }
+    const ledger = this.engines.fbLedger.setAlignment(entry.filePath, {
+      status: input2.status,
+      questions: input2.questions,
+      uiOptions: input2.uiOptions,
+      featureImpacts: input2.featureImpacts,
+      userFeedback: input2.userFeedback !== void 0 ? input2.userFeedback : input2.userNotes,
+      actor: input2.actor || "agent"
+    });
+    this.fbUpsertContract(entry.filePath, { id: entry.id, setActive: true, projectScope: effScope });
+    return { entry, ledger };
+  }
+  // --------------------------------------------------------------------------
+  // 4B. FEATURE BUILDER IN-UI GRILL ME+ TASK REFINEMENT (Strictly Per-Project!)
+  // --------------------------------------------------------------------------
+  fbRefinementFileFor(projectScope = null) {
+    const effScope = this._resolveEffectiveProjectScope(projectScope);
+    if (!effScope) return "";
+    const filePath = path7.join(this.projectDirForScope(effScope), "feature-builder", "refinement.json");
+    if (!isInsideRoot6(filePath, this.projectsDir)) {
+      throw new Error("Forbidden: resolved Feature Builder refinement path escapes Builder Suite projects root.");
+    }
+    return filePath;
+  }
+  fbReadRefinement(projectScope = null) {
+    const effScope = this._resolveEffectiveProjectScope(projectScope);
+    if (!effScope) return defaultFbRefinement("");
+    const filePath = this.fbRefinementFileFor(effScope);
+    const raw = readJson(filePath, null);
+    if (!raw) return defaultFbRefinement("");
+    return normalizeFbRefinement(raw);
+  }
+  fbSaveRefinement(data, projectScope = null, { reset = false } = {}) {
+    const effScope = this._resolveEffectiveProjectScope(projectScope);
+    if (!effScope) {
+      throw new Error("Active project scope is required to save Feature Builder refinement state.");
+    }
+    const filePath = this.fbRefinementFileFor(effScope);
+    const normalized = normalizeFbRefinement(data);
+    normalized.updatedAt = reset ? null : utcNow4();
+    writeJsonAtomic(filePath, normalized);
+    return normalized;
+  }
+  _fbMergeRefinementBranches(prevBranches, incomingBranches, activeBranchId = "") {
+    const branchMap = /* @__PURE__ */ new Map();
+    for (const b of Array.isArray(prevBranches) ? prevBranches : []) {
+      branchMap.set(b.id, { ...b });
+    }
+    if (Array.isArray(incomingBranches)) {
+      for (let i = 0; i < incomingBranches.length; i++) {
+        const clean = sanitizeFbRefinementBranch(incomingBranches[i], i);
+        if (!clean) continue;
+        const existing = branchMap.get(clean.id);
+        branchMap.set(clean.id, {
+          ...existing || {},
+          ...clean,
+          ...clean.summary ? { summary: clean.summary } : existing?.summary ? { summary: existing.summary } : {}
+        });
+      }
+    }
+    const merged = [...branchMap.values()].slice(0, 20);
+    if (activeBranchId) {
+      const target = merged.find((b) => b.id === activeBranchId);
+      if (target && target.status === "pending") {
+        target.status = "active";
+      }
+    }
+    return merged;
+  }
+  _fbMergeCodebaseFacts(prevFacts, incomingFacts) {
+    const factList = (Array.isArray(prevFacts) ? prevFacts : []).map((f2) => ({ ...f2 }));
+    const idxById = /* @__PURE__ */ new Map();
+    const idxByText = /* @__PURE__ */ new Map();
+    for (let i = 0; i < factList.length; i++) {
+      idxById.set(factList[i].id, i);
+      idxByText.set(factList[i].fact.toLowerCase(), i);
+    }
+    if (Array.isArray(incomingFacts)) {
+      for (let i = 0; i < incomingFacts.length; i++) {
+        const rawFact = incomingFacts[i];
+        if (!rawFact || typeof rawFact !== "object") continue;
+        const cleanText = redactPotentialSecrets(rawFact.fact || "", 600);
+        if (!cleanText) continue;
+        const rawId = String(rawFact.id || "").trim().slice(0, 64);
+        const existingIdx = rawId && idxById.has(rawId) ? idxById.get(rawId) : idxByText.has(cleanText.toLowerCase()) ? idxByText.get(cleanText.toLowerCase()) : -1;
+        if (existingIdx >= 0) {
+          const existing = factList[existingIdx];
+          const cleanSource = redactPotentialSecrets(rawFact.source || "", 200);
+          factList[existingIdx] = {
+            id: existing.id,
+            fact: cleanText,
+            ...cleanSource ? { source: cleanSource } : existing.source ? { source: existing.source } : {},
+            ...existing.overriddenByUser ? { overriddenByUser: existing.overriddenByUser } : {}
+          };
+          idxByText.set(cleanText.toLowerCase(), existingIdx);
+        } else if (factList.length < 40) {
+          let nextId = rawId || `fact-${factList.length + 1}`;
+          while (idxById.has(nextId)) {
+            nextId = `fact-${sha16(`${nextId}|${cleanText}|${factList.length}`).slice(0, 6)}`;
+          }
+          const clean = sanitizeFbCodebaseFact({ ...rawFact, id: nextId, fact: cleanText }, factList.length);
+          if (clean) {
+            const newIdx = factList.length;
+            factList.push(clean);
+            idxById.set(clean.id, newIdx);
+            idxByText.set(clean.fact.toLowerCase(), newIdx);
+          }
+        }
+      }
+    }
+    return factList;
+  }
+  fbConfigureRefinement(input2 = {}, projectScope = null) {
+    const effScope = this._resolveEffectiveProjectScope(projectScope || input2?.projectPath || null);
+    if (!effScope) {
+      throw new Error("Active project scope is required to configure Feature Builder task refinement.");
+    }
+    const action = String(input2?.action || "").trim().toLowerCase();
+    const prev = this.fbReadRefinement(effScope);
+    const now = utcNow4();
+    const next = { ...prev };
+    if (action === "start") {
+      const nextBrief = input2?.taskBrief !== void 0 ? redactPotentialSecrets(input2.taskBrief || "", 2e3) : prev.taskBrief;
+      next.status = "interviewing";
+      next.mode = input2?.mode === "deep" ? "deep" : "quick";
+      next.taskBrief = nextBrief;
+      next.pendingQuestion = null;
+      next.spec = null;
+      next.approvedAt = null;
+      if (input2?.resetHistory === true) {
+        next.branches = [];
+        next.codebaseFacts = [];
+        next.history = [];
+      }
+      next.awaitingAgent = true;
+      next.awaitingMessage = "Studying codebase & mapping design-tree branches for Question 1\u2026";
+      next.startedAt = prev.startedAt || now;
+      if (nextBrief) {
+        this.saveWorkflowState({ taskBrief: nextBrief }, effScope);
+      }
+    } else if (action === "skip") {
+      const nextBrief = input2?.taskBrief !== void 0 ? redactPotentialSecrets(input2.taskBrief || "", 2e3) : prev.taskBrief;
+      next.status = "skipped";
+      next.taskBrief = nextBrief;
+      next.pendingQuestion = null;
+      next.awaitingAgent = false;
+      next.awaitingMessage = "";
+      if (nextBrief) {
+        this.saveWorkflowState({ taskBrief: nextBrief }, effScope);
+      }
+    } else if (action === "finish-early") {
+      if (prev.status !== "interviewing") {
+        throw new Error(
+          `Cannot finish refinement early while status is "${prev.status}". Must be "interviewing".`
+        );
+      }
+      next.pendingQuestion = null;
+      next.awaitingAgent = true;
+      next.awaitingMessage = "Compiling your Refined Task Spec from locked decisions\u2026";
+      if (input2?.userNotes !== void 0) {
+        next.userNotes = redactPotentialSecrets(input2.userNotes || "", 2e3);
+      }
+    } else if (action === "reopen") {
+      next.status = "interviewing";
+      if (input2?.mode === "deep" || input2?.mode === "quick") {
+        next.mode = input2.mode;
+      }
+      next.pendingQuestion = null;
+      next.awaitingAgent = true;
+      next.awaitingMessage = "Preparing follow-up refinement question\u2026";
+      if (input2?.userNotes !== void 0) {
+        next.userNotes = redactPotentialSecrets(input2.userNotes || "", 2e3);
+      }
+      next.startedAt = prev.startedAt || now;
+    } else if (action === "override-fact") {
+      const factId = String(input2?.factId || "").trim();
+      if (!factId) {
+        throw new Error("factId is required for override-fact.");
+      }
+      const idx = prev.codebaseFacts.findIndex((f2) => f2.id === factId);
+      if (idx < 0) {
+        throw new Error(`Codebase fact "${factId}" not found.`);
+      }
+      const overrideText = redactPotentialSecrets(input2?.overrideText || "", 600);
+      next.codebaseFacts = prev.codebaseFacts.map((f2, i) => {
+        if (i !== idx) return f2;
+        const updated = { id: f2.id, fact: f2.fact, ...f2.source ? { source: f2.source } : {} };
+        if (overrideText) updated.overriddenByUser = overrideText;
+        return updated;
+      });
+    } else if (action === "update-notes") {
+      if (input2?.userNotes !== void 0) {
+        next.userNotes = redactPotentialSecrets(input2.userNotes || "", 2e3);
+      }
+      if (input2?.taskBrief !== void 0) {
+        const nextBrief = redactPotentialSecrets(input2.taskBrief || "", 2e3);
+        next.taskBrief = nextBrief;
+        if (nextBrief) {
+          this.saveWorkflowState({ taskBrief: nextBrief }, effScope);
+        }
+      }
+    } else {
+      throw new Error(
+        `Invalid refinement action "${input2?.action}". Expected start, skip, finish-early, reopen, override-fact, or update-notes.`
+      );
+    }
+    return this.fbSaveRefinement(next, effScope);
+  }
+  fbAskRefinementQuestion(input2 = {}, projectScope = null) {
+    const effScope = this._resolveEffectiveProjectScope(projectScope || input2?.projectPath || null);
+    if (!effScope) {
+      throw new Error("Active project scope is required to ask a Feature Builder refinement question.");
+    }
+    const cleanQuestion = redactPotentialSecrets(input2?.question || "", 600);
+    if (!cleanQuestion) {
+      throw new Error("Refinement question text is required.");
+    }
+    if (!Array.isArray(input2?.options) || input2.options.length < 2 || input2.options.length > 6) {
+      throw new Error("Refinement question requires between 2 and 6 options.");
+    }
+    const seenOptIds = /* @__PURE__ */ new Set();
+    const cleanOptions = [];
+    for (let i = 0; i < input2.options.length; i++) {
+      const opt = sanitizeFbRefinementOption(input2.options[i], i);
+      if (!opt) continue;
+      if (seenOptIds.has(opt.id)) {
+        opt.id = `${opt.id}-${i + 1}`;
+      }
+      seenOptIds.add(opt.id);
+      cleanOptions.push(opt);
+    }
+    if (cleanOptions.length < 2 || cleanOptions.length > 6) {
+      throw new Error("Refinement question requires between 2 and 6 valid options with non-empty labels.");
+    }
+    const prev = this.fbReadRefinement(effScope);
+    const now = utcNow4();
+    const branchId = String(input2?.branchId || "").trim().slice(0, 64);
+    const mergedBranches = this._fbMergeRefinementBranches(prev.branches, input2?.branches, branchId);
+    const mergedFacts = this._fbMergeCodebaseFacts(prev.codebaseFacts, input2?.codebaseFacts);
+    const matchedBranch = branchId ? mergedBranches.find((b) => b.id === branchId) : null;
+    const branchTitle = redactPotentialSecrets(input2?.branchTitle || matchedBranch?.title || "", 160);
+    const whyItMatters = redactPotentialSecrets(input2?.whyItMatters || "", 600);
+    const qId = String(input2?.id || "").trim().slice(0, 64) || `Q-${prev.history.length + 1}`;
+    const pendingQuestion = {
+      id: qId,
+      ...branchId ? { branchId } : {},
+      ...branchTitle ? { branchTitle } : {},
+      question: cleanQuestion,
+      ...whyItMatters ? { whyItMatters } : {},
+      multiSelect: Boolean(input2?.multiSelect),
+      options: cleanOptions,
+      allowCustom: input2?.allowCustom !== false,
+      askedAt: now
+    };
+    return this.fbSaveRefinement(
+      {
+        ...prev,
+        status: "interviewing",
+        mode: input2?.mode === "deep" ? "deep" : input2?.mode === "quick" ? "quick" : prev.mode || "quick",
+        branches: mergedBranches,
+        codebaseFacts: mergedFacts,
+        pendingQuestion,
+        awaitingAgent: false,
+        awaitingMessage: "",
+        startedAt: prev.startedAt || now
+      },
+      effScope
+    );
+  }
+  fbAnswerRefinement(input2 = {}, projectScope = null) {
+    const effScope = this._resolveEffectiveProjectScope(projectScope || input2?.projectPath || null);
+    if (!effScope) {
+      throw new Error("Active project scope is required to answer a Feature Builder refinement question.");
+    }
+    const prev = this.fbReadRefinement(effScope);
+    const pq = prev.pendingQuestion;
+    if (!pq) {
+      throw new Error("No pending refinement question to answer.");
+    }
+    const reqQuestionId = String(input2?.questionId || "").trim();
+    if (reqQuestionId && reqQuestionId !== pq.id) {
+      throw new Error(`Question ID mismatch: expected active question "${pq.id}", got "${reqQuestionId}".`);
+    }
+    const rawIds = [
+      ...Array.isArray(input2?.selectedOptionIds) ? input2.selectedOptionIds : [],
+      ...typeof input2?.selectedOptionId === "string" && input2.selectedOptionId.trim() ? [input2.selectedOptionId.trim()] : []
+    ];
+    const selectedOptionIds = [...new Set(rawIds.map((id) => String(id || "").trim()).filter(Boolean))];
+    const optById = new Map((pq.options || []).map((o) => [o.id, o]));
+    for (const optId of selectedOptionIds) {
+      if (!optById.has(optId)) {
+        throw new Error(`Option ID "${optId}" does not match any option on question "${pq.id}".`);
+      }
+    }
+    if (!pq.multiSelect && selectedOptionIds.length > 1) {
+      throw new Error(`Question "${pq.id}" allows selecting only one option.`);
+    }
+    const customAnswer = redactPotentialSecrets(input2?.customAnswer || "", 1200);
+    if (customAnswer && pq.allowCustom === false) {
+      throw new Error(`Custom freeform answers are disabled for question "${pq.id}".`);
+    }
+    if (selectedOptionIds.length === 0 && !customAnswer) {
+      throw new Error("Select at least one option or provide a custom answer before submitting.");
+    }
+    const selectedLabels = selectedOptionIds.map((id) => optById.get(id).label);
+    const answerSummary = selectedLabels.length > 0 && customAnswer ? `${selectedLabels.join("; ")} \u2014 Note: ${customAnswer}` : selectedLabels.length > 0 ? selectedLabels.join("; ") : customAnswer;
+    const now = utcNow4();
+    const answeredEntry = {
+      id: pq.id,
+      ...pq.branchId ? { branchId: pq.branchId } : {},
+      ...pq.branchTitle ? { branchTitle: pq.branchTitle } : {},
+      question: pq.question,
+      ...pq.whyItMatters ? { whyItMatters: pq.whyItMatters } : {},
+      selectedOptionIds,
+      selectedLabels,
+      ...customAnswer ? { customAnswer } : {},
+      answerSummary,
+      answeredAt: now
+    };
+    const nextBranches = Boolean(input2?.resolveBranch) && pq.branchId ? prev.branches.map(
+      (b) => b.id === pq.branchId ? { ...b, status: "resolved", summary: b.summary || answerSummary.slice(0, 240) } : b
+    ) : prev.branches;
+    const refinement = this.fbSaveRefinement(
+      {
+        ...prev,
+        status: "interviewing",
+        branches: nextBranches,
+        pendingQuestion: null,
+        history: [...prev.history, answeredEntry],
+        awaitingAgent: true,
+        awaitingMessage: "Analyzing your answer & mapping the next design branch\u2026"
+      },
+      effScope
+    );
+    return { refinement, answeredEntry };
+  }
+  fbFinalizeRefinement(input2 = {}, projectScope = null) {
+    const effScope = this._resolveEffectiveProjectScope(projectScope || input2?.projectPath || null);
+    if (!effScope) {
+      throw new Error("Active project scope is required to finalize Feature Builder task refinement.");
+    }
+    const cleanGoal = redactPotentialSecrets(input2?.goal || "", 1200);
+    if (!cleanGoal) {
+      throw new Error("Refined Task Spec requires a non-empty goal.");
+    }
+    if (!Array.isArray(input2?.proposedRequirements) || input2.proposedRequirements.length === 0) {
+      throw new Error("Refined Task Spec requires at least one proposed requirement.");
+    }
+    const proposedRequirements = [];
+    for (let i = 0; i < input2.proposedRequirements.length; i++) {
+      const req = sanitizeFbRefinementProposedReq(input2.proposedRequirements[i]);
+      if (!req) {
+        throw new Error(
+          `Proposed requirement at index ${i} must include non-empty title, criteria, and verify fields.`
+        );
+      }
+      proposedRequirements.push(req);
+    }
+    const prev = this.fbReadRefinement(effScope);
+    const now = utcNow4();
+    const mergedBranches = this._fbMergeRefinementBranches(prev.branches, input2?.branches).map(
+      (b) => b.status === "pending" || b.status === "active" ? { ...b, status: "resolved" } : b
+    );
+    const mergedFacts = this._fbMergeCodebaseFacts(prev.codebaseFacts, input2?.codebaseFacts);
+    const title = redactPotentialSecrets(input2?.title || "", 160) || redactPotentialSecrets(prev.taskBrief || "", 120) || "Refined Feature Task";
+    const spec = {
+      title,
+      goal: cleanGoal,
+      decisions: sanitizeFbRefinementStringList(input2?.decisions, 40, 500),
+      edgeCases: sanitizeFbRefinementStringList(input2?.edgeCases, 40, 500),
+      nonGoals: sanitizeFbRefinementStringList(input2?.nonGoals, 40, 500),
+      protectedAreas: sanitizeFbRefinementStringList(input2?.protectedAreas, 40, 300),
+      proposedRequirements,
+      compiledAt: now
+    };
+    return this.fbSaveRefinement(
+      {
+        ...prev,
+        status: "spec-ready",
+        branches: mergedBranches,
+        codebaseFacts: mergedFacts,
+        pendingQuestion: null,
+        spec,
+        awaitingAgent: false,
+        awaitingMessage: "",
+        startedAt: prev.startedAt || now
+      },
+      effScope
+    );
+  }
+  fbApproveRefinement(input2 = {}, projectScope = null) {
+    const effScope = this._resolveEffectiveProjectScope(projectScope || input2?.projectPath || null);
+    if (!effScope) {
+      throw new Error("Active project scope is required to approve Feature Builder task refinement.");
+    }
+    const prev = this.fbReadRefinement(effScope);
+    const spec = prev.spec;
+    if (!spec || !spec.goal || !Array.isArray(spec.proposedRequirements) || spec.proposedRequirements.length === 0) {
+      throw new Error(
+        "No compiled Refined Task Spec exists yet. Run fb_finalize_refinement before approving."
+      );
+    }
+    const nextUserNotes = input2?.userNotes !== void 0 ? redactPotentialSecrets(input2.userNotes || "", 2e3) : prev.userNotes || "";
+    const now = utcNow4();
+    const projState = this.readProjectState(effScope);
+    let entry = input2?.createNewContract === true ? null : this.fbResolveContract({ projectScope: effScope });
+    if (!entry) {
+      entry = this.fbInitContract(
+        {
+          title: spec.title || "Refined Feature Task",
+          target: `${projState.projectName || "App"} \xB7 ${projState.platformLabel || projState.platform || "App"}`
+        },
+        effScope
+      );
+    }
+    const currentLedger = this.engines.fbLedger.loadLedger(entry.filePath);
+    const existingKeys = new Set(
+      (currentLedger.requirements || []).map(
+        (r2) => `${String(r2.title || "").trim().toLowerCase()}|${String(r2.criteria || "").trim().toLowerCase()}`
+      )
+    );
+    const existingTitles = new Set(
+      (currentLedger.requirements || []).map((r2) => String(r2.title || "").trim().toLowerCase())
+    );
+    let seededRequirementsCount = 0;
+    for (const r2 of spec.proposedRequirements) {
+      const normTitle = String(r2.title || "").trim().toLowerCase();
+      const normKey = `${normTitle}|${String(r2.criteria || "").trim().toLowerCase()}`;
+      if (existingKeys.has(normKey) || existingTitles.has(normTitle)) continue;
+      this.fbAddRequirement(
+        {
+          contractId: entry.id,
+          title: r2.title,
+          quote: `${spec.goal} \u2014 ${r2.title}`,
+          criteria: r2.criteria,
+          verify: r2.verify,
+          priority: r2.priority || "high",
+          category: r2.category || "Feature",
+          touchedFiles: Array.isArray(r2.touchedFiles) ? r2.touchedFiles : [],
+          actor: "user"
+        },
+        effScope
+      );
+      existingKeys.add(normKey);
+      existingTitles.add(normTitle);
+      seededRequirementsCount += 1;
+    }
+    const historySummary = prev.history.length > 0 ? prev.history.map((h2) => `${h2.id}: ${h2.question} -> ${h2.answerSummary}`).join(" | ") : "Refined Task Spec reviewed and approved directly by user.";
+    const decisionsSummary = spec.decisions.length > 0 ? spec.decisions.join("; ") : spec.goal;
+    const impactParts = [];
+    if (spec.protectedAreas.length > 0) {
+      impactParts.push(`Protected Areas: ${spec.protectedAreas.join("; ")}`);
+    }
+    if (spec.nonGoals.length > 0) {
+      impactParts.push(`Non-Goals: ${spec.nonGoals.join("; ")}`);
+    }
+    if (spec.edgeCases.length > 0) {
+      impactParts.push(`Edge Cases: ${spec.edgeCases.join("; ")}`);
+    }
+    const protectedAndNonGoalsSummary = impactParts.join(" | ") || "Zero unapproved side effects outside locked spec.";
+    const overriddenFacts = prev.codebaseFacts.filter((f2) => Boolean(f2.overriddenByUser)).map((f2) => `Fact override (${f2.id}): ${f2.overriddenByUser}`);
+    const mergedUserNotes = [nextUserNotes, ...overriddenFacts].filter(Boolean).join(" | ") || "Approved Refined Task Spec via Grill Me+ in-UI refinement.";
+    this.fbSetAlignment(
+      {
+        contractId: entry.id,
+        status: "approved",
+        questions: historySummary,
+        uiOptions: decisionsSummary,
+        featureImpacts: protectedAndNonGoalsSummary,
+        userNotes: mergedUserNotes,
+        actor: "user"
+      },
+      effScope
+    );
+    const refinement = this.fbSaveRefinement(
+      {
+        ...prev,
+        status: "approved",
+        userNotes: nextUserNotes,
+        pendingQuestion: null,
+        awaitingAgent: false,
+        awaitingMessage: "",
+        approvedAt: now
+      },
+      effScope
+    );
+    return {
+      refinement,
+      seededRequirementsCount,
+      contractId: entry.id
     };
   }
   fbCollectAllowedImages(ledger) {
@@ -45284,6 +46336,162 @@ var BuilderSuiteManager = class {
       collection: collected
     };
   }
+  // --------------------------------------------------------------------------
+  // 5B. CUSTOM BENCHMARK SETUP & SHA-256 HASH LOCK (Strictly Per-Project!)
+  // --------------------------------------------------------------------------
+  optReadBenchmarkPlan(projectScope = null) {
+    const effScope = this._resolveEffectiveProjectScope(projectScope);
+    if (!effScope) return defaultCustomBenchmark();
+    const scopedFile = path7.join(this.projectDirForScope(effScope), "custom-benchmark.json");
+    const saved = normalizeCustomBenchmark(readJson(scopedFile, null));
+    if (!saved.checkedAt && !saved.confirmed) {
+      const projState = this.readProjectState(effScope);
+      const folder = projState.localPath && isDir(projState.localPath) ? projState.localPath : isDir(effScope) ? effScope : "";
+      if (folder && projState.sourceType !== "demo") {
+        const detected = detectProjectBenchmarks(folder);
+        return {
+          ...saved,
+          checkedAt: utcNow4(),
+          detectedBenchmarks: detected,
+          mode: detected.length > 0 ? "existing" : "build-custom",
+          selectedExisting: detected.map((d2) => d2.command).filter(Boolean)
+        };
+      }
+    }
+    return saved;
+  }
+  optDetectBenchmarks(projectScope = null) {
+    const effScope = this._resolveEffectiveProjectScope(projectScope);
+    if (!effScope) return defaultCustomBenchmark();
+    const prev = this.optReadBenchmarkPlan(effScope);
+    const projState = this.readProjectState(effScope);
+    const folder = projState.localPath && isDir(projState.localPath) ? projState.localPath : isDir(effScope) ? effScope : "";
+    const detected = folder ? detectProjectBenchmarks(folder) : [];
+    const now = utcNow4();
+    const nextMode = prev.confirmed ? prev.mode : detected.length > 0 ? "existing" : "build-custom";
+    const nextSelected = prev.selectedExisting && prev.selectedExisting.length > 0 ? prev.selectedExisting : detected.map((d2) => d2.command).filter(Boolean);
+    return this.optSaveBenchmarkPlan(
+      {
+        ...prev,
+        checkedAt: now,
+        detectedBenchmarks: detected,
+        mode: nextMode,
+        selectedExisting: nextSelected
+      },
+      effScope
+    );
+  }
+  optSaveBenchmarkPlan(input2 = {}, projectScope = null, { reset = false } = {}) {
+    const effScope = this._resolveEffectiveProjectScope(projectScope || input2?.projectPath || null);
+    if (!effScope) {
+      throw new Error("Active project scope is required to save benchmark plan.");
+    }
+    const prev = reset ? defaultCustomBenchmark() : this.optReadBenchmarkPlan(effScope);
+    const now = utcNow4();
+    const merged = normalizeCustomBenchmark({
+      ...prev,
+      ...input2,
+      detectedBenchmarks: Array.isArray(input2?.detectedBenchmarks) ? input2.detectedBenchmarks : prev.detectedBenchmarks,
+      selectedExisting: Array.isArray(input2?.selectedExisting) ? input2.selectedExisting : prev.selectedExisting,
+      proposedFiles: Array.isArray(input2?.proposedFiles) ? input2.proposedFiles : prev.proposedFiles,
+      lockedFiles: input2?.lockedFiles && typeof input2.lockedFiles === "object" ? input2.lockedFiles : prev.lockedFiles,
+      calibration: input2?.calibration !== void 0 ? input2.calibration : prev.calibration,
+      confirmed: input2?.confirmed !== void 0 ? Boolean(input2.confirmed) : prev.confirmed,
+      confirmedAt: input2?.confirmed === true ? prev.confirmedAt || now : input2?.confirmed === false ? null : prev.confirmedAt,
+      updatedAt: now
+    });
+    if (merged.confirmed && (merged.mode === "build-custom" || merged.mode === "both") && merged.status === "idle") {
+      merged.status = "designing";
+    }
+    if (merged.confirmed && merged.mode === "existing" && merged.status === "idle") {
+      merged.status = "locked";
+    }
+    const scopedFile = path7.join(this.projectDirForScope(effScope), "custom-benchmark.json");
+    writeJsonAtomic(scopedFile, merged);
+    const projState = this.readProjectState(effScope);
+    const campDir = this.optResolveCampaignDir("", effScope);
+    if (campDir && isDir(campDir) && this.optCampaignMatchesProject(campDir, projState)) {
+      writeJsonAtomic(path7.join(campDir, "custom_benchmark.json"), {
+        mode: merged.mode,
+        detected_benchmarks: merged.detectedBenchmarks,
+        selected_existing: merged.selectedExisting,
+        custom_name: merged.customName,
+        custom_workflow: merged.customWorkflow,
+        custom_metric: merged.customMetric,
+        custom_unit: merged.customUnit,
+        custom_direction: merged.customDirection,
+        custom_workload: merged.customWorkload,
+        custom_command: merged.proposedCommand,
+        custom_files: merged.proposedFiles,
+        save_location: merged.saveLocation,
+        status: merged.status,
+        confirmed: merged.confirmed,
+        confirmed_at: merged.confirmedAt,
+        locked_at: merged.lockedAt,
+        calibration: merged.calibration ? {
+          count: merged.calibration.count,
+          runs: merged.calibration.runs,
+          mean: merged.calibration.mean,
+          median: merged.calibration.median,
+          stdev: merged.calibration.stdev,
+          cv_pct: merged.calibration.cvPct,
+          max_cv_pct: merged.calibration.maxCvPct,
+          stable: merged.calibration.stable
+        } : null,
+        locked_files: merged.lockedFiles,
+        updated_at: merged.updatedAt
+      });
+    }
+    return merged;
+  }
+  optApproveCustomBenchmark(input2 = {}, projectScope = null) {
+    const effScope = this._resolveEffectiveProjectScope(projectScope || input2?.projectPath || null);
+    if (!effScope) {
+      throw new Error("Active project scope is required to approve custom benchmark.");
+    }
+    const prev = this.optReadBenchmarkPlan(effScope);
+    const action = String(input2?.action || "approve").trim().toLowerCase();
+    const userNotes = String(input2?.userNotes || "").trim().slice(0, 600);
+    const now = utcNow4();
+    if (action === "revise") {
+      return this.optSaveBenchmarkPlan(
+        {
+          ...prev,
+          status: "designing",
+          confirmed: true,
+          lockedAt: null,
+          lockedFiles: {},
+          userNotes: userNotes || prev.userNotes
+        },
+        effScope
+      );
+    }
+    const projState = this.readProjectState(effScope);
+    const rootDir = projState.localPath && isDir(projState.localPath) ? canonicalPath6(projState.localPath) : "";
+    const lockedFiles = { ...prev.lockedFiles || {} };
+    if (rootDir && Array.isArray(prev.proposedFiles)) {
+      for (const rel of prev.proposedFiles) {
+        const normRel = String(rel || "").trim().replace(/\\/g, "/").replace(/^\.\/+/, "");
+        if (!normRel || normRel.includes("..")) continue;
+        const abs = path7.resolve(rootDir, normRel);
+        if (isInsideRoot6(abs, rootDir) && isFile(abs)) {
+          const digest = crypto3.createHash("sha256").update(fs7.readFileSync(abs)).digest("hex");
+          lockedFiles[normRel] = digest;
+        }
+      }
+    }
+    return this.optSaveBenchmarkPlan(
+      {
+        ...prev,
+        status: "locked",
+        confirmed: true,
+        lockedAt: now,
+        lockedFiles,
+        userNotes: userNotes || prev.userNotes
+      },
+      effScope
+    );
+  }
   optSaveLaunchPlan(input2 = {}, projectScope = null) {
     const effScope = this._resolveEffectiveProjectScope(projectScope || input2?.projectPath || null);
     const resolved = this.optResolveCampaignDir(input2?.campaignDir || "", effScope);
@@ -45361,6 +46569,7 @@ var BuilderSuiteManager = class {
     const projState = this.readProjectState(projectScope);
     const criteria = this.optReadCriteria(projectScope);
     const cloudBaselines = this.optReadCloudBaselines(projectScope);
+    const customBenchmark = this.optReadBenchmarkPlan(projectScope);
     let campaignDir = this.optResolveCampaignDir(explicitDir, projectScope);
     if (campaignDir && !this.optCampaignMatchesProject(campaignDir, projState)) {
       campaignDir = "";
@@ -45377,6 +46586,7 @@ var BuilderSuiteManager = class {
         has_baselines_and_roi: false,
         criteria,
         cloudBaselines,
+        customBenchmark,
         supportedCloudProviders: SUPPORTED_CLOUD_PROVIDERS,
         discovery: { items: [], options: [] },
         benchmark_scope: null,
@@ -45429,6 +46639,7 @@ var BuilderSuiteManager = class {
         assessment_recorded_at: recordedAt,
         criteria: effectiveCriteria,
         cloudBaselines,
+        customBenchmark,
         supportedCloudProviders: SUPPORTED_CLOUD_PROVIDERS,
         thread_messages: this.optReadThreadMessages(campaignDir),
         recent_campaigns: reg.recentCampaigns
@@ -45451,6 +46662,7 @@ var BuilderSuiteManager = class {
         has_baselines_and_roi: false,
         criteria,
         cloudBaselines,
+        customBenchmark,
         supportedCloudProviders: SUPPORTED_CLOUD_PROVIDERS,
         discovery,
         research_dossier: dossier,
@@ -47858,6 +49070,49 @@ var BuilderSuiteManager = class {
     if (optDemoSeeded) {
       this.optSetActiveCampaign(optDemoDir, { label: "Kestrel Studio (Demo)", projectPath: demoRootCanon, setActive: true });
     }
+    this.optSaveBenchmarkPlan(
+      {
+        checkedAt: utcNow4(),
+        detectedBenchmarks: [
+          {
+            id: "bench-timeline",
+            label: "benchmarks/timeline-scrub.bench.mjs",
+            kind: "file",
+            path: "benchmarks/timeline-scrub.bench.mjs",
+            command: "node benchmarks/timeline-scrub.bench.mjs --frames 120",
+            framework: "Node.js"
+          }
+        ],
+        mode: "both",
+        selectedExisting: ["node benchmarks/timeline-scrub.bench.mjs --frames 120"],
+        customName: "4K Timeline Scrub & Cloud Export Harness",
+        customWorkflow: "Scrub 120-frame 4K timeline and measure p95 frame time + cloud API call cost",
+        customMetric: "p95 frame time",
+        customUnit: "ms/frame",
+        customDirection: "minimize",
+        customWorkload: "Deterministic 120-frame 4K fixture (5 warmup + 4 measured runs)",
+        proposedCommand: "node benchmarks/kestrel-custom-scrub.bench.mjs --seed 42",
+        proposedFiles: ["benchmarks/kestrel-custom-scrub.bench.mjs"],
+        saveLocation: "repo-benchmarks",
+        status: "locked",
+        confirmed: true,
+        lockedAt: utcNow4(),
+        calibration: {
+          count: 4,
+          runs: [24.2, 24.1, 24.4, 24.2],
+          mean: 24.225,
+          median: 24.2,
+          stdev: 0.1258,
+          cvPct: 0.52,
+          maxCvPct: 15,
+          stable: true
+        },
+        lockedFiles: {
+          "benchmarks/kestrel-custom-scrub.bench.mjs": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        }
+      },
+      demoRootCanon
+    );
     this.optSaveCriteria(
       {
         confirmed: true,
@@ -47910,6 +49165,142 @@ var BuilderSuiteManager = class {
       },
       demoRootCanon
     );
+    const demoNow = utcNow4();
+    this.fbSaveRefinement(
+      {
+        status: "approved",
+        mode: "quick",
+        taskBrief: "Polish timeline toolbar geometry, maximize canvas layout, and export sheet responsiveness.",
+        branches: [
+          {
+            id: "toolbar-geometry",
+            title: "Toolbar Geometry & Alignment",
+            status: "resolved",
+            summary: "Tight 36px flush-right frosted button channel with zero dead padding."
+          },
+          {
+            id: "window-maximize",
+            title: "Maximize Layout & Narrow Widths",
+            status: "resolved",
+            summary: "Keep 236px media sidebar pinned on maximize and prevent badge wrap at 760px width."
+          },
+          {
+            id: "a11y-protection",
+            title: "Keyboard Focus & Protected Surfaces",
+            status: "resolved",
+            summary: "Restore firstResponder to Export trigger on Escape; protect Cmd+K palette and ProRes parity."
+          }
+        ],
+        codebaseFacts: [
+          {
+            id: "fact-1",
+            fact: "TimelineToolbarView currently inherits an 84px min-height container with trailing Spacer padding.",
+            source: "Sources/UI/TimelineToolbarView.swift:42"
+          },
+          {
+            id: "fact-2",
+            fact: "WorkspaceSplitView collapses the 236px left media sidebar whenever canvas maximize toggles full-width mode.",
+            source: "Sources/UI/WorkspaceSplitView.swift:118"
+          },
+          {
+            id: "fact-3",
+            fact: "ExportSheetView does not restore keyboard focus to the Export button after Escape dismissal.",
+            source: "Sources/UI/ExportSheetView.swift:204"
+          }
+        ],
+        pendingQuestion: null,
+        history: [
+          {
+            id: "Q-1",
+            branchId: "toolbar-geometry",
+            branchTitle: "Toolbar Geometry & Alignment",
+            question: "How should the top timeline toolbar button channel align across wide and narrow windows?",
+            whyItMatters: "TimelineToolbarView currently spans 84px tall with a right void that pushes preview controls off balance.",
+            selectedOptionIds: ["opt-a"],
+            selectedLabels: ["36px flush-right frosted channel"],
+            answerSummary: "36px flush-right frosted channel",
+            answeredAt: demoNow
+          },
+          {
+            id: "Q-2",
+            branchId: "window-maximize",
+            branchTitle: "Maximize Layout & Narrow Widths",
+            question: "When maximizing the preview canvas, should the 236px left media sidebar stay pinned or auto-hide?",
+            whyItMatters: "WorkspaceSplitView currently collapses the media sidebar on maximize, disrupting drag-and-drop editing.",
+            selectedOptionIds: ["opt-a"],
+            selectedLabels: ["Keep 236px media sidebar & sticky header pinned"],
+            answerSummary: "Keep 236px media sidebar & sticky header pinned",
+            answeredAt: demoNow
+          }
+        ],
+        spec: {
+          title: "Kestrel Studio \u2014 Timeline Toolbar & Export Polish",
+          goal: "Tighten the top timeline toolbar into a flush-right 36px frosted channel, keep the 236px media sidebar pinned on canvas maximize, eliminate export sheet clipping at 760px width, and restore keyboard focus on Escape.",
+          decisions: [
+            "Render the top toolbar as a flush-right 36px frosted button channel hugging 24px action buttons with <= 6px vertical padding.",
+            "Keep the 236px left media sidebar and sticky top header pinned when maximizing the preview canvas.",
+            "Ensure all Export sheet preset labels and codec chips fit cleanly on a single line down to 760px window width.",
+            "Return keyboard firstResponder focus directly to the Export button within 100ms on Escape dismiss."
+          ],
+          edgeCases: [
+            "Narrow 760px window resize while Export sheet is open with long codec badges (ProRes 422 HQ).",
+            "Rapid canvas maximize/restore toggling across both 1440x900 and 1920x1080 displays.",
+            "Keyboard-only navigation opening Export sheet and dismissing via Escape."
+          ],
+          nonGoals: [
+            "Do not redesign the Cmd+K quick command palette layout or ranking.",
+            "Do not modify ProRes encoder defaults or HDR color-space metadata."
+          ],
+          protectedAreas: [
+            "Left media browser sidebar",
+            "Timeline playhead scrub",
+            "Cmd+K quick command palette",
+            "Lossless export bit-exact parity"
+          ],
+          proposedRequirements: [
+            {
+              title: "Tighten top toolbar button channel",
+              criteria: "Toolbar channel height <= 36px hugging 24px buttons with <= 6px vertical padding and 0px empty right void",
+              verify: "Capture live macOS window PNG, measure channel height & right margin in px, and diff against before_toolbar.png",
+              priority: "critical",
+              category: "Layout",
+              touchedFiles: ["Sources/UI/TimelineToolbarView.swift", "Sources/UI/ThemeTokens.swift"]
+            },
+            {
+              title: "Keep media sidebar pinned when maximizing canvas",
+              criteria: "Maximized 1440x900 and 1920x1080 windows retain left sidebar (236px) and sticky header without collapsing",
+              verify: "Toggle Maximize across Timeline & Export views and assert sidebar width >= 220px live",
+              priority: "high",
+              category: "Windowing",
+              touchedFiles: ["Sources/UI/WorkspaceSplitView.swift"]
+            },
+            {
+              title: "Prevent export sheet label truncation at narrow widths",
+              criteria: "Zero horizontal overflow and all preset labels fit cleanly on one line with 0px clipping",
+              verify: "Resize window to 760px width, open Export sheet, and confirm 0px overflow",
+              priority: "high",
+              category: "Responsive",
+              touchedFiles: ["Sources/UI/ExportSheetView.swift"]
+            },
+            {
+              title: "Restore keyboard focus on Esc dismiss of export sheet",
+              criteria: "Escape closes sheet in < 100ms and focus returns directly to Export trigger",
+              verify: "Open Export sheet via keyboard, press Escape, and assert firstResponder returns to Export button",
+              priority: "medium",
+              category: "Accessibility",
+              touchedFiles: ["Sources/UI/ExportSheetView.swift"]
+            }
+          ],
+          compiledAt: demoNow
+        },
+        userNotes: "Approved Option A \u2014 keep the 36px flush-right frosted toolbar and verify narrow 760px layout.",
+        awaitingAgent: false,
+        awaitingMessage: "",
+        startedAt: demoNow,
+        approvedAt: demoNow
+      },
+      demoRootCanon
+    );
     this.confirmWorkflow({
       featureBuilder: true,
       optimizer: true,
@@ -47957,6 +49348,8 @@ var BuilderSuiteManager = class {
         }
       }
       this.saveWorkflowState(defaultWorkflowState(), effScope);
+      this.fbSaveRefinement(defaultFbRefinement(""), effScope, { reset: true });
+      this.optSaveBenchmarkPlan(defaultCustomBenchmark(), effScope, { reset: true });
       this.clearActivity(effScope);
       this.clearAgentNote(effScope);
     } else {
@@ -48069,7 +49462,12 @@ var BuilderSuiteManager = class {
     );
     const handoff2 = {
       touchedFiles: handoffFiles,
-      protectedAreas: featureBuilder.ledger?.baseline?.protectedAreas || [],
+      protectedAreas: Array.from(
+        /* @__PURE__ */ new Set([
+          ...featureBuilder.ledger?.baseline?.protectedAreas || [],
+          ...featureBuilder.refinement?.status === "approved" ? featureBuilder.refinement?.spec?.protectedAreas || [] : []
+        ])
+      ),
       featureContractTitle: featureBuilder.ledger?.title || "",
       featureGatesPassed: featureBuilder.evaluation?.passed || false,
       optimizerWinsCount: (optimizer.wins || []).length,
@@ -48320,7 +49718,7 @@ async function main() {
       inputSchema: {
         screen: external_exports.enum(["setup-project", "setup-tools", "feature-builder", "optimizer", "error-checker", "security-audit"]).optional().describe("Optional top-level screen to focus."),
         subview: external_exports.string().optional().describe(
-          "Optional inner tab/subview within the selected tool (Optimizer: criteria, cloud, targets, roi, tuning, benchmarks, wins; Feature Builder: board, table, gates, verified; Error Checker: overview, checklist, matrix, ledger; Security Audit [Web Apps Only]: setup, findings, surface, posture, plan)."
+          "Optional inner tab/subview within the selected tool (Optimizer: criteria, cloud, targets, roi, tuning, benchmarks, wins; Feature Builder: refine, table, board, gates, verified; Error Checker: overview, checklist, matrix, ledger; Security Audit [Web Apps Only]: setup, findings, surface, posture, plan)."
         ),
         projectPath: external_exports.string().optional().describe("Optional local project folder path attached to the conversation."),
         project: external_exports.string().optional().describe("Alias for projectPath."),
@@ -48508,8 +49906,14 @@ async function main() {
         const attachedRoots = await listAttachedRoots(server);
         const projectScope = resolveEffectiveScope(extra, args.projectPath || "", attachedRoots);
         const wf = manager.confirmWorkflow({ ...args, projectPath: projectScope || args.projectPath });
+        const optCriteriaUnconfirmed = Boolean(wf.tools.optimizer && !manager.optReadCriteria(projectScope).confirmed);
+        const fbNeedsRefine = Boolean(
+          wf.tools.featureBuilder && !manager.fbResolveContract({ projectScope }) && (manager.fbReadRefinement(projectScope).status || "idle") === "idle"
+        );
+        const focusScreen = optCriteriaUnconfirmed ? "optimizer" : wf.order[0];
+        const focusSubview = optCriteriaUnconfirmed ? "criteria" : wf.order[0] === "feature-builder" && fbNeedsRefine ? "refine" : null;
         const payload = boundPayloadForTrajectory(
-          manager.buildUnifiedPayload({ attachedRoots, projectScope, focusScreen: wf.order[0] })
+          manager.buildUnifiedPayload({ attachedRoots, projectScope, focusScreen, focusSubview })
         );
         return {
           content: [{ type: "text", text: summarizeSuite(payload, "Confirmed Builder Suite workflow.") }],
@@ -48766,6 +50170,268 @@ ${res.markdown}`
                 payload,
                 "Reset Builder Suite session to Screen 1 (repository files and saved history untouched)."
               )
+            }
+          ],
+          structuredContent: payload
+        };
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+  server.registerTool(
+    "fb_configure_refinement",
+    {
+      title: "Feature Builder: Configure In-UI Grill Me+ Task Refinement",
+      description: "Starts, skips, finishes early, reopens, updates notes/brief, or overrides an auto-discovered codebase fact for the active project's Phase 0 In-UI Grill Me+ Task Refinement interview.",
+      inputSchema: {
+        action: external_exports.enum(["start", "skip", "finish-early", "reopen", "override-fact", "update-notes"]).describe("Refinement lifecycle action to perform."),
+        mode: external_exports.enum(["quick", "deep"]).optional().describe("Interview depth when starting/reopening: quick (3-5 key decisions) or deep (full design tree)."),
+        taskBrief: external_exports.string().optional().describe("User's initial feature or task brief."),
+        userNotes: external_exports.string().optional().describe("Optional persistent user notes or constraints."),
+        factId: external_exports.string().optional().describe("ID of the codebase fact to override (required for override-fact)."),
+        overrideText: external_exports.string().optional().describe("User correction text for the targeted codebase fact."),
+        resetHistory: external_exports.boolean().optional().describe("Optional flag on start to clear previous interview branches, facts, and Q&A history."),
+        projectPath: external_exports.string().optional().describe("Optional local project folder path or scope.")
+      },
+      _meta: { ui: { visibility: ["app", "model"] } }
+    },
+    async (args, extra) => {
+      try {
+        const attachedRoots = await listAttachedRoots(server);
+        const projectScope = resolveEffectiveScope(extra, args?.projectPath || "", attachedRoots);
+        const refinement = manager.fbConfigureRefinement(args, projectScope);
+        const nextSubview = args.action === "skip" ? "table" : "refine";
+        const payload = boundPayloadForTrajectory(
+          manager.buildUnifiedPayload({
+            attachedRoots,
+            projectScope,
+            focusScreen: "feature-builder",
+            focusSubview: nextSubview
+          })
+        );
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Configured Feature Builder task refinement (${args.action} -> status: ${refinement.status}, mode: ${refinement.mode}).`
+            }
+          ],
+          structuredContent: payload
+        };
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+  server.registerTool(
+    "fb_ask_refinement_question",
+    {
+      title: "Feature Builder: Ask In-UI Grill Me+ Refinement Question",
+      description: "Pushes ONE structured Grill Me+ design-tree question with 2-6 clickable options (with recommended choice), plain-English whyItMatters, live branch progress, and auto-discovered codebaseFacts directly into the Builder Suite Side Pane.",
+      inputSchema: {
+        id: external_exports.string().optional().describe("Optional question ID (defaults to Q-1, Q-2, ...)."),
+        branchId: external_exports.string().optional().describe("Design-tree branch ID this question resolves."),
+        branchTitle: external_exports.string().optional().describe("Plain-English title of the active design branch."),
+        question: external_exports.string().min(1).describe("Single focused question to present in the Side Pane."),
+        whyItMatters: external_exports.string().optional().describe("Plain-English explanation citing real codebase trade-offs for why this decision matters."),
+        multiSelect: external_exports.boolean().optional().describe("Set true to allow selecting multiple options (default false)."),
+        allowCustom: external_exports.boolean().optional().describe("Set false to hide custom freeform answer input (default true)."),
+        mode: external_exports.enum(["quick", "deep"]).optional().describe("Optional interview mode indicator."),
+        options: external_exports.array(
+          external_exports.object({
+            id: external_exports.string().min(1).optional(),
+            label: external_exports.string().min(1),
+            description: external_exports.string().optional(),
+            recommended: external_exports.boolean().optional()
+          })
+        ).min(2).max(6).describe("2-6 clickable choice cards for the user."),
+        branches: external_exports.array(
+          external_exports.object({
+            id: external_exports.string().min(1),
+            title: external_exports.string().min(1),
+            status: external_exports.enum(["pending", "active", "resolved", "skipped"]).optional(),
+            summary: external_exports.string().optional()
+          })
+        ).optional().describe("Updated design-tree branches to render as live progress pills."),
+        codebaseFacts: external_exports.array(
+          external_exports.object({
+            id: external_exports.string().optional(),
+            fact: external_exports.string().min(1),
+            source: external_exports.string().optional()
+          })
+        ).optional().describe("Auto-discovered codebase facts with file:line citations (preserves any user overrides)."),
+        projectPath: external_exports.string().optional().describe("Optional local project folder path or scope.")
+      },
+      _meta: { ui: { visibility: ["model"] } }
+    },
+    async (args, extra) => {
+      try {
+        const attachedRoots = await listAttachedRoots(server);
+        const projectScope = resolveEffectiveScope(extra, args?.projectPath || "", attachedRoots);
+        const refinement = manager.fbAskRefinementQuestion(args, projectScope);
+        const payload = boundPayloadForTrajectory(
+          manager.buildUnifiedPayload({
+            attachedRoots,
+            projectScope,
+            focusScreen: "feature-builder",
+            focusSubview: "refine"
+          })
+        );
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Posted refinement question ${refinement.pendingQuestion?.id || ""} into Builder Suite UI ("${refinement.pendingQuestion?.question || ""}"). Pause and wait for the user's selection in the Side Pane.`
+            }
+          ],
+          structuredContent: payload
+        };
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+  server.registerTool(
+    "fb_answer_refinement",
+    {
+      title: "Feature Builder: Submit Answer to Pending Refinement Question",
+      description: "Records the user's selected option(s) and/or custom answer for the active Grill Me+ refinement question, appends it to history, and sets awaitingAgent=true for the next branch or spec compilation.",
+      inputSchema: {
+        questionId: external_exports.string().optional().describe("ID of the pending question being answered."),
+        selectedOptionIds: external_exports.array(external_exports.string()).optional().describe("Selected option ID(s) from the question card."),
+        selectedOptionId: external_exports.string().optional().describe("Optional single selected option ID alias."),
+        customAnswer: external_exports.string().optional().describe("Optional custom answer, nuance, or constraint typed by the user."),
+        resolveBranch: external_exports.boolean().optional().describe("Set true only when this answer finishes the matching design branch."),
+        projectPath: external_exports.string().optional().describe("Optional local project folder path or scope.")
+      },
+      _meta: { ui: { visibility: ["app", "model"] } }
+    },
+    async (args, extra) => {
+      try {
+        const attachedRoots = await listAttachedRoots(server);
+        const projectScope = resolveEffectiveScope(extra, args?.projectPath || "", attachedRoots);
+        const { answeredEntry } = manager.fbAnswerRefinement(args, projectScope);
+        const payload = boundPayloadForTrajectory(
+          manager.buildUnifiedPayload({
+            attachedRoots,
+            projectScope,
+            focusScreen: "feature-builder",
+            focusSubview: "refine"
+          })
+        );
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Recorded answer for ${answeredEntry.id}: ${answeredEntry.answerSummary}`
+            }
+          ],
+          structuredContent: payload
+        };
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+  server.registerTool(
+    "fb_finalize_refinement",
+    {
+      title: "Feature Builder: Compile Final Refined Task Spec",
+      description: "Compiles all locked Grill Me+ decisions, edge cases, explicit non-goals, protected areas (for Gates G5-G6), and proposed atomic requirements into a reviewable Refined Task Spec ready for 1-click user approval.",
+      inputSchema: {
+        title: external_exports.string().optional().describe("Short task contract title for the Refined Task Spec."),
+        goal: external_exports.string().min(1).describe("Concise plain-English goal statement synthesizing the task."),
+        decisions: external_exports.array(external_exports.string()).optional().describe("Locked architectural, UX, and behavioral decisions."),
+        edgeCases: external_exports.array(external_exports.string()).optional().describe("Edge cases and error-handling rules to cover."),
+        nonGoals: external_exports.array(external_exports.string()).optional().describe("Explicit out-of-scope items (Non-Goals)."),
+        protectedAreas: external_exports.array(external_exports.string()).optional().describe("Existing UI or feature areas that must NOT break (feeds Gates G5-G6)."),
+        proposedRequirements: external_exports.array(
+          external_exports.object({
+            title: external_exports.string().min(1),
+            criteria: external_exports.string().min(1),
+            verify: external_exports.string().min(1),
+            priority: external_exports.enum(["critical", "high", "medium", "low"]).optional(),
+            category: external_exports.string().optional(),
+            touchedFiles: external_exports.array(external_exports.string()).optional()
+          })
+        ).min(1).describe("Atomic proposed requirements that will seed REQ-01..REQ-N upon user approval."),
+        branches: external_exports.array(
+          external_exports.object({
+            id: external_exports.string().min(1),
+            title: external_exports.string().min(1),
+            status: external_exports.enum(["pending", "active", "resolved", "skipped"]).optional(),
+            summary: external_exports.string().optional()
+          })
+        ).optional().describe("Optional final branch summary updates."),
+        codebaseFacts: external_exports.array(
+          external_exports.object({
+            id: external_exports.string().optional(),
+            fact: external_exports.string().min(1),
+            source: external_exports.string().optional()
+          })
+        ).optional().describe("Optional final auto-discovered codebase facts."),
+        projectPath: external_exports.string().optional().describe("Optional local project folder path or scope.")
+      },
+      _meta: { ui: { visibility: ["model"] } }
+    },
+    async (args, extra) => {
+      try {
+        const attachedRoots = await listAttachedRoots(server);
+        const projectScope = resolveEffectiveScope(extra, args?.projectPath || "", attachedRoots);
+        const refinement = manager.fbFinalizeRefinement(args, projectScope);
+        const payload = boundPayloadForTrajectory(
+          manager.buildUnifiedPayload({
+            attachedRoots,
+            projectScope,
+            focusScreen: "feature-builder",
+            focusSubview: "refine"
+          })
+        );
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Compiled Refined Task Spec "${refinement.spec?.title || ""}" with ${refinement.spec?.proposedRequirements?.length || 0} proposed requirement(s). Ready for 1-click user approval in Builder Suite UI.`
+            }
+          ],
+          structuredContent: payload
+        };
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+  server.registerTool(
+    "fb_approve_refinement",
+    {
+      title: "Feature Builder: Approve Refined Spec & Seed Tasks",
+      description: "Approves the compiled Refined Task Spec, initializes or reuses the project's Feature Builder contract, seeds REQ-01..REQ-N without duplicates, auto-clears Gate G3 Alignment so the user is never double-interviewed, and focuses the 2. Tasks PM table.",
+      inputSchema: {
+        userNotes: external_exports.string().optional().describe("Optional final user notes to record on the approved spec and Gate G3 alignment."),
+        createNewContract: external_exports.boolean().optional().describe("Set true to force creating a fresh contract even if one already exists in this project scope."),
+        projectPath: external_exports.string().optional().describe("Optional local project folder path or scope.")
+      },
+      _meta: { ui: { visibility: ["app", "model"] } }
+    },
+    async (args = {}, extra) => {
+      try {
+        const attachedRoots = await listAttachedRoots(server);
+        const projectScope = resolveEffectiveScope(extra, args?.projectPath || "", attachedRoots);
+        const { seededRequirementsCount, contractId } = manager.fbApproveRefinement(args, projectScope);
+        const payload = boundPayloadForTrajectory(
+          manager.buildUnifiedPayload({
+            attachedRoots,
+            projectScope,
+            focusScreen: "feature-builder",
+            focusSubview: "table"
+          })
+        );
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Approved Refined Task Spec, seeded ${seededRequirementsCount} requirement(s) into contract "${contractId}", and auto-cleared Gate G3 Alignment.`
             }
           ],
           structuredContent: payload
@@ -49292,12 +50958,21 @@ ${res.markdown}`
         const projectScope = resolveEffectiveScope(extra, args.projectPath || "", attachedRoots);
         const saved = manager.optSaveCriteria(args, projectScope);
         const cloudState = manager.optReadCloudBaselines(projectScope);
-        const nextSubview = !saved.confirmed ? "criteria" : saved.goals.cost && !cloudState.confirmed ? "cloud" : "targets";
+        const benchState = manager.optReadBenchmarkPlan(projectScope);
+        const wf = manager.readWorkflowState(projectScope);
+        const needsCloud = Boolean(saved.goals.cost && !cloudState.confirmed);
+        const needsBench = Boolean(!needsCloud && !benchState.confirmed);
+        const fbNeedsRefine = Boolean(
+          wf.confirmed && wf.tools.featureBuilder && !manager.fbResolveContract({ projectScope }) && (manager.fbReadRefinement(projectScope).status || "idle") === "idle"
+        );
+        const goToRefine = Boolean(saved.confirmed && !needsCloud && !needsBench && fbNeedsRefine);
+        const nextScreen = goToRefine ? "feature-builder" : "optimizer";
+        const nextSubview = goToRefine ? "refine" : !saved.confirmed ? "criteria" : needsCloud ? "cloud" : needsBench ? "benchmark-setup" : "targets";
         const payload = boundPayloadForTrajectory(
           manager.buildUnifiedPayload({
             attachedRoots,
             projectScope,
-            focusScreen: "optimizer",
+            focusScreen: nextScreen,
             focusSubview: nextSubview
           })
         );
@@ -49407,12 +51082,19 @@ ${res.markdown}`
         const attachedRoots = await listAttachedRoots(server);
         const projectScope = resolveEffectiveScope(extra, args.projectPath || "", attachedRoots);
         const saved = manager.optSaveCloudBaselines(args, projectScope);
+        const benchState = manager.optReadBenchmarkPlan(projectScope);
+        const wf = manager.readWorkflowState(projectScope);
+        const needsBench = Boolean(saved.confirmed && !benchState.confirmed);
+        const fbNeedsRefine = Boolean(
+          wf.confirmed && wf.tools.featureBuilder && !manager.fbResolveContract({ projectScope }) && (manager.fbReadRefinement(projectScope).status || "idle") === "idle"
+        );
+        const goToRefine = Boolean(saved.confirmed && !needsBench && fbNeedsRefine);
         const payload = boundPayloadForTrajectory(
           manager.buildUnifiedPayload({
             attachedRoots,
             projectScope,
-            focusScreen: "optimizer",
-            focusSubview: saved.confirmed ? "targets" : "cloud"
+            focusScreen: goToRefine ? "feature-builder" : "optimizer",
+            focusSubview: goToRefine ? "refine" : needsBench ? "benchmark-setup" : saved.confirmed ? "targets" : "cloud"
           })
         );
         const activeCount = (saved.providers || []).filter((p2) => !p2.skipped).length;
@@ -49466,6 +51148,162 @@ ${res.markdown}`
             ...payload,
             cloudCollection: collected.collection
           }
+        };
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+  server.registerTool(
+    "opt_detect_benchmarks",
+    {
+      title: "Optimizer: Detect Existing Benchmarks in Project",
+      description: "Strictly read-only scan of the active project root for existing benchmark scripts, npm/Cargo/pytest-benchmark/asv suites, and benchmark directories before deciding whether to build a custom benchmark harness.",
+      inputSchema: {
+        projectPath: external_exports.string().optional()
+      },
+      _meta: { ui: { visibility: ["model", "app"] } }
+    },
+    async (args = {}, extra) => {
+      try {
+        const attachedRoots = await listAttachedRoots(server);
+        const projectScope = resolveEffectiveScope(extra, args.projectPath || "", attachedRoots);
+        const bench = manager.optDetectBenchmarks(projectScope);
+        const payload = boundPayloadForTrajectory(
+          manager.buildUnifiedPayload({
+            attachedRoots,
+            projectScope,
+            focusScreen: "optimizer",
+            focusSubview: "benchmark-setup"
+          })
+        );
+        const count = (bench.detectedBenchmarks || []).length;
+        return {
+          content: [
+            {
+              type: "text",
+              text: count > 0 ? `Detected ${count} existing benchmark(s) in the project.` : "No existing benchmark suite detected \u2014 recommended to build a custom hash-locked benchmark harness."
+            }
+          ],
+          structuredContent: payload
+        };
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+  server.registerTool(
+    "opt_save_benchmark_plan",
+    {
+      title: "Optimizer: Save Benchmark Choice & Custom Benchmark Spec",
+      description: "Persists whether Optimizer uses existing benchmarks, builds a custom hash-locked benchmark harness, or both \u2014 plus custom workflow, metric, unit, direction, workload, save location, calibration stats, and lifecycle status.",
+      inputSchema: {
+        projectPath: external_exports.string().optional(),
+        mode: external_exports.enum(["existing", "build-custom", "both"]).optional(),
+        selectedExisting: external_exports.array(external_exports.string()).optional(),
+        customName: external_exports.string().optional(),
+        customWorkflow: external_exports.string().optional(),
+        customMetric: external_exports.string().optional(),
+        customUnit: external_exports.string().optional(),
+        customDirection: external_exports.enum(["minimize", "maximize"]).optional(),
+        customWorkload: external_exports.string().optional(),
+        proposedCommand: external_exports.string().optional(),
+        proposedFiles: external_exports.array(external_exports.string()).optional(),
+        saveLocation: external_exports.enum(["repo-benchmarks", "campaign-only"]).optional(),
+        status: external_exports.enum(["idle", "draft", "designing", "ready-for-approval", "locked"]).optional(),
+        calibration: external_exports.object({
+          count: external_exports.number().optional(),
+          runs: external_exports.array(external_exports.number()).optional(),
+          mean: external_exports.number().nullable().optional(),
+          median: external_exports.number().nullable().optional(),
+          stdev: external_exports.number().nullable().optional(),
+          cvPct: external_exports.number().nullable().optional(),
+          maxCvPct: external_exports.number().optional(),
+          stable: external_exports.boolean().optional()
+        }).optional(),
+        lockedFiles: external_exports.record(external_exports.string(), external_exports.string()).optional(),
+        userNotes: external_exports.string().optional(),
+        confirmed: external_exports.boolean().optional()
+      },
+      _meta: { ui: { visibility: ["model", "app"] } }
+    },
+    async (args = {}, extra) => {
+      try {
+        const attachedRoots = await listAttachedRoots(server);
+        const projectScope = resolveEffectiveScope(extra, args.projectPath || "", attachedRoots);
+        const saved = manager.optSaveBenchmarkPlan(args, projectScope);
+        const wf = manager.readWorkflowState(projectScope);
+        const stayOnBenchSetup = !saved.confirmed || (saved.mode === "build-custom" || saved.mode === "both") && saved.status !== "locked";
+        const fbNeedsRefine = Boolean(
+          wf.confirmed && wf.tools.featureBuilder && !manager.fbResolveContract({ projectScope }) && (manager.fbReadRefinement(projectScope).status || "idle") === "idle"
+        );
+        const goToRefine = Boolean(!stayOnBenchSetup && fbNeedsRefine);
+        const nextScreen = goToRefine ? "feature-builder" : "optimizer";
+        const nextSubview = goToRefine ? "refine" : stayOnBenchSetup ? "benchmark-setup" : "targets";
+        const payload = boundPayloadForTrajectory(
+          manager.buildUnifiedPayload({
+            attachedRoots,
+            projectScope,
+            focusScreen: nextScreen,
+            focusSubview: nextSubview
+          })
+        );
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Saved benchmark plan (mode=${saved.mode}, status=${saved.status}, saveLocation=${saved.saveLocation}).`
+            }
+          ],
+          structuredContent: payload
+        };
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+  server.registerTool(
+    "opt_approve_custom_benchmark",
+    {
+      title: "Optimizer: Approve & SHA-256 Hash-Lock Custom Benchmark",
+      description: "Approves and SHA-256 hash-locks the newly calibrated custom benchmark harness as read-only before Stage 2/3 optimization, or requests a revision with user notes.",
+      inputSchema: {
+        projectPath: external_exports.string().optional(),
+        action: external_exports.enum(["approve", "revise"]).optional(),
+        userNotes: external_exports.string().optional()
+      },
+      _meta: { ui: { visibility: ["model", "app"] } }
+    },
+    async (args = {}, extra) => {
+      try {
+        const attachedRoots = await listAttachedRoots(server);
+        const projectScope = resolveEffectiveScope(extra, args.projectPath || "", attachedRoots);
+        const saved = manager.optApproveCustomBenchmark(args, projectScope);
+        const wf = manager.readWorkflowState(projectScope);
+        const fbNeedsRefine = Boolean(
+          wf.confirmed && wf.tools.featureBuilder && !manager.fbResolveContract({ projectScope }) && (manager.fbReadRefinement(projectScope).status || "idle") === "idle"
+        );
+        const approved = saved.status === "locked";
+        const goToRefine = Boolean(approved && fbNeedsRefine);
+        const nextScreen = goToRefine ? "feature-builder" : "optimizer";
+        const nextSubview = goToRefine ? "refine" : approved ? "targets" : "benchmark-setup";
+        const payload = boundPayloadForTrajectory(
+          manager.buildUnifiedPayload({
+            attachedRoots,
+            projectScope,
+            focusScreen: nextScreen,
+            focusSubview: nextSubview
+          })
+        );
+        const lockedCount = Object.keys(saved.lockedFiles || {}).length;
+        return {
+          content: [
+            {
+              type: "text",
+              text: approved ? `Approved & SHA-256 hash-locked custom benchmark "${saved.customName || "Custom Benchmark"}" (${lockedCount} file(s) locked read-only).` : `Requested revision on custom benchmark (${saved.userNotes || "see user notes"}).`
+            }
+          ],
+          structuredContent: payload
         };
       } catch (err) {
         return errorResult(err);

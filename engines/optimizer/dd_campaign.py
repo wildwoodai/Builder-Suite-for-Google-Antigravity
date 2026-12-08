@@ -360,6 +360,7 @@ def campaign_paths(campaign_dir: Path) -> Dict[str, Path]:
         "goals": campaign_dir / "goals.json",
         "optimization_criteria": campaign_dir / "optimization_criteria.json",
         "cloud_baselines": campaign_dir / "cloud_baselines.json",
+        "custom_benchmark": campaign_dir / "custom_benchmark.json",
     }
 
 
@@ -2454,6 +2455,327 @@ def _scaffold_living_memory(paths: Dict[str, Path], contract: Dict[str, Any]) ->
 # CLI subcommands
 # ---------------------------------------------------------------------------
 
+VALID_BENCHMARK_MODES = ("existing", "build-custom", "both")
+VALID_BENCHMARK_SAVE_LOCATIONS = ("repo-benchmarks", "campaign-only")
+VALID_BENCHMARK_STATUSES = ("idle", "draft", "designing", "ready-for-approval", "locked")
+
+
+def _sha256_file_bytes(file_path: Path) -> str:
+    h = hashlib.sha256()
+    with file_path.open("rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _normalize_rel_path(raw: str) -> str:
+    norm = str(raw or "").strip().replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return norm.lstrip("/")
+
+
+def _resolve_contained_path(root: Path, rel_path: str) -> Optional[Path]:
+    """Resolve rel_path strictly inside root (rejecting traversal or symlink escape)."""
+    norm = _normalize_rel_path(rel_path)
+    if not norm or ".." in Path(norm).parts:
+        return None
+    root_res = root.resolve()
+    cand = (root_res / norm).resolve()
+    try:
+        cand.relative_to(root_res)
+    except ValueError:
+        return None
+    return cand
+
+
+def _verify_locked_benchmark_integrity(
+    custom_bench: Optional[Dict[str, Any]],
+    diff_modified_files: Sequence[str],
+    worktree: Optional[Path] = None,
+) -> Tuple[bool, List[str]]:
+    """Enforce read-only SHA-256 hash-lock over approved custom benchmark scripts & fixtures."""
+    errors: List[str] = []
+    if not isinstance(custom_bench, dict):
+        return True, errors
+    if custom_bench.get("status") != "locked":
+        return True, errors
+    locked_files = custom_bench.get("locked_files")
+    if not isinstance(locked_files, dict) or not locked_files:
+        return True, errors
+
+    locked_norm = {_normalize_rel_path(k): str(v) for k, v in locked_files.items() if _normalize_rel_path(k)}
+    for mod in diff_modified_files:
+        mod_norm = _normalize_rel_path(mod)
+        if mod_norm in locked_norm:
+            errors.append(
+                f"CUSTOM_BENCHMARK_TAMPERING: Candidate diff modifies hash-locked custom benchmark file '{mod_norm}'."
+            )
+
+    if worktree is not None and worktree.is_dir():
+        for rel, expected_hash in sorted(locked_norm.items()):
+            target = _resolve_contained_path(worktree, rel)
+            if target is None or not target.is_file():
+                errors.append(
+                    f"CUSTOM_BENCHMARK_HASH_MISMATCH: Hash-locked custom benchmark file '{rel}' is missing or escaped worktree."
+                )
+                continue
+            actual_hash = _sha256_file_bytes(target)
+            if actual_hash != expected_hash:
+                errors.append(
+                    f"CUSTOM_BENCHMARK_HASH_MISMATCH: Hash-locked custom benchmark file '{rel}' changed on disk "
+                    f"(expected {expected_hash[:12]}..., got {actual_hash[:12]}...)."
+                )
+
+    return (len(errors) == 0), errors
+
+
+def _parse_list_arg(raw: Any) -> List[str]:
+    if raw is None or raw == "":
+        return []
+    if isinstance(raw, list):
+        return [str(x).strip() for x in raw if str(x).strip()]
+    text = str(raw).strip()
+    if not text:
+        return []
+    if text.startswith("@") or text.startswith("["):
+        loaded = _load_json_arg(text)
+        if not isinstance(loaded, list):
+            raise ValueError("Expected a JSON array.")
+        return [str(x).strip() for x in loaded if str(x).strip()]
+    return [part.strip() for part in text.split(",") if part.strip()]
+
+
+def cmd_record_benchmark_plan(args: argparse.Namespace) -> int:
+    cdir = Path(args.campaign_dir).resolve()
+    paths = campaign_paths(cdir)
+    paths["root"].mkdir(parents=True, exist_ok=True)
+    ensure_git_info_exclude(cdir)
+
+    prev = load_json(paths["custom_benchmark"], default={}) or {}
+    errors: List[str] = []
+
+    mode = str(getattr(args, "mode", "") or prev.get("mode") or "existing").strip().lower()
+    if mode not in VALID_BENCHMARK_MODES:
+        errors.append(f"Invalid --mode {mode!r}; expected one of {VALID_BENCHMARK_MODES}.")
+
+    save_loc = str(getattr(args, "save_location", "") or prev.get("save_location") or "repo-benchmarks").strip().lower()
+    if save_loc not in VALID_BENCHMARK_SAVE_LOCATIONS:
+        errors.append(f"Invalid --save-location {save_loc!r}; expected one of {VALID_BENCHMARK_SAVE_LOCATIONS}.")
+
+    direction = str(getattr(args, "custom_direction", "") or prev.get("custom_direction") or "minimize").strip().lower()
+    if direction not in ("minimize", "maximize"):
+        errors.append(f"Invalid --custom-direction {direction!r}; expected 'minimize' or 'maximize'.")
+
+    status = str(getattr(args, "status", "") or prev.get("status") or "draft").strip().lower()
+    if status not in VALID_BENCHMARK_STATUSES:
+        errors.append(f"Invalid --status {status!r}; expected one of {VALID_BENCHMARK_STATUSES}.")
+
+    detected = prev.get("detected_benchmarks", [])
+    if getattr(args, "detected_benchmarks", ""):
+        try:
+            raw_det = _load_json_arg(args.detected_benchmarks)
+            if not isinstance(raw_det, list):
+                errors.append("--detected-benchmarks must be a JSON array.")
+            else:
+                detected = raw_det
+        except Exception as exc:
+            errors.append(f"Invalid JSON for --detected-benchmarks: {exc}")
+
+    try:
+        selected_existing = (
+            _parse_list_arg(args.selected_existing)
+            if getattr(args, "selected_existing", "")
+            else list(prev.get("selected_existing", []))
+        )
+    except Exception as exc:
+        errors.append(f"Invalid --selected-existing: {exc}")
+        selected_existing = []
+
+    try:
+        custom_files = (
+            [_normalize_rel_path(p) for p in _parse_list_arg(args.custom_files)]
+            if getattr(args, "custom_files", "")
+            else list(prev.get("custom_files", []))
+        )
+    except Exception as exc:
+        errors.append(f"Invalid --custom-files: {exc}")
+        custom_files = []
+
+    if errors:
+        print(json.dumps({"valid": False, "errors": errors}, indent=2), file=sys.stderr)
+        return 2
+
+    now = utc_now()
+    record: Dict[str, Any] = {
+        **prev,
+        "mode": mode,
+        "detected_benchmarks": detected,
+        "selected_existing": selected_existing,
+        "custom_name": str(getattr(args, "custom_name", "") or prev.get("custom_name") or "").strip(),
+        "custom_workflow": str(getattr(args, "custom_workflow", "") or prev.get("custom_workflow") or "").strip(),
+        "custom_metric": str(getattr(args, "custom_metric", "") or prev.get("custom_metric") or "").strip(),
+        "custom_unit": str(getattr(args, "custom_unit", "") or prev.get("custom_unit") or "").strip(),
+        "custom_direction": direction,
+        "custom_workload": str(getattr(args, "custom_workload", "") or prev.get("custom_workload") or "").strip(),
+        "custom_command": str(getattr(args, "custom_command", "") or prev.get("custom_command") or "").strip(),
+        "custom_files": [p for p in custom_files if p],
+        "save_location": save_loc,
+        "status": status,
+        "confirmed": bool(getattr(args, "confirmed", False) or prev.get("confirmed", False)),
+        "updated_at": now,
+    }
+    if record["confirmed"] and not record.get("confirmed_at"):
+        record["confirmed_at"] = now
+
+    save_json(paths["custom_benchmark"], record)
+    print(json.dumps(record, indent=2))
+    return 0
+
+
+def cmd_lock_benchmark(args: argparse.Namespace) -> int:
+    cdir = Path(args.campaign_dir).resolve()
+    paths = campaign_paths(cdir)
+    paths["root"].mkdir(parents=True, exist_ok=True)
+    ensure_git_info_exclude(cdir)
+
+    repo_root = Path(args.repo_root).resolve()
+    if not repo_root.is_dir():
+        print(json.dumps({"valid": False, "errors": [f"--repo-root is not an existing directory: {repo_root}"]}, indent=2), file=sys.stderr)
+        return 2
+
+    command = str(args.command or "").strip()
+    if not command:
+        print(json.dumps({"valid": False, "errors": ["--command must be a non-empty repeatable benchmark command."]}, indent=2), file=sys.stderr)
+        return 2
+
+    try:
+        raw_files = _parse_list_arg(args.files)
+    except Exception as exc:
+        print(json.dumps({"valid": False, "errors": [f"Invalid --files: {exc}"]}, indent=2), file=sys.stderr)
+        return 2
+    if not raw_files:
+        print(json.dumps({"valid": False, "errors": ["--files must include at least one benchmark script or fixture path to hash-lock."]}, indent=2), file=sys.stderr)
+        return 2
+
+    try:
+        raw_runs = _load_json_arg(args.calibration_runs)
+    except Exception as exc:
+        print(json.dumps({"valid": False, "errors": [f"Invalid JSON for --calibration-runs: {exc}"]}, indent=2), file=sys.stderr)
+        return 2
+
+    if not isinstance(raw_runs, list) or len(raw_runs) < 4:
+        print(
+            json.dumps(
+                {
+                    "valid": False,
+                    "errors": [
+                        "Calibration requires >= 4 untouched benchmark runs (--calibration-runs '[...]') to verify measurement stability before locking."
+                    ],
+                },
+                indent=2,
+            ),
+            file=sys.stderr,
+        )
+        return 2
+
+    runs: List[float] = []
+    for r in raw_runs:
+        try:
+            v = float(r)
+        except Exception:
+            print(json.dumps({"valid": False, "errors": [f"Non-numeric calibration run value: {r!r}"]}, indent=2), file=sys.stderr)
+            return 2
+        if not math.isfinite(v):
+            print(json.dumps({"valid": False, "errors": [f"Non-finite calibration run value: {r!r}"]}, indent=2), file=sys.stderr)
+            return 2
+        runs.append(v)
+
+    mean_v = statistics.mean(runs)
+    med_v = statistics.median(runs)
+    stdev_v = statistics.stdev(runs) if len(runs) >= 2 else 0.0
+    cv_pct = (abs(stdev_v / mean_v) * 100.0) if abs(mean_v) > 1e-12 else 0.0
+    max_cv = float(getattr(args, "max_cv_pct", 15.0))
+    stable = cv_pct <= max_cv
+
+    if not stable and not bool(getattr(args, "allow_noisy", False)):
+        print(
+            json.dumps(
+                {
+                    "valid": False,
+                    "errors": [
+                        f"Calibration variance too high: CV={cv_pct:.2f}% exceeds --max-cv-pct={max_cv:.2f}%. "
+                        "Add warmup iterations, increase sample count, or pin workload determinism before locking (or pass --allow-noisy with user approval)."
+                    ],
+                    "calibration": {
+                        "count": len(runs),
+                        "runs": runs,
+                        "mean": round(mean_v, 6),
+                        "median": round(med_v, 6),
+                        "stdev": round(stdev_v, 6),
+                        "cv_pct": round(cv_pct, 3),
+                        "max_cv_pct": max_cv,
+                        "stable": False,
+                    },
+                },
+                indent=2,
+            ),
+            file=sys.stderr,
+        )
+        return 2
+
+    locked_files: Dict[str, str] = {}
+    file_errors: List[str] = []
+    for raw_f in raw_files:
+        rel = _normalize_rel_path(raw_f)
+        resolved = _resolve_contained_path(repo_root, rel)
+        if resolved is None:
+            file_errors.append(f"Benchmark file '{raw_f}' escapes --repo-root or contains invalid traversal.")
+            continue
+        if not resolved.is_file():
+            file_errors.append(f"Benchmark file '{rel}' does not exist under {repo_root}.")
+            continue
+        locked_files[rel] = _sha256_file_bytes(resolved)
+
+    if file_errors:
+        print(json.dumps({"valid": False, "errors": file_errors}, indent=2), file=sys.stderr)
+        return 2
+
+    prev = load_json(paths["custom_benchmark"], default={}) or {}
+    now = utc_now()
+    record: Dict[str, Any] = {
+        **prev,
+        "mode": prev.get("mode") if prev.get("mode") in VALID_BENCHMARK_MODES else "build-custom",
+        "custom_name": str(getattr(args, "name", "") or prev.get("custom_name") or "Custom Benchmark Harness").strip(),
+        "custom_metric": str(getattr(args, "metric", "") or prev.get("custom_metric") or "").strip(),
+        "custom_unit": str(getattr(args, "unit", "") or prev.get("custom_unit") or "").strip(),
+        "custom_direction": str(getattr(args, "direction", "") or prev.get("custom_direction") or "minimize").strip().lower(),
+        "custom_workload": str(getattr(args, "workload", "") or prev.get("custom_workload") or "").strip(),
+        "custom_command": command,
+        "custom_files": sorted(locked_files.keys()),
+        "save_location": str(getattr(args, "save_location", "") or prev.get("save_location") or "repo-benchmarks").strip().lower(),
+        "repo_root": str(repo_root),
+        "status": "locked",
+        "confirmed": True,
+        "locked_at": now,
+        "updated_at": now,
+        "locked_files": locked_files,
+        "calibration": {
+            "count": len(runs),
+            "runs": runs,
+            "mean": round(mean_v, 6),
+            "median": round(med_v, 6),
+            "stdev": round(stdev_v, 6),
+            "cv_pct": round(cv_pct, 3),
+            "max_cv_pct": max_cv,
+            "stable": stable,
+        },
+    }
+    save_json(paths["custom_benchmark"], record)
+    print(json.dumps(record, indent=2))
+    return 0
+
+
 def cmd_record_criteria(args: argparse.Namespace) -> int:
     cdir = Path(args.campaign_dir).resolve()
     paths = campaign_paths(cdir)
@@ -2708,6 +3030,31 @@ def cmd_init(args: argparse.Namespace) -> int:
     paths["baseline_artifacts"].mkdir(parents=True, exist_ok=True)
     paths["snapshots"].mkdir(parents=True, exist_ok=True)
     paths["trajectories"].mkdir(parents=True, exist_ok=True)
+
+    # Anti-gaming guard: reject any --allowlist pattern matching hash-locked custom benchmark files
+    custom_bench = load_json(paths["custom_benchmark"])
+    if isinstance(custom_bench, dict) and custom_bench.get("status") == "locked":
+        locked_files = custom_bench.get("locked_files") or {}
+        overlaps = [
+            rel for rel in sorted(locked_files.keys())
+            if match_allowlist(rel, args.allowlist)
+        ]
+        if overlaps:
+            print(
+                json.dumps(
+                    {
+                        "valid": False,
+                        "errors": [
+                            "ANTI_GAMING_ALLOWLIST_OVERLAP: --allowlist grants write access to hash-locked custom benchmark file(s): "
+                            + ", ".join(overlaps)
+                            + ". Remove benchmark script/fixture paths from --allowlist so workers cannot modify the measurement harness."
+                        ],
+                    },
+                    indent=2,
+                ),
+                file=sys.stderr,
+            )
+            return 2
 
     caps = {
         "max_hours": args.max_hours,
@@ -3291,12 +3638,20 @@ def cmd_cleanroom_audit(args: argparse.Namespace) -> int:
         integrity_mode=args.integrity_mode or contract.get("integrity_mode", "development"),
         allow_quality_degradation=bool(contract.get("allow_quality_degradation", False)),
     )
-    overall_pass = chain_ok and diff_audit["passed"]
+    custom_bench = load_json(paths["custom_benchmark"])
+    bench_ok, bench_errors = _verify_locked_benchmark_integrity(
+        custom_bench,
+        diff_audit.get("modified_files", []),
+        worktree=Path(args.worktree).resolve() if args.worktree else None,
+    )
+    overall_pass = chain_ok and diff_audit["passed"] and bench_ok
     report = {
         "overall_verdict": "PASS" if overall_pass else "REJECT",
         "ledger_chain_valid": chain_ok,
         "ledger_entries": len(ledger),
         "ledger_errors": chain_errors,
+        "custom_benchmark_integrity_valid": bench_ok,
+        "custom_benchmark_errors": bench_errors,
         "diff_audit": diff_audit,
     }
     print(json.dumps(report, indent=2))
@@ -3458,6 +3813,7 @@ def cmd_status(args: argparse.Namespace) -> int:
         "plateau_detected": alloc["plateau_detected"],
         "target_arms": alloc["arms"],
         "recommendations": alloc["recommendations"],
+        "custom_benchmark": load_json(paths["custom_benchmark"]),
     }
     print(json.dumps(out, indent=2))
     return 0
@@ -3498,6 +3854,48 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional JSON object (or @file.json) mapping target_id -> chosen tradeoff option id.",
     )
     sp.set_defaults(func=cmd_record_criteria)
+
+    # record-benchmark-plan (Phase 00-Bench existing vs custom benchmark setup)
+    sp = sub.add_parser(
+        "record-benchmark-plan",
+        help="Persist Phase 00-Bench benchmark choice (existing | build-custom | both) and custom benchmark harness specification",
+    )
+    sp.add_argument("--campaign-dir", required=True)
+    sp.add_argument("--mode", choices=list(VALID_BENCHMARK_MODES), default="existing")
+    sp.add_argument("--detected-benchmarks", default="", help="JSON array (or @file) of detected existing benchmarks")
+    sp.add_argument("--selected-existing", default="", help="CSV or JSON array of selected existing benchmark commands/paths")
+    sp.add_argument("--custom-name", default="")
+    sp.add_argument("--custom-workflow", default="", help="Plain-English description of what the custom benchmark measures")
+    sp.add_argument("--custom-metric", default="")
+    sp.add_argument("--custom-unit", default="")
+    sp.add_argument("--custom-direction", choices=["minimize", "maximize"], default="minimize")
+    sp.add_argument("--custom-workload", default="")
+    sp.add_argument("--custom-command", default="")
+    sp.add_argument("--custom-files", default="", help="CSV or JSON array of custom benchmark script & fixture relative paths")
+    sp.add_argument("--save-location", choices=list(VALID_BENCHMARK_SAVE_LOCATIONS), default="repo-benchmarks")
+    sp.add_argument("--status", choices=list(VALID_BENCHMARK_STATUSES), default="draft")
+    sp.add_argument("--confirmed", action="store_true")
+    sp.set_defaults(func=cmd_record_benchmark_plan)
+
+    # lock-benchmark (Calibrate >=4x untouched repeats & SHA-256 hash-lock custom benchmark files read-only)
+    sp = sub.add_parser(
+        "lock-benchmark",
+        help="Verify >=4x calibration stability and SHA-256 hash-lock custom benchmark harness files read-only before Stage 3",
+    )
+    sp.add_argument("--campaign-dir", required=True)
+    sp.add_argument("--repo-root", required=True)
+    sp.add_argument("--command", required=True, help="Exact repeatable command executing the custom benchmark")
+    sp.add_argument("--files", required=True, help="CSV or JSON array of repo-relative custom benchmark script/fixture files to SHA-256 lock")
+    sp.add_argument("--calibration-runs", required=True, help="JSON array (or @file) of >=4 untouched benchmark run scalar values")
+    sp.add_argument("--max-cv-pct", type=float, default=15.0, help="Maximum allowed coefficient of variation %% (default: 15.0)")
+    sp.add_argument("--allow-noisy", action="store_true", help="Explicitly allow locking even if CV%% exceeds --max-cv-pct")
+    sp.add_argument("--name", default="")
+    sp.add_argument("--metric", default="")
+    sp.add_argument("--unit", default="")
+    sp.add_argument("--direction", choices=["minimize", "maximize"], default="minimize")
+    sp.add_argument("--workload", default="")
+    sp.add_argument("--save-location", choices=list(VALID_BENCHMARK_SAVE_LOCATIONS), default="repo-benchmarks")
+    sp.set_defaults(func=cmd_lock_benchmark)
 
     # record-research (MANDATORY Phase 00A full codebase survey + Phase 00B deep external research)
     sp = sub.add_parser(
@@ -3803,7 +4201,7 @@ def build_parser() -> argparse.ArgumentParser:
         "target",
         nargs="?",
         default="all",
-        choices=["all", "record-criteria", "record-research", "record-discovery", "set-goals", "record-baseline", "document-win"],
+        choices=["all", "record-criteria", "record-benchmark-plan", "lock-benchmark", "record-research", "record-discovery", "set-goals", "record-baseline", "document-win"],
         help="Subcommand whose JSON flag schemas to print (default: all)",
     )
     sp.set_defaults(func=cmd_schema)
@@ -3836,6 +4234,31 @@ CLI_JSON_SCHEMAS: Dict[str, Any] = {
         },
         "--tradeoff-priority": "pareto-choose | performance | efficiency | cost",
         "--per-target-tradeoffs": {"api_batching": "cost_first"},
+    },
+    "record-benchmark-plan": {
+        "cli_example": (
+            'dd_campaign.py record-benchmark-plan --campaign-dir <DIR> --mode build-custom '
+            '--custom-name "Order Search p95 Harness" --custom-workflow "Filter & sort 100k order rows" '
+            '--custom-metric "p95 latency" --custom-unit "ms" --custom-direction minimize '
+            '--save-location repo-benchmarks --status designing --confirmed'
+        ),
+        "--mode": "existing | build-custom | both",
+        "--save-location": "repo-benchmarks | campaign-only",
+        "--status": "idle | draft | designing | ready-for-approval | locked",
+    },
+    "lock-benchmark": {
+        "cli_example": (
+            'dd_campaign.py lock-benchmark --campaign-dir <DIR> --repo-root <REPO> '
+            '--command "node benchmarks/order-search.bench.mjs" '
+            '--files "benchmarks/order-search.bench.mjs,benchmarks/fixtures/orders-100k.json" '
+            '--calibration-runs "[142.3, 141.8, 143.1, 142.0]" --metric "p95 latency" --unit "ms" --direction minimize'
+        ),
+        "anti_gaming_guarantees": [
+            "Requires >= 4 untouched calibration runs and verifies CV% <= max-cv-pct (default 15%)",
+            "Computes SHA-256 digests of every listed script & fixture file strictly inside --repo-root",
+            "dd_campaign.py init rejects any --allowlist overlap with locked benchmark files",
+            "dd_campaign.py cleanroom-audit rejects diffs or worktree modifications touching locked benchmark files",
+        ],
     },
     "record-research": {
         "--codebase-survey": {

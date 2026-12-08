@@ -19,11 +19,12 @@ Treat every user request as a **scored acceptance benchmark** across **any platf
 
 ## Native MCP Tools (`builder-suite_suite`)
 
-- **Open / refresh Side Pane:** `open_builder_suite({ screen: "feature-builder", subview?: "board"|"table"|"gates"|"verified", focusId?: "REQ-01" })`
+- **Open / refresh Side Pane:** `open_builder_suite({ screen: "feature-builder", subview?: "refine"|"table"|"board"|"gates"|"verified", focusId?: "REQ-01" })`
+- **Phase 0 (In-UI Grill Me+ Refinement · `1. Refine`):** `fb_configure_refinement`, `fb_ask_refinement_question`, `fb_answer_refinement`, `fb_finalize_refinement`, `fb_approve_refinement`
 - **Phase 1 (Init & Baseline G1):** `fb_init_contract`, `fb_record_baseline`
-- **Phase 2 (Atomic Contract G3):** `fb_add_requirement` *(include `touchedFiles` so downstream Optimizer & Error Checker know exact scope!)*
-- **Phase 3 (Alignment Gate G2):** `fb_set_alignment`
-- **Phase 4 (Live Transitions & Thread Notes):** `fb_update_requirement`, `fb_add_note`
+- **Phase 2 (Atomic Contract G3 · `2. Tasks`):** `fb_add_requirement` *(include `touchedFiles` so downstream Optimizer & Error Checker know exact scope!)*
+- **Phase 3 (Alignment Gate G2/G3):** `fb_set_alignment`
+- **Phase 4 (Live PM Task List & Thread Notes):** `fb_update_requirement`, `fb_add_note`
 - **Phase 5 (Runtime Verification Loop G4):** `fb_record_check`
 - **Phase 6 (Regression Audits G5–G6 & Hard Gate):** `fb_record_regression`, `fb_evaluate_gate`
 
@@ -31,27 +32,39 @@ Treat every user request as a **scored acceptance benchmark** across **any platf
 
 ---
 
-## Mandatory 6-Phase Workflow
+## Mandatory Workflow (Phase 0 Refinement + 6-Gate Execution)
 
+0. **Phase 0 · Optional In-UI Grill Me+ Task Refinement (`1. Refine`):**
+   - Right after Setup (and Optimizer `1. Goals` / `2. Cloud` when Optimizer is also enabled), Builder Suite lands on **`1. Refine`** (`subview: "refine"`) so the user can choose either **Yes — Ask Me Refinement Questions** (`quick` 3–5 questions or `deep` full design tree) or **No — Skip Questions & Start Building** (`fb_configure_refinement`).
+   - If the user opts into Grill Me+ (`refinement.status === "interviewing"`), read [references/GRILL-ME-REFINEMENT.md](./references/GRILL-ME-REFINEMENT.md) before pushing Question #1:
+     - Call `bs_get_context_map` and inspect the relevant files first; attach concrete `file:line` discoveries in `codebaseFacts` so you never ask redundant questions the repo already answers.
+     - Push **one focused question at a time** directly into the Side Pane via `fb_ask_refinement_question` (with dependency-ordered `branches`, codebase-grounded `whyItMatters`, 2–4 clickable `options` with `recommended: true` on the best choice, and `allowCustom: true`), refresh `open_builder_suite({ screen: "feature-builder", subview: "refine" })`, and pause cleanly with a 1-line chat note. **Never dump walls of questions into chat.**
+     - Honor `mode` (`quick` vs `deep`), user fact overrides (`override-fact`), and immediate early stop (`finish-early` → stop asking and compile immediately).
+     - Compile the **Refined Task Spec** (`title`, `goal`, `decisions`, `edgeCases`, `nonGoals`, `protectedAreas`, `proposedRequirements`) via `fb_finalize_refinement` and refresh `open_builder_suite({ screen: "feature-builder", subview: "refine" })`.
+     - When the user clicks **Approve Spec & Start Building →** (`fb_approve_refinement`), Builder Suite automatically initializes the contract, seeds `REQ-01..REQ-N`, auto-approves Alignment Gate G2/G3, and opens **`2. Tasks`** (`subview: "table"`).
+   - If the user clicks **Skip & Start Building →** (`refinement.status === "skipped"`), proceed directly to Phase 1 Baseline & Phase 2 Contract on `2. Tasks`.
 1. **Phase 1 · Pre-Change Baseline (G1 — BEFORE Any Edits):**
-   - Call `fb_init_contract({ title, target })`.
+   - Call `fb_init_contract({ title, target })` *(skip if Phase 0 `fb_approve_refinement` already initialized the active contract)*.
    - Run and inspect the current live software:
-     - **GUI / Web / Desktop / Mobile apps:** Capture real **BEFORE screenshots** of every affected view/state and document current UI geometry, working functionality, and `protectedAreas`.
+     - **GUI / Web / Desktop / Mobile apps:** Capture real **BEFORE screenshots** of every affected view/state and document current UI geometry, working functionality, and `protectedAreas` *(carrying forward every item in `refinement.spec.protectedAreas` if approved)*.
      - **Backend / API / CLI / Libraries:** Capture real **BEFORE command outputs, HTTP responses, exit codes, schemas, or existing test pass counts** (`screenshots` may be `[]`) and document unchanged endpoints/commands in `protectedAreas`.
    - Persist via `fb_record_baseline`.
 2. **Phase 2 · Atomic Benchmark Contract (G3):**
-   - Break every clause of the user's request into atomic `REQ-01..REQ-N` items using `fb_add_requirement` (quote, measurable criteria, live verify method, priority, category, `beforeScreenshots` when GUI, `touchedFiles`).
-   - Call `open_builder_suite({ screen: "feature-builder", subview: "board" })`.
+   - Break every clause of the user's request into atomic `REQ-01..REQ-N` items using `fb_add_requirement` (quote, measurable criteria, live verify method, priority, category, `beforeScreenshots` when GUI, `touchedFiles`). *(If Phase 0 `fb_approve_refinement` already seeded `REQ-01..REQ-N`, inspect them and only add or refine requirements if baseline inspection surfaced extra clauses or `beforeScreenshots`.)*
+   - Call `open_builder_suite({ screen: "feature-builder", subview: "table" })` so every task is visible in the **`2. Tasks`** PM to-do list.
    - See [references/CONTRACT-TEMPLATE.md](./references/CONTRACT-TEMPLATE.md).
-3. **Phase 3 · Clarification, UI/API Options & Feature-Impact Alignment Gate (G2):**
-   - Check ambiguity, unrequested visual or public-API design decisions (present 2–3 concrete options if needed), and impacts on existing features.
-   - Record with `fb_set_alignment({ status: "pending-user" | "approved" | "clear", ... })` and refresh `open_builder_suite`.
-   - Fast-path to `clear` if 100% unambiguous with zero unrequested visual/API/feature changes.
-4. **Phase 4 · Implementation With Live Side Pane Updates:**
-   - Advance each requirement through `IN_PROGRESS` / `IN_REVIEW` with `fb_update_requirement`, keeping `touchedFiles` up to date for downstream Builder Suite handoff.
+3. **Phase 3 · Clarification, UI/API Options & Feature-Impact Alignment Gate (G2/G3):**
+   - **Auto-Cleared Fast-Path:** If **`refinement.status === "approved"`**, Alignment Gate G2/G3 is **already satisfied** by the user-approved Refined Task Spec (`fb_approve_refinement` auto-recorded `alignment.status = "approved"`). **Skip redundant alignment questions** and proceed straight to Phase 4!
+   - Otherwise (when Phase 0 was skipped), check ambiguity, unrequested visual or public-API design decisions (present 2–3 concrete options if needed), and impacts on existing features; record with `fb_set_alignment({ status: "pending-user" | "approved" | "clear", ... })` and refresh `open_builder_suite` (fast-path to `clear` if 100% unambiguous with zero unrequested visual/API/feature changes).
+4. **Phase 4 · Implementation With Live `2. Tasks` PM To-Do List Updates:**
+   - Keep **`2. Tasks`** (`subview: "table"`) live-updated as a real-time PM task list so the user can see exact execution status at a glance:
+     - **`PENDING`** *(unchecked box)* — upcoming task not yet started.
+     - **`IN_PROGRESS`** *(spinning status indicator)* — **always call `fb_update_requirement({ id, status: "IN_PROGRESS", touchedFiles })` BEFORE editing code for a requirement** (and refresh `open_builder_suite({ screen: "feature-builder", subview: "table" })`) so the Side Pane displays the live spinning indicator on the active task!
+     - **`IN_REVIEW`** *(spinning status indicator)* — move to `IN_REVIEW` once code changes are ready for live runtime verification, keeping `touchedFiles` accurate for downstream Builder Suite handoff.
+     - **`PASS`** *(green checkmark)* — **never** set `PASS` via `fb_update_requirement`; transition each task to `PASS` strictly via **`fb_record_check`** once live-verified in Phase 5 so the UI displays the verified green checkmark!
 5. **Phase 5 · Looping PM Runtime Verification (G4):**
    - Read [references/PM-VERIFICATION-PLAYBOOK.md](./references/PM-VERIFICATION-PLAYBOOK.md).
-   - Rebuild/restart the real app, server, or CLI; exercise every `REQ-XX` interactively (or end-to-end with realistic inputs); capture fresh **AFTER screenshots** (for UI) or raw runtime output/JSON evidence (for Backend/CLI), compare BEFORE vs AFTER, and log via `fb_record_check`.
+   - Rebuild/restart the real app, server, or CLI; exercise every `REQ-XX` interactively (or end-to-end with realistic inputs); capture fresh **AFTER screenshots** (for UI) or raw runtime output/JSON evidence (for Backend/CLI), compare BEFORE vs AFTER, and log via `fb_record_check` (refreshing `open_builder_suite({ screen: "feature-builder", subview: "table" })` so each verified requirement turns to a **green checkmark** live!).
    - If ANY item is `FAIL` or `PARTIAL`, diagnose root cause, fix, rebuild, re-capture, and re-verify until 100% of `REQ-XX` pass.
 6. **Phase 6 · UI / Output-Contract Drift (G5), Feature Regression (G6), Layer 2 Security Pre-Check & Hard Gate Sign-Off:**
    - Record `fb_record_regression` checks for both `ui-drift` (visual/layout drift for GUI/Web apps, or unintended CLI/JSON/API output-format drift for Backend/CLI projects) and `feature` across all baseline protected areas.

@@ -21,7 +21,105 @@ export type OrchestrationMode = "swarm-teamwork" | "swarm" | "teamwork" | "singl
 export type ChromeMode = "frost" | "navy";
 export type RefractMode = "low" | "off";
 
-export type FbView = "board" | "table" | "gates" | "verified";
+export type FbView = "refine" | "table" | "board" | "gates" | "verified";
+export type FbRefinementStatus = "idle" | "interviewing" | "spec-ready" | "approved" | "skipped";
+export type FbRefinementMode = "quick" | "deep";
+export type FbRefinementBranchStatus = "pending" | "active" | "resolved" | "skipped";
+
+export interface FbRefinementBranch {
+  id: string;
+  title: string;
+  status: FbRefinementBranchStatus;
+  summary?: string;
+}
+
+export interface FbCodebaseFact {
+  id: string;
+  fact: string;
+  source?: string;
+  overriddenByUser?: string;
+}
+
+export interface FbRefinementOption {
+  id: string;
+  label: string;
+  description?: string;
+  recommended?: boolean;
+}
+
+export interface FbRefinementQuestion {
+  id: string;
+  branchId?: string;
+  branchTitle?: string;
+  question: string;
+  whyItMatters?: string;
+  multiSelect?: boolean;
+  options: FbRefinementOption[];
+  allowCustom?: boolean;
+  askedAt?: string | null;
+}
+
+export interface FbRefinementHistoryEntry {
+  id: string;
+  branchId?: string;
+  branchTitle?: string;
+  question: string;
+  whyItMatters?: string;
+  selectedOptionIds: string[];
+  selectedLabels: string[];
+  customAnswer?: string;
+  answerSummary: string;
+  answeredAt?: string | null;
+}
+
+export interface FbRefinementProposedRequirement {
+  title: string;
+  criteria: string;
+  verify: string;
+  priority: "critical" | "high" | "medium" | "low" | string;
+  category?: string;
+  touchedFiles?: string[];
+}
+
+export interface FbRefinementSpec {
+  title: string;
+  goal: string;
+  decisions: string[];
+  edgeCases: string[];
+  nonGoals: string[];
+  protectedAreas: string[];
+  proposedRequirements: FbRefinementProposedRequirement[];
+  compiledAt?: string | null;
+}
+
+export interface FbRefinementState {
+  status: FbRefinementStatus;
+  mode: FbRefinementMode;
+  taskBrief: string;
+  branches: FbRefinementBranch[];
+  codebaseFacts: FbCodebaseFact[];
+  pendingQuestion: FbRefinementQuestion | null;
+  history: FbRefinementHistoryEntry[];
+  spec: FbRefinementSpec | null;
+  userNotes: string;
+  awaitingAgent: boolean;
+  awaitingMessage: string;
+  startedAt: string | null;
+  updatedAt: string | null;
+  approvedAt: string | null;
+}
+
+export interface FeatureBuilderState {
+  hasContract: boolean;
+  activeContractId?: string | null;
+  contracts?: any[];
+  ledger?: any;
+  evaluation?: any;
+  markdown?: string;
+  touchedFiles?: string[];
+  refinement?: FbRefinementState;
+  [key: string]: any;
+}
 export type OptCriterion = "performance" | "efficiency" | "cost";
 export type TradeoffPriority = "pareto-choose" | "performance" | "efficiency" | "cost";
 export type CloudBaselineMode = "live-cloud" | "estimates-only";
@@ -32,7 +130,10 @@ export type CloudAuthStatus =
   | "api-key-present"
   | "dashboard-only";
 export type CriteriaImpactLevel = "improves" | "neutral" | "tradeoff";
-export type OptView = "criteria" | "cloud" | "targets" | "roi" | "tuning" | "benchmarks" | "wins";
+export type OptView = "criteria" | "cloud" | "benchmark-setup" | "targets" | "roi" | "tuning" | "benchmarks" | "wins";
+export type BenchmarkSetupMode = "existing" | "build-custom" | "both";
+export type BenchmarkSaveLocation = "repo-benchmarks" | "campaign-only";
+export type CustomBenchmarkStatus = "idle" | "draft" | "designing" | "ready-for-approval" | "locked";
 export type EcView = "overview" | "checklist" | "matrix" | "ledger";
 export type SecView = "setup" | "findings" | "surface" | "posture" | "plan";
 export type SecScopeMode = "repo-only" | "repo-and-url" | "url-only";
@@ -221,6 +322,59 @@ export interface CloudAccountsState {
   updatedAt: string | null;
 }
 
+export interface DetectedBenchmarkItem {
+  id: string;
+  label: string;
+  kind: string;
+  path: string;
+  command: string;
+  framework: string;
+}
+
+export interface CustomBenchmarkCalibration {
+  count: number;
+  runs: number[];
+  mean: number | null;
+  median: number | null;
+  stdev: number | null;
+  cvPct: number | null;
+  maxCvPct: number;
+  stable: boolean;
+}
+
+export interface CustomBenchmarkState {
+  checkedAt: string | null;
+  detectedBenchmarks: DetectedBenchmarkItem[];
+  mode: BenchmarkSetupMode;
+  selectedExisting: string[];
+  customName: string;
+  customWorkflow: string;
+  customMetric: string;
+  customUnit: string;
+  customDirection: "minimize" | "maximize";
+  customWorkload: string;
+  proposedCommand: string;
+  proposedFiles: string[];
+  saveLocation: BenchmarkSaveLocation;
+  status: CustomBenchmarkStatus;
+  confirmed: boolean;
+  confirmedAt: string | null;
+  lockedAt: string | null;
+  calibration: CustomBenchmarkCalibration | null;
+  lockedFiles: Record<string, string>;
+  userNotes: string;
+  updatedAt: string | null;
+}
+
+export interface OptimizerState {
+  has_campaign?: boolean;
+  criteria?: OptimizationCriteriaState;
+  cloudBaselines?: CloudAccountsState;
+  customBenchmark?: CustomBenchmarkState;
+  supportedCloudProviders?: SupportedCloudProvider[];
+  [key: string]: any;
+}
+
 export interface PlatformInfo {
   id: PlatformId;
   label: string;
@@ -345,8 +499,8 @@ export interface SuitePayload {
   focusSubview: string | null;
   focusId: string | null;
   reset?: boolean;
-  featureBuilder: any;
-  optimizer: any;
+  featureBuilder: FeatureBuilderState;
+  optimizer: OptimizerState;
   errorChecker: any;
   securityAudit?: SecurityAuditState;
 }

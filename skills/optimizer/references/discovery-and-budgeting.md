@@ -2,6 +2,7 @@
 
 Before writing a single optimization edit — and **BEFORE running discovery or presenting any candidate optimization list to the user** — Builder Suite **2. Optimizer** follows a **Goals-First, Research-Backed, Benchmark-First Flow** inside the native **Builder Suite MCP App (`open_builder_suite`)**:
 0. **Phase 00-Pre (Optimization Goals, Trade-Offs & Cloud Usage Baselines — BEFORE Discovery):** Confirm the user's criteria (`performance`, `efficiency`, `cost`) and tie-breaker (`tradeoffPriority`) on **`1. Goals`** (`subview: "criteria"`, saved via `opt_save_criteria`). When **`Lower Costs`** is selected, advance to **`2. Cloud`** (`subview: "cloud"`, powered by `opt_detect_cloud_providers` / `opt_save_cloud_baselines`) to inspect signed-in cloud providers and pull real read-only usage baselines (`baselineMode: "live-cloud"`) or explicitly agree to modeled code/pricing estimates (`baselineMode: "estimates-only"`).
+0b. **Phase 00-Bench (Existing Benchmark Detection & Custom Hash-Locked Benchmark Harness — `Benchmark` tab / `subview: "benchmark-setup"`):** Right after `1. Goals` (and `2. Cloud` when Cost is checked), call `opt_detect_benchmarks` to scan read-only for existing benchmark suites. The user picks **`Use Existing Benchmark(s)`**, **`Build a Custom Benchmark Harness`**, or **`Both`** (`opt_save_benchmark_plan`, mirrored via `dd_campaign.py record-benchmark-plan`). When building a custom harness, Optimizer designs a deterministic benchmark + fixture, calibrates across `>= 4` untouched runs (`CV% <= 15%`), pushes the calibration stats for 1-click **`Approve & SHA-256 Hash-Lock Benchmark →`** (`opt_approve_custom_benchmark`), and mirrors the read-only lock via `dd_campaign.py lock-benchmark` so `init` and `cleanroom-audit` mechanically block worker tampering.
 1. **Stage 1 (Phase 00A → 00B → 00C — Deep Codebase Study, Mandatory Deep External Research & Scope Selection):**
    - **Phase 00A (Exhaustive Codebase Study):** Study the entire scoped codebase, runtime configs, dependencies, build/compiler flags, memory/GPU/I/O hot paths, and external SDK/API clients across all 3 lenses (`codebase`, `internal-resource`, `external-provider`), tailored to the confirmed `optimization_criteria`.
    - **Phase 00B (Mandatory Very Deep External Research):** After finishing the codebase study, run deep multi-source external research (`search_web`, official platform/runtime/compiler docs, papers, engineering benchmarks, release notes, and provider caching/pricing docs — using parallel read-only `research` subagents with `Model: "inherit"` on large stacks) specifically tailored to the bottlenecks and versions discovered in Phase 00A. Persist the complete survey & cited findings via **`dd_campaign.py record-research`**.
@@ -127,6 +128,40 @@ When **`Lower Costs`** is selected and `baselineMode === "live-cloud"`:
 
 ---
 
+## 1.6. Phase 00-Bench — Existing Benchmark Detection & Custom Hash-Locked Benchmark Harness
+
+Immediately after **`1. Goals`** (and **`2. Cloud`** when `Lower Costs` is checked), ensure the campaign has a repeatable, tamper-proof benchmark foundation on the **`Benchmark`** tab (`open_builder_suite({ screen: "optimizer", subview: "benchmark-setup" })`):
+
+1. **Read-Only Benchmark Detection (`opt_detect_benchmarks`):**
+   - Call `opt_detect_benchmarks({ projectPath? })` to scan the project root read-only for existing benchmark harnesses (`package.json` bench scripts, `benchmarks/`/`benches/`, `Cargo.toml` `[[bench]]`, `pytest-benchmark`/`asv`, `BenchmarkDotNet`, `XCTMetric`, Go `Benchmark*`, etc.).
+2. **User Mode & Storage Choice (`opt_save_benchmark_plan` + `dd_campaign.py record-benchmark-plan`):**
+   - Let the user choose **`existing`** (*Use Existing Benchmark(s)*), **`build-custom`** (*Build a Custom Benchmark Harness*), or **`both`** (*combine existing + new custom harness*).
+   - For `build-custom` / `both`, capture any optional user specification (`customName`, `customWorkflow`, `customMetric`, `customUnit`, `customDirection`, `customWorkload`) and storage location:
+     - **`repo-benchmarks`:** Save the harness permanently under `benchmarks/` in the repository so the team can re-run it after the campaign.
+     - **`campaign-only`:** Keep the harness isolated inside `$CAMPAIGN_DIR` for this optimization run only.
+3. **Design, Calibrate (`>= 4×`, `CV% <= 15%`), Approve & SHA-256 Hash-Lock:**
+   - When `status === "designing"`, build a deterministic, realistic benchmark script (+ pinned/synthetic fixture when needed) tailored to the user's confirmed goals & platform.
+   - Run **`>= 4` untouched baseline repeats** and compute mean, median, stdev, and `CV%`. Verify **`CV% <= 15%`** (if noisy, tighten warmups/iterations or isolate I/O before proposing).
+   - Call `opt_save_benchmark_plan({ status: "ready-for-approval", proposedCommand, proposedFiles, calibration, ... })` and **pause cleanly** for the user's 1-click **`Approve & SHA-256 Hash-Lock Benchmark →`** (`opt_approve_custom_benchmark({ action: "approve" })`) — or revise if they click revise with `userNotes`.
+   - Mirror the lock via **`dd_campaign.py lock-benchmark`** once `$CAMPAIGN_DIR` exists (always BEFORE `dd_campaign.py init` / Stage 2 / Stage 3):
+     ```bash
+     OPT_CLI="$HOME/.gemini/config/plugins/builder-suite/engines/optimizer/dd_campaign.py"
+     python3 "$OPT_CLI" lock-benchmark \
+       --campaign-dir "$CAMPAIGN_DIR" --repo-root "<REPO>" \
+       --command "<exact repeatable command>" \
+       --files "<csv of repo-relative script & fixture paths>" \
+       --calibration-runs "[r1,r2,r3,r4]" --max-cv-pct 15.0 \
+       --name "<name>" --metric "<metric>" --unit "<unit>" \
+       --direction <minimize|maximize> --workload "<workload>" \
+       --save-location <repo-benchmarks|campaign-only>
+     ```
+4. **Mechanical Anti-Gaming Protections (Enforced by `dd_campaign.py`):**
+   - `lock-benchmark` rejects `< 4` finite calibration runs, rejects `CV% > max-cv-pct` (default `15.0%`), rejects path traversal or symlinks escaping `--repo-root`, and writes `custom_benchmark.json` (`status: "locked"`) with per-file SHA-256 digests.
+   - `dd_campaign.py init` mechanically blocks (`exit 2`, `ANTI_GAMING_ALLOWLIST_OVERLAP`) if `--allowlist` overlaps any locked custom benchmark file.
+   - `dd_campaign.py cleanroom-audit` mechanically blocks (`exit 2`, `CUSTOM_BENCHMARK_TAMPERING` / `CUSTOM_BENCHMARK_HASH_MISMATCH`) if any candidate `.patch` or on-disk worktree modifies or tampers with locked benchmark files.
+
+---
+
 ## 2. Phase 00A — Exhaustive Codebase Study Across 3 Optimization Lenses
 
 Before running any research query or listing a single target, study the **entire scoped repository** (every subsystem, entry point, hot loop, dependency manifest, build/compiler configuration, profiler/benchmark fixture, and external SDK/API client) across **three lenses**:
@@ -169,6 +204,7 @@ Before running any research query or listing a single target, study the **entire
 
 ### Hard Benchmarkability & Research-Provenance Filter (Phase 00C)
 - **NEVER list anything that cannot be objectively benchmarked** with a repeatable, automated scalar (or multi-objective geometric mean) command.
+- **NEVER silently drop a worthwhile high-impact target simply because no pre-existing benchmark suite exists in the repo!** Whenever a real bottleneck lacks an existing benchmark, Optimizer offers to **build, calibrate (`>= 4×`, `CV% <= 15%`), and SHA-256 hash-lock a custom benchmark harness in Phase 00-Bench** (`opt_save_benchmark_plan` / `opt_approve_custom_benchmark` + `dd_campaign.py lock-benchmark`) so the target is measured repeatably and protected from tampering.
 - **NEVER list an item without linking it to Phase 00B research:** Every item passed to `record-discovery` MUST include `researched_mechanisms` (≥ 1 concrete lossless technique discovered in Phase 00B) and `research_refs` (≥ 1 valid finding ID from `research_dossier.json`).
 - Skip vague hygiene items ("cleaner code", "better readability", "general refactoring") unless they directly move a measurable benchmark.
 - Every listed item MUST include a **brief, plain-English explanation of what will be benchmarked** (exact metric, unit, direction, workload/fixture, and how it is measured):
@@ -258,6 +294,7 @@ open_builder_suite({
 - **Multi-Screen Goals-First Workflow, Deep Research Dossier & Two-Way Thread Messaging:**
   - **1. Goals (`subview: "criteria"`):** Clean, dedicated outset screen where the user picks 1, 2, or all 3 optimization criteria (**Improve Performance**, **Improve Efficiency**, **Lower Costs**), sees the honest multi-goal trade-off warning when criteria conflict, chooses `tradeoffPriority` (`pareto-choose`, `performance`, `efficiency`, `cost`), and adds optional guardrails (`opt_save_criteria`).
   - **2. Cloud (`subview: "cloud"` — shown when `Lower Costs` is checked):** Dedicated cloud provider screen showing auto-detected services, live CLI/plugin sign-in status (`opt_detect_cloud_providers`), guided official sign-in actions, monthly spend/usage notes, and `live-cloud` vs. `estimates-only` baseline selection (`opt_save_cloud_baselines`).
+  - **Benchmark (`subview: "benchmark-setup"`):** Dedicated existing-benchmark detection & custom benchmark harness screen (`opt_detect_benchmarks`, `opt_save_benchmark_plan`, `opt_approve_custom_benchmark`). Lets the user choose `Use Existing Benchmark(s)`, `Build a Custom Benchmark Harness`, or `Both` (`repo-benchmarks` vs. `campaign-only`), displays `>= 4×` calibration stability (`CV% <= 15%`), and provides 1-click **`Approve & SHA-256 Hash-Lock Benchmark →`** before discovery/baselines (and before Feature Builder `1. Refine` when Feature Builder is also enabled).
   - **Targets (`subview: "targets"`):** Displays the active Goals & Cloud strip + **Phase 00A/00B Deep Codebase Survey & Research Dossier** (files scanned, subsystems mapped, dependencies audited, expandable researched techniques with cited URLs, and rejected ideas) right above the selectable benchmarkable targets — including `criteria_impacts` pills and interactive **Choose Your Trade-Off** (`Option A` vs. `Option B`) pickers on conflicting targets. Zero budget slider clutter; user checks which targets to benchmark and clicks **`Run Baselines & Forecast ROI →`**, saving `benchmark_scope.json` (with `perTargetTradeoffs`) and messaging the active thread directly!
   - **ROI & Goals (`subview: "roi"`):** Streams live **`Running Untouched 4× Clean-Room Baselines…`** progress, then renders the **Measured Baselines & Expected Lossless ROI Table** (with `criteria_impacts` & `tradeoff_note`) + Modest vs. Ambitious Goal cards + optional Assembly-Level Optimization Explainer (compiled native executables only — never web JS/TS — OFF by default).
   - **Budget Tuning (`subview: "budget"`):** Optional fine-tuning of per-target `0.25h` Time Budgets, `1–8` Neon Worker counts, Hard Caps (`Max Wall-Clock Hours`, `Max Weekly Ultra Quota %`), and lossless quality policy.

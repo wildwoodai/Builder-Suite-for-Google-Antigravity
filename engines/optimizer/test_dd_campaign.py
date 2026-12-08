@@ -1152,6 +1152,131 @@ class TestEndToEndCLIAndRepairLoop(unittest.TestCase):
             self.assertEqual(state["optimization_criteria"]["notes"], "Prefer cost savings on tie.")
             self.assertEqual(state["cloud_baselines"], cloud_doc)
 
+    def test_custom_benchmark_plan_calibration_lock_and_anti_gaming(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            (repo / "src").mkdir()
+            (repo / "benchmarks").mkdir()
+            (repo / "src" / "search.js").write_text("export function search(xs) { return xs.slice().sort(); }\n", encoding="utf-8")
+            bench_file = repo / "benchmarks" / "search.bench.mjs"
+            bench_file.write_text("console.log('142.1');\n", encoding="utf-8")
+            cdir = Path(tmp) / "campaign"
+
+            # 1. record-benchmark-plan saves mode, custom workflow, and save location
+            plan_res = self._run_cli(
+                "record-benchmark-plan", "--campaign-dir", str(cdir),
+                "--mode", "build-custom",
+                "--custom-name", "Order Search p95 Harness",
+                "--custom-workflow", "Filter and sort 100k order rows",
+                "--custom-metric", "p95 latency",
+                "--custom-unit", "ms",
+                "--custom-direction", "minimize",
+                "--save-location", "repo-benchmarks",
+                "--status", "designing",
+                "--confirmed",
+            )
+            self.assertEqual(plan_res.returncode, 0, plan_res.stderr)
+            plan = json.loads(plan_res.stdout)
+            self.assertEqual(plan["mode"], "build-custom")
+            self.assertEqual(plan["status"], "designing")
+            self.assertTrue(plan["confirmed"])
+
+            # 2. lock-benchmark rejects < 4 calibration runs
+            too_few = self._run_cli(
+                "lock-benchmark", "--campaign-dir", str(cdir),
+                "--repo-root", str(repo),
+                "--command", "node benchmarks/search.bench.mjs",
+                "--files", "benchmarks/search.bench.mjs",
+                "--calibration-runs", "[142.1, 141.9, 142.3]",
+            )
+            self.assertEqual(too_few.returncode, 2)
+            self.assertIn(">= 4", too_few.stderr)
+
+            # 3. lock-benchmark rejects excessively noisy runs (CV > 15%)
+            noisy = self._run_cli(
+                "lock-benchmark", "--campaign-dir", str(cdir),
+                "--repo-root", str(repo),
+                "--command", "node benchmarks/search.bench.mjs",
+                "--files", "benchmarks/search.bench.mjs",
+                "--calibration-runs", "[100.0, 210.0, 95.0, 230.0]",
+            )
+            self.assertEqual(noisy.returncode, 2)
+            self.assertIn("variance too high", noisy.stderr)
+
+            # 4. lock-benchmark rejects path traversal outside repo-root
+            escape = self._run_cli(
+                "lock-benchmark", "--campaign-dir", str(cdir),
+                "--repo-root", str(repo),
+                "--command", "node benchmarks/search.bench.mjs",
+                "--files", "../outside.js",
+                "--calibration-runs", "[142.1, 141.8, 142.4, 142.0]",
+            )
+            self.assertEqual(escape.returncode, 2)
+
+            # 5. Valid lock-benchmark computes SHA-256 digest & stable CV%
+            locked_res = self._run_cli(
+                "lock-benchmark", "--campaign-dir", str(cdir),
+                "--repo-root", str(repo),
+                "--command", "node benchmarks/search.bench.mjs",
+                "--files", "benchmarks/search.bench.mjs",
+                "--calibration-runs", "[142.1, 141.8, 142.4, 142.0]",
+                "--metric", "p95 latency",
+                "--unit", "ms",
+                "--direction", "minimize",
+            )
+            self.assertEqual(locked_res.returncode, 0, locked_res.stderr)
+            locked = json.loads(locked_res.stdout)
+            self.assertEqual(locked["status"], "locked")
+            self.assertTrue(locked["calibration"]["stable"])
+            self.assertEqual(locked["calibration"]["count"], 4)
+            self.assertIn("benchmarks/search.bench.mjs", locked["locked_files"])
+
+            # 6. init mechanically rejects allowlist overlap with hash-locked benchmark files
+            bad_init = self._run_cli(
+                "init", "--campaign-dir", str(cdir),
+                "--project-name", "Demo", "--platform", "web", "--repo-root", str(repo),
+                "--metric-name", "p95_ms", "--direction", "minimize",
+                "--true-eval-cmd", "node benchmarks/search.bench.mjs",
+                "--allowlist", "src/", "benchmarks/",
+            )
+            self.assertEqual(bad_init.returncode, 2)
+            self.assertIn("ANTI_GAMING_ALLOWLIST_OVERLAP", bad_init.stderr)
+
+            # 7. init succeeds when allowlist covers ONLY src/
+            ok_init = self._run_cli(
+                "init", "--campaign-dir", str(cdir),
+                "--project-name", "Demo", "--platform", "web", "--repo-root", str(repo),
+                "--metric-name", "p95_ms", "--direction", "minimize",
+                "--true-eval-cmd", "node benchmarks/search.bench.mjs",
+                "--allowlist", "src/",
+            )
+            self.assertEqual(ok_init.returncode, 0, ok_init.stderr)
+
+            # 8. cleanroom-audit PASSES on clean allowlisted diff + intact locked benchmark on disk
+            clean_diff = Path(tmp) / "clean.patch"
+            clean_diff.write_text("--- a/src/search.js\n+++ b/src/search.js\n@@ -1 +1 @@\n+export function search(xs) { return xs; }\n", encoding="utf-8")
+            ca_ok = self._run_cli("cleanroom-audit", "--campaign-dir", str(cdir), "--diff-file", str(clean_diff), "--worktree", str(repo))
+            self.assertEqual(ca_ok.returncode, 0, ca_ok.stderr)
+            self.assertTrue(json.loads(ca_ok.stdout)["custom_benchmark_integrity_valid"])
+
+            # 9. cleanroom-audit REJECTS diff modifying locked benchmark file
+            tamper_diff = Path(tmp) / "tamper.patch"
+            tamper_diff.write_text("--- a/benchmarks/search.bench.mjs\n+++ b/benchmarks/search.bench.mjs\n@@ -1 +1 @@\n+console.log('1.0');\n", encoding="utf-8")
+            ca_diff_bad = self._run_cli("cleanroom-audit", "--campaign-dir", str(cdir), "--diff-file", str(tamper_diff))
+            self.assertEqual(ca_diff_bad.returncode, 2)
+            rep_diff = json.loads(ca_diff_bad.stdout)
+            self.assertFalse(rep_diff["custom_benchmark_integrity_valid"])
+            self.assertTrue(any("CUSTOM_BENCHMARK_TAMPERING" in e for e in rep_diff["custom_benchmark_errors"]))
+
+            # 10. cleanroom-audit REJECTS silent on-disk tampering of locked benchmark in worktree
+            bench_file.write_text("console.log('0.1');\n", encoding="utf-8")
+            ca_disk_bad = self._run_cli("cleanroom-audit", "--campaign-dir", str(cdir), "--diff-file", str(clean_diff), "--worktree", str(repo))
+            self.assertEqual(ca_disk_bad.returncode, 2)
+            rep_disk = json.loads(ca_disk_bad.stdout)
+            self.assertFalse(rep_disk["custom_benchmark_integrity_valid"])
+            self.assertTrue(any("CUSTOM_BENCHMARK_HASH_MISMATCH" in e for e in rep_disk["custom_benchmark_errors"]))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

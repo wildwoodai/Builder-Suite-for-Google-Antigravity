@@ -1,6 +1,11 @@
 import type {
+  BenchmarkSaveLocation,
+  BenchmarkSetupMode,
   CloudAuthStatus,
   CloudBaselineMode,
+  CustomBenchmarkState,
+  CustomBenchmarkStatus,
+  DetectedBenchmarkItem,
   OptView,
   SuitePayload,
   SupportedCloudProvider,
@@ -78,6 +83,82 @@ export interface OptUiState {
   cloudCollecting: boolean;
   cloudCheckedAt: string | null;
   freshAssessmentPending: boolean;
+  benchMode: BenchmarkSetupMode;
+  benchSelectedExisting: string[];
+  benchCustomName: string;
+  benchCustomWorkflow: string;
+  benchCustomMetric: string;
+  benchCustomUnit: string;
+  benchCustomDirection: "minimize" | "maximize";
+  benchCustomWorkload: string;
+  benchSaveLocation: BenchmarkSaveLocation;
+  benchRevisionNotes: string;
+  benchDetecting: boolean;
+  benchDirty: boolean;
+  benchHydratedScope: string;
+  benchEditMode: boolean;
+}
+
+export function defaultOptUiState(): OptUiState {
+  return {
+    view: "criteria",
+    selectedTargetIds: new Set<string>(),
+    selectedGoal: "ambitious",
+    customGoalValue: "",
+    targetHours: {},
+    targetFleet: {},
+    assemblyEnabled: false,
+    maxHoursCap: "",
+    maxUltraPctCap: "",
+    steeringDraft: "",
+    initializedFromCampaign: "",
+    initializedGoalsForCampaign: "",
+    initializedScopeKey: "",
+    openResearchIds: new Set<string>(),
+    researchAccordionTouched: false,
+    rejectedOpen: false,
+    scopeDirtyForRerun: false,
+    criteriaDraft: {
+      performance: true,
+      efficiency: false,
+      cost: false,
+      tradeoffPriority: "pareto-choose",
+      notes: "",
+    },
+    criteriaDirty: false,
+    perTargetTradeoffs: {},
+    cloudProvidersDraft: [],
+    cloudBaselineMode: "live-cloud",
+    cloudCustomBudgetUsd: "",
+    cloudBillingNotes: "",
+    cloudDirty: false,
+    cloudDetecting: false,
+    cloudCollecting: false,
+    cloudCheckedAt: null,
+    freshAssessmentPending: false,
+    benchMode: "build-custom",
+    benchSelectedExisting: [],
+    benchCustomName: "",
+    benchCustomWorkflow: "",
+    benchCustomMetric: "",
+    benchCustomUnit: "",
+    benchCustomDirection: "minimize",
+    benchCustomWorkload: "",
+    benchSaveLocation: "repo-benchmarks",
+    benchRevisionNotes: "",
+    benchDetecting: false,
+    benchDirty: false,
+    benchHydratedScope: "",
+    benchEditMode: false,
+  };
+}
+
+export function isBenchmarkSetupComplete(cb?: CustomBenchmarkState | null): boolean {
+  if (!cb?.confirmed) return false;
+  if (cb.mode === "build-custom" || cb.mode === "both") {
+    return cb.status === "locked";
+  }
+  return true;
 }
 
 export const FALLBACK_SUPPORTED_CLOUD_PROVIDERS: SupportedCloudProvider[] = [
@@ -243,6 +324,15 @@ function renderActiveGoalsStrip(opt: any, ui: OptUiState): string {
   const activeProviders = providers.filter((p: any) => !p.skipped);
   const signedInCount = activeProviders.filter((p: any) => p.authStatus === "signed-in").length;
   const baselineMode = ui.cloudDirty ? ui.cloudBaselineMode : opt?.cloudBaselines?.baselineMode || ui.cloudBaselineMode;
+  const cb: CustomBenchmarkState | undefined = opt?.customBenchmark;
+  const benchBtnLabel =
+    cb?.status === "locked"
+      ? "🔒 Benchmark Locked ✓"
+      : cb?.status === "ready-for-approval"
+        ? "⚖ Review Benchmark"
+        : cb?.status === "designing"
+          ? "⏳ Calibrating…"
+          : "⚙ Benchmark";
 
   return `
     <div class="mf-goals-strip" id="opt-active-goals-strip">
@@ -268,12 +358,23 @@ function renderActiveGoalsStrip(opt: any, ui: OptUiState): string {
               </button>`
             : ""
         }
+        <button type="button" class="mf-btn mf-btn-frosted mf-btn-compact" data-opt-view="benchmark-setup">
+          ${benchBtnLabel}
+        </button>
         <button type="button" class="mf-btn mf-btn-frosted mf-btn-compact" data-opt-view="criteria">
           Edit Goals
         </button>
       </div>
     </div>
   `;
+}
+
+function isFbRefinementPendingAfterGoals(payload: SuitePayload): boolean {
+  return Boolean(
+    payload.workflow?.tools?.featureBuilder &&
+      !payload.featureBuilder?.hasContract &&
+      (payload.featureBuilder?.refinement?.status || "idle") === "idle"
+  );
 }
 
 function renderOptimizerCriteriaScreen(
@@ -287,16 +388,27 @@ function renderOptimizerCriteriaScreen(
   const hasPerfAndCost = d.performance && d.cost;
   const hasAllThree = d.performance && d.efficiency && d.cost;
   const showTradeoffs = selectedCount >= 2;
+  const fbRefineNext = isFbRefinementPendingAfterGoals(payload);
+  const benchNeedsSetup = !isBenchmarkSetupComplete(opt?.customBenchmark);
 
   const nextCloudBtn = guardedBtn("opt-criteria-next-cloud", guard, "Next: Connect Cloud Providers →", {
     busyText: "Scanning Cloud…",
     sentText: "Saved",
   });
-  const startDiscBtn = guardedBtn("opt-criteria-start", guard, "Save Goals &amp; Start Discovery →", {
-    busyText: "Starting Discovery…",
-    sentText: "Discovery Sent",
-    sendsPrompt: true,
-  });
+  const startDiscBtn = guardedBtn(
+    "opt-criteria-start",
+    guard,
+    benchNeedsSetup
+      ? "Next: Benchmark Setup →"
+      : fbRefineNext
+        ? "Save Goals &amp; Refine Feature Task →"
+        : "Save Goals &amp; Start Discovery →",
+    {
+      busyText: benchNeedsSetup ? "Scanning Benchmarks…" : fbRefineNext ? "Saving Goals…" : "Starting Discovery…",
+      sentText: benchNeedsSetup ? "Saved" : fbRefineNext ? "Goals Saved" : "Discovery Sent",
+      sendsPrompt: !benchNeedsSetup && !fbRefineNext,
+    }
+  );
 
   const priorityChoices: Array<{ id: TradeoffPriority; title: string; badge?: string; desc: string }> = [
     {
@@ -497,8 +609,9 @@ function renderOptimizerCriteriaScreen(
       <div class="mf-section-head" style="align-items:flex-start;">
         <div style="min-width:0;flex:1;">
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
-            <span class="mf-status-pill mf-pill-royal">Optimizer Step 1${d.cost ? " of 2" : ""} · Goals</span>
+            <span class="mf-status-pill mf-pill-royal">Step 1 of ${d.cost ? "3" : "2"} · Goals</span>
             <span class="mf-status-pill">Lossless Quality Locked ✓</span>
+            ${fbRefineNext ? `<span class="mf-status-pill mf-pill-success">Next: 1. Feature Builder · Refine Task</span>` : ""}
             ${ui.freshAssessmentPending ? `<span class="mf-status-pill mf-pill-warning">Fresh Assessment</span>` : ""}
           </div>
           <h2 class="mf-hero-headline">What Do You Want to Optimize For?</h2>
@@ -596,11 +709,22 @@ function renderOptimizerCloudScreen(
     sentText: "Baselines Pulled ✓",
   });
   const hasSignedInActive = providers.some((p) => p.authStatus === "signed-in" && !p.skipped);
-  const saveStartBtn = guardedBtn("opt-cloud-start", guard, "Save Cloud Baselines &amp; Start Discovery →", {
-    busyText: "Starting Discovery…",
-    sentText: "Discovery Sent",
-    sendsPrompt: true,
-  });
+  const fbRefineNext = isFbRefinementPendingAfterGoals(payload);
+  const benchNeedsSetup = !isBenchmarkSetupComplete(opt?.customBenchmark);
+  const saveStartBtn = guardedBtn(
+    "opt-cloud-start",
+    guard,
+    benchNeedsSetup
+      ? "Next: Benchmark Setup →"
+      : fbRefineNext
+        ? "Save Cloud &amp; Refine Feature Task →"
+        : "Save Cloud Baselines &amp; Start Discovery →",
+    {
+      busyText: benchNeedsSetup ? "Scanning Benchmarks…" : fbRefineNext ? "Saving Cloud…" : "Starting Discovery…",
+      sentText: benchNeedsSetup ? "Saved" : fbRefineNext ? "Cloud Saved" : "Discovery Sent",
+      sendsPrompt: !benchNeedsSetup && !fbRefineNext,
+    }
+  );
 
   const providerCardsHtml =
     providers.length === 0 && !ui.cloudDetecting
@@ -755,7 +879,8 @@ function renderOptimizerCloudScreen(
       <div class="mf-section-head" style="align-items:flex-start;flex-wrap:wrap;gap:12px;">
         <div style="min-width:0;flex:1 1 220px;">
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
-            <span class="mf-status-pill mf-pill-royal">Step 2 of 2 · Cloud</span>
+            <span class="mf-status-pill mf-pill-royal">Step 2 of 3 · Cloud</span>
+            ${fbRefineNext ? `<span class="mf-status-pill mf-pill-success">Next: 1. Feature Builder · Refine Task</span>` : ""}
             ${
               ui.cloudCheckedAt
                 ? `<span class="mf-status-pill">Checked ${esc(fmtTime(ui.cloudCheckedAt))}</span>`
@@ -875,6 +1000,739 @@ function renderOptimizerCloudScreen(
   `;
 }
 
+function fmtBenchNum(val: number | null | undefined, digits = 2): string {
+  if (val == null || !Number.isFinite(Number(val))) return "—";
+  const n = Number(val);
+  if (Math.abs(n) >= 100 || Number.isInteger(n)) return String(Number(n.toFixed(1)));
+  return String(Number(n.toFixed(digits)));
+}
+
+function fmtBenchModeLabel(mode: BenchmarkSetupMode): string {
+  if (mode === "existing") return "Existing Benchmark(s)";
+  if (mode === "both") return "Existing + Custom Benchmark";
+  return "Custom Benchmark Harness";
+}
+
+function fmtBenchSaveLabel(loc: BenchmarkSaveLocation): string {
+  return loc === "campaign-only" ? "Campaign-Only (Temporary)" : "Keep in Repo (benchmarks/)";
+}
+
+function renderBenchmarkSetupScreen(
+  payload: SuitePayload,
+  ui: OptUiState,
+  guard: ActionGuardState
+): string {
+  const opt = payload.optimizer;
+  const cb: CustomBenchmarkState | undefined = opt?.customBenchmark;
+  const status: CustomBenchmarkStatus = cb?.status || "idle";
+  const showCloud = Boolean(ui.criteriaDraft.cost || opt?.criteria?.goals?.cost);
+  const stepNum = showCloud ? 3 : 2;
+  const totalSteps = showCloud ? 3 : 2;
+  const stepBadge = `Step ${stepNum} of ${totalSteps} · Benchmark`;
+  const fbRefineNext = isFbRefinementPendingAfterGoals(payload);
+
+  const showStateA = ui.benchEditMode || status === "idle" || status === "draft";
+  const showStateB = !showStateA && status === "designing";
+  const showStateC = !showStateA && status === "ready-for-approval";
+
+  // ── STATE B: LIVE DESIGN & CALIBRATION PROGRESS ───────────────────────────
+  if (showStateB) {
+    const refreshBtn = guardedBtn("opt-bench-refresh", guard, "↻ Refresh Now", {
+      busyText: "Refreshing…",
+      sentText: "Checked ✓",
+    });
+    const activeName = cb?.customName || ui.benchCustomName || "Custom Benchmark Harness";
+    const activeWorkflow = cb?.customWorkflow || ui.benchCustomWorkflow || "";
+    const activeMetric = cb?.customMetric || ui.benchCustomMetric || "";
+    const activeUnit = cb?.customUnit || ui.benchCustomUnit || "";
+    const activeDir = cb?.customDirection || ui.benchCustomDirection || "minimize";
+    const activeSave = cb?.saveLocation || ui.benchSaveLocation || "repo-benchmarks";
+    const activeMode = cb?.mode || ui.benchMode || "build-custom";
+
+    return `
+      <div class="mf-card mf-opt-wizard-card" id="opt-benchmark-setup-screen" data-bench-state="designing">
+        <div class="mf-section-head" style="align-items:flex-start;flex-wrap:wrap;gap:12px;">
+          <div style="min-width:0;flex:1 1 240px;">
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
+              <span class="mf-status-pill mf-pill-royal">${esc(stepBadge)}</span>
+              <span class="mf-status-pill mf-pill-royal"><span class="mf-pulse-dot" aria-hidden="true" role="presentation"></span> Designing &amp; Calibrating…</span>
+              <span class="mf-status-pill">${esc(fmtBenchSaveLabel(activeSave))}</span>
+            </div>
+            <h2 class="mf-hero-headline">Building &amp; Calibrating Your Custom Benchmark Harness</h2>
+            <p class="mf-section-sub">
+              Gemini is authoring a deterministic benchmark harness and running ≥4× untouched calibration passes to verify repeatability (CV% stability) — zero edits to your app source code yet.
+            </p>
+          </div>
+        </div>
+
+        ${renderLiveProgressBar({
+          label: "Designing & calibrating your custom benchmark harness (≥4× untouched runs)…",
+          detail:
+            "Writing deterministic harness, verifying ≥4× CV% stability on your untouched app, and preparing SHA-256 hash lock — this screen updates automatically when ready for review.",
+          indeterminate: true,
+          elapsed: fmtElapsed(cb?.updatedAt || cb?.confirmedAt || payload.activity?.startedAt),
+        })}
+
+        <div class="mf-bench-summary-grid">
+          <div class="mf-card-subtle">
+            <div class="mf-kpi-label">Benchmark Request</div>
+            <strong class="mf-bench-summary-title">${esc(activeName)}</strong>
+            <div class="mf-bench-summary-meta">
+              <span>Mode: <strong>${esc(fmtBenchModeLabel(activeMode))}</strong></span>
+              ${
+                activeMetric
+                  ? `<span>Metric: <strong>${esc(activeMetric)}${activeUnit ? ` (${esc(activeUnit)})` : ""}</strong> · ${activeDir === "maximize" ? "Higher is better" : "Lower is better"}</span>`
+                  : `<span>Metric: <strong>Auto-selected from Goals &amp; codebase</strong></span>`
+              }
+              ${
+                activeWorkflow
+                  ? `<span>Target Workflow: ${esc(activeWorkflow)}</span>`
+                  : `<span>Target Workflow: Auto-designed from your Optimization Goals &amp; codebase scan</span>`
+              }
+              ${
+                cb?.userNotes
+                  ? `<span class="mf-bench-revision-note">Revision requested: ${esc(cb.userNotes)}</span>`
+                  : ""
+              }
+            </div>
+          </div>
+
+          <div class="mf-card-subtle">
+            <div class="mf-kpi-label">What Gemini Is Doing Right Now</div>
+            <ul class="mf-bench-checklist">
+              <li>Writing a self-contained, deterministic harness tailored to your confirmed goals</li>
+              <li>Running ≥4× untouched calibration passes and checking CV% variance</li>
+              <li>Holding all app source files untouched until you review &amp; SHA-256 hash-lock</li>
+            </ul>
+          </div>
+        </div>
+
+        <div class="mf-card-footer">
+          <button type="button" class="mf-btn mf-btn-frosted" id="btn-opt-bench-edit">Edit Request</button>
+          <button type="button" class="mf-btn mf-btn-primary ${refreshBtn.extraCls}" id="btn-opt-bench-refresh" ${refreshBtn.attrs}>
+            ${refreshBtn.html}
+          </button>
+        </div>
+      </div>
+    `;
+  }
+
+  // ── STATE C: READY FOR REVIEW & 1-CLICK SHA-256 HASH-LOCK ─────────────────
+  if (showStateC && cb) {
+    const approveBtn = guardedBtn("opt-bench-approve", guard, "Approve &amp; SHA-256 Hash-Lock Benchmark →", {
+      busyText: "Hash-Locking…",
+      sentText: "Hash-Locked ✓",
+      sendsPrompt: !fbRefineNext,
+    });
+    const reviseBtn = guardedBtn("opt-bench-revise", guard, "Request Changes", {
+      busyText: "Sending Revision…",
+      sentText: "Revision Sent",
+      sendsPrompt: true,
+    });
+    const cal = cb.calibration;
+    const unitSuffix = cb.customUnit ? ` ${cb.customUnit}` : "";
+    const files = Array.isArray(cb.proposedFiles) ? cb.proposedFiles : [];
+    const existingList = Array.isArray(cb.selectedExisting) ? cb.selectedExisting : [];
+
+    return `
+      <div class="mf-card mf-opt-wizard-card" id="opt-benchmark-setup-screen" data-bench-state="ready-for-approval">
+        <div class="mf-section-head" style="align-items:flex-start;flex-wrap:wrap;gap:12px;">
+          <div style="min-width:0;flex:1 1 240px;">
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
+              <span class="mf-status-pill mf-pill-royal">${esc(stepBadge)}</span>
+              <span class="mf-status-pill mf-pill-warning">Ready for Review &amp; Hash-Lock</span>
+              <span class="mf-status-pill">${esc(fmtBenchSaveLabel(cb.saveLocation))}</span>
+              ${fbRefineNext ? `<span class="mf-status-pill mf-pill-success">Next: 1. Feature Builder · Refine Task</span>` : ""}
+            </div>
+            <h2 class="mf-hero-headline">Review &amp; SHA-256 Hash-Lock Your Custom Benchmark</h2>
+            <p class="mf-section-sub">
+              Verify the benchmark command, workload, and untouched calibration stability below. Approving locks the harness files with SHA-256 digests so Optimizer cannot modify or game the benchmark during tuning.
+            </p>
+          </div>
+        </div>
+
+        <div class="mf-bench-review-card">
+          <div class="mf-bench-review-head">
+            <div style="min-width:0;flex:1;">
+              <div class="mf-kpi-label">Custom Benchmark Harness</div>
+              <strong class="mf-bench-review-title">${esc(cb.customName || "Custom Benchmark Harness")}</strong>
+            </div>
+            <div class="mf-chip-list">
+              <span class="mf-status-pill mf-pill-royal">${esc(fmtBenchModeLabel(cb.mode))}</span>
+              ${
+                cb.customMetric
+                  ? `<span class="mf-status-pill">${esc(cb.customMetric)}${cb.customUnit ? ` (${esc(cb.customUnit)})` : ""} · ${cb.customDirection === "maximize" ? "Higher is better" : "Lower is better"}</span>`
+                  : `<span class="mf-status-pill">${cb.customDirection === "maximize" ? "Higher is better" : "Lower is better"}</span>`
+              }
+            </div>
+          </div>
+
+          <div class="mf-bench-kv-block">
+            <span class="mf-kpi-label">Exact Benchmark Command</span>
+            <code class="mf-mono mf-bench-cmd">${esc(cb.proposedCommand || "Command not specified yet")}</code>
+          </div>
+
+          <div class="mf-bench-kv-block">
+            <span class="mf-kpi-label">Workload &amp; Workflow Summary</span>
+            <div class="mf-bench-workload-text">${esc(cb.customWorkload || cb.customWorkflow || "Auto-designed deterministic workload matching your Optimization Goals.")}</div>
+          </div>
+
+          ${
+            files.length > 0
+              ? `
+                <div class="mf-bench-kv-block">
+                  <span class="mf-kpi-label">Target Files to SHA-256 Lock (${files.length})</span>
+                  <div class="mf-chip-list">
+                    ${files.map((f) => `<span class="mf-chip mf-mono mf-bench-file-chip">${esc(f)}</span>`).join("")}
+                  </div>
+                </div>
+              `
+              : ""
+          }
+
+          ${
+            cb.mode === "both" && existingList.length > 0
+              ? `
+                <div class="mf-bench-kv-block">
+                  <span class="mf-kpi-label">Paired Existing Benchmarks (${existingList.length})</span>
+                  <div class="mf-chip-list">
+                    ${existingList.map((cmd) => `<span class="mf-chip mf-mono mf-bench-file-chip">${esc(cmd)}</span>`).join("")}
+                  </div>
+                </div>
+              `
+              : ""
+          }
+        </div>
+
+        <div class="mf-bench-cal-card ${cal ? (cal.stable ? "mf-bench-cal-card--stable" : "mf-bench-cal-card--warn") : ""}" id="opt-bench-calibration-card">
+          <div class="mf-section-head">
+            <div>
+              <h3 class="mf-section-title">Calibration Stability (Untouched Baseline Runs)</h3>
+              <p class="mf-section-sub" style="margin-top:2px;">
+                ${
+                  cal
+                    ? cal.stable
+                      ? `Repeatable across ${cal.count} untouched run${cal.count === 1 ? "" : "s"} — variance is within the ≤${cal.maxCvPct}% CV stability guard.`
+                      : `Variance (${fmtBenchNum(cal.cvPct)}%) exceeds the ≤${cal.maxCvPct}% stability guard — you can request warmup/isolation improvements or approve anyway.`
+                    : "Calibration metrics have not been reported yet. You can approve or request ≥4× calibration runs below."
+                }
+              </p>
+            </div>
+            ${
+              cal
+                ? cal.stable
+                  ? `<span class="mf-status-pill mf-pill-success">Stable ✓</span>`
+                  : `<span class="mf-status-pill mf-pill-warning">High Variance</span>`
+                : `<span class="mf-status-pill">Pending Calibration</span>`
+            }
+          </div>
+
+          ${
+            cal
+              ? `
+                <div class="mf-bench-cal-grid">
+                  <div class="mf-bench-cal-stat">
+                    <span class="mf-kpi-label">Run Count</span>
+                    <strong class="mf-bench-cal-val mf-mono">${esc(cal.count)}×</strong>
+                    <span class="mf-bench-cal-sub">${cal.count >= 4 ? "≥4 runs ✓" : "Below 4 runs"}</span>
+                  </div>
+                  <div class="mf-bench-cal-stat">
+                    <span class="mf-kpi-label">Median</span>
+                    <strong class="mf-bench-cal-val mf-mono">${esc(fmtBenchNum(cal.median))}${esc(unitSuffix)}</strong>
+                    <span class="mf-bench-cal-sub">Primary anchor</span>
+                  </div>
+                  <div class="mf-bench-cal-stat">
+                    <span class="mf-kpi-label">Mean</span>
+                    <strong class="mf-bench-cal-val mf-mono">${esc(fmtBenchNum(cal.mean))}${esc(unitSuffix)}</strong>
+                    <span class="mf-bench-cal-sub">${cal.stdev != null ? `σ = ${esc(fmtBenchNum(cal.stdev))}${esc(unitSuffix)}` : "Arithmetic mean"}</span>
+                  </div>
+                  <div class="mf-bench-cal-stat">
+                    <span class="mf-kpi-label">CV%</span>
+                    <strong class="mf-bench-cal-val mf-mono">${cal.cvPct != null ? `${esc(fmtBenchNum(cal.cvPct))}%` : "—"}</strong>
+                    <span class="mf-bench-cal-sub">Guard: ≤${esc(cal.maxCvPct)}%</span>
+                  </div>
+                </div>
+                ${
+                  Array.isArray(cal.runs) && cal.runs.length > 0
+                    ? `
+                      <div class="mf-bench-runs-row">
+                        <span class="mf-kpi-label">Individual Runs:</span>
+                        <div class="mf-chip-list">
+                          ${cal.runs
+                            .map((r, i) => `<span class="mf-chip mf-mono">#${i + 1}: ${esc(fmtBenchNum(r))}${esc(unitSuffix)}</span>`)
+                            .join("")}
+                        </div>
+                      </div>
+                    `
+                    : ""
+                }
+              `
+              : ""
+          }
+        </div>
+
+        <div class="mf-bench-field">
+          <label class="mf-label" for="input-opt-bench-revision-notes">
+            Revision Notes <span style="font-weight:400;color:var(--mf-ink-muted);">(Optional — fill in if requesting changes)</span>
+          </label>
+          <input
+            type="text"
+            class="mf-input mf-input-compact"
+            id="input-opt-bench-revision-notes"
+            placeholder="e.g., Measure p99 instead of mean, add 2 warmup runs, or test with 50k rows…"
+            value="${esc(ui.benchRevisionNotes)}"
+          />
+        </div>
+
+        <div class="mf-card-footer">
+          <button type="button" class="mf-btn mf-btn-frosted ${reviseBtn.extraCls}" id="btn-opt-bench-revise" ${reviseBtn.attrs}>
+            ${reviseBtn.html}
+          </button>
+          <button type="button" class="mf-btn mf-btn-primary ${approveBtn.extraCls}" id="btn-opt-bench-approve" ${approveBtn.attrs}>
+            ${approveBtn.html}
+          </button>
+        </div>
+      </div>
+    `;
+  }
+
+  // ── STATE D: SHA-256 HASH-LOCKED READ-ONLY ────────────────────────────────
+  if (!showStateA && status === "locked" && cb) {
+    const cal = cb.calibration;
+    const unitSuffix = cb.customUnit ? ` ${cb.customUnit}` : "";
+    const lockedEntries = Object.entries(cb.lockedFiles || {});
+    const existingList = Array.isArray(cb.selectedExisting) ? cb.selectedExisting : [];
+
+    return `
+      <div class="mf-card mf-opt-wizard-card" id="opt-benchmark-setup-screen" data-bench-state="locked">
+        <div class="mf-bench-locked-banner" id="opt-bench-locked-banner">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <span class="mf-status-pill mf-pill-success">🔒 SHA-256 Hash-Locked · Read-Only ✓</span>
+            <span class="mf-status-pill mf-pill-royal">${esc(fmtBenchModeLabel(cb.mode))}</span>
+            ${
+              cb.mode !== "existing"
+                ? `<span class="mf-status-pill">${esc(fmtBenchSaveLabel(cb.saveLocation))}</span>`
+                : ""
+            }
+            ${
+              cb.lockedAt || cb.confirmedAt
+                ? `<span class="mf-status-pill">Locked ${esc(fmtTime(cb.lockedAt || cb.confirmedAt || ""))}</span>`
+                : ""
+            }
+          </div>
+          <h2 class="mf-hero-headline" style="margin-top:4px;">
+            ${esc(cb.customName || (cb.mode === "existing" ? "Existing Benchmark Suite Confirmed" : "Custom Benchmark Hash-Locked"))}
+          </h2>
+          <p class="mf-section-sub" style="margin:0;">
+            Your benchmark contract is locked read-only. Optimizer verifies file integrity before accepting any candidate win so benchmarks can never be silently weakened.
+          </p>
+        </div>
+
+        <div class="mf-bench-review-card">
+          ${
+            cb.proposedCommand
+              ? `
+                <div class="mf-bench-kv-block">
+                  <span class="mf-kpi-label">Locked Benchmark Command</span>
+                  <code class="mf-mono mf-bench-cmd">${esc(cb.proposedCommand)}</code>
+                </div>
+              `
+              : ""
+          }
+          ${
+            existingList.length > 0 && (cb.mode === "existing" || cb.mode === "both")
+              ? `
+                <div class="mf-bench-kv-block">
+                  <span class="mf-kpi-label">Confirmed Existing Benchmark${existingList.length === 1 ? "" : "s"} (${existingList.length})</span>
+                  <div class="mf-chip-list">
+                    ${existingList.map((cmd) => `<span class="mf-chip mf-mono mf-bench-file-chip">${esc(cmd)}</span>`).join("")}
+                  </div>
+                </div>
+              `
+              : ""
+          }
+          ${
+            cal
+              ? `
+                <div class="mf-bench-kv-block">
+                  <span class="mf-kpi-label">Calibration Snapshot</span>
+                  <div class="mf-chip-list">
+                    <span class="mf-status-pill">${esc(cal.count)}× untouched runs</span>
+                    <span class="mf-status-pill mf-pill-royal">Median ${esc(fmtBenchNum(cal.median))}${esc(unitSuffix)}</span>
+                    ${cal.cvPct != null ? `<span class="mf-status-pill ${cal.stable ? "mf-pill-success" : "mf-pill-warning"}">CV ${esc(fmtBenchNum(cal.cvPct))}% · ${cal.stable ? "Stable ✓" : "High Variance"}</span>` : ""}
+                  </div>
+                </div>
+              `
+              : ""
+          }
+          ${
+            lockedEntries.length > 0
+              ? `
+                <div class="mf-bench-kv-block">
+                  <span class="mf-kpi-label">Locked File SHA-256 Digests (${lockedEntries.length})</span>
+                  <div class="mf-bench-hash-list">
+                    ${lockedEntries
+                      .map(([relPath, digest]) => {
+                        const shortHash =
+                          digest.length > 18 ? `${digest.slice(0, 12)}…${digest.slice(-6)}` : digest;
+                        return `
+                          <div class="mf-bench-hash-row">
+                            <span class="mf-mono mf-bench-hash-path">${esc(relPath)}</span>
+                            <code class="mf-mono mf-bench-hash-digest" title="${esc(digest)}">sha256:${esc(shortHash)}</code>
+                          </div>
+                        `;
+                      })
+                      .join("")}
+                  </div>
+                </div>
+              `
+              : ""
+          }
+        </div>
+
+        <div class="mf-card-footer">
+          <button type="button" class="mf-btn mf-btn-frosted" id="btn-opt-bench-edit">Modify Benchmark Plan</button>
+          <button type="button" class="mf-btn mf-btn-primary" data-opt-view="targets">Continue to Targets →</button>
+        </div>
+      </div>
+    `;
+  }
+
+  // ── STATE A: SETUP / CHOICE & CUSTOM BENCHMARK DESIGNER ───────────────────
+  const detected: DetectedBenchmarkItem[] = Array.isArray(cb?.detectedBenchmarks) ? cb.detectedBenchmarks : [];
+  const hasDetected = detected.length > 0;
+  const effectiveMode: BenchmarkSetupMode =
+    !hasDetected && (ui.benchMode === "existing" || ui.benchMode === "both") ? "build-custom" : ui.benchMode;
+  const isBuildingCustom = effectiveMode === "build-custom" || effectiveMode === "both";
+  const selectedSet = new Set(ui.benchSelectedExisting);
+  const selectedDetectedCount = detected.filter((d) => selectedSet.has(d.command || d.path || d.id)).length;
+  const missingExistingSelection = (effectiveMode === "existing" || effectiveMode === "both") && selectedDetectedCount === 0;
+
+  const detectBtn = guardedBtn("opt-detect-benchmarks", guard, "↻ Re-Scan Repo", {
+    busyText: "Scanning…",
+    sentText: "Scanned ✓",
+  });
+  const saveBtn = guardedBtn(
+    "opt-bench-save",
+    guard,
+    isBuildingCustom ? "Save &amp; Build Custom Benchmark →" : "Confirm Benchmarks &amp; Continue →",
+    {
+      busyText: isBuildingCustom ? "Starting Builder…" : fbRefineNext ? "Saving…" : "Starting Discovery…",
+      sentText: isBuildingCustom ? "Sent to Gemini" : fbRefineNext ? "Saved" : "Discovery Sent",
+      sendsPrompt: isBuildingCustom || !fbRefineNext,
+    }
+  );
+
+  const detectedSectionHtml = hasDetected
+    ? `
+      <div class="mf-bench-detected-section">
+        <div class="mf-bench-detected-head">
+          <span class="mf-label" style="margin:0;">Auto-Detected Benchmarks (${detected.length})</span>
+          <span style="font-size:11.5px;color:var(--mf-ink-muted);">Check the benchmark commands you want Optimizer to run</span>
+        </div>
+        <div class="mf-bench-detected-list">
+          ${detected
+            .map((item) => {
+              const key = item.command || item.path || item.id;
+              const checked = selectedSet.has(key);
+              const disabledExisting = effectiveMode === "build-custom";
+              return `
+                <label class="mf-bench-detected-row ${checked && !disabledExisting ? "mf-bench-detected-row--selected" : ""} ${disabledExisting ? "mf-bench-detected-row--muted" : ""}">
+                  <input
+                    type="checkbox"
+                    class="mf-checkbox"
+                    data-opt-bench-existing="${esc(key)}"
+                    ${checked ? "checked" : ""}
+                  />
+                  <div class="mf-bench-detected-body">
+                    <div class="mf-bench-detected-top">
+                      <strong class="mf-bench-detected-label">${esc(item.label || item.command || item.path)}</strong>
+                      <span class="mf-status-pill mf-pill-royal">${esc(item.kind || "script")}</span>
+                      ${item.framework ? `<span class="mf-chip">${esc(item.framework)}</span>` : ""}
+                    </div>
+                    <div class="mf-bench-detected-meta">
+                      ${item.command ? `<code class="mf-mono">${esc(item.command)}</code>` : ""}
+                      ${item.path ? `<span class="mf-mono">${esc(item.path)}</span>` : ""}
+                    </div>
+                  </div>
+                </label>
+              `;
+            })
+            .join("")}
+        </div>
+      </div>
+    `
+    : `
+      <div class="mf-bench-empty-callout" id="opt-bench-empty-callout">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          <span class="mf-status-pill mf-pill-royal">Auto-Scan Complete</span>
+          <strong style="font-size:13.5px;color:var(--mf-ink-strong);">No existing benchmark suite detected</strong>
+        </div>
+        <p class="mf-section-sub" style="margin:0;">
+          No existing benchmark suite detected — we can build and SHA-256 hash-lock a custom benchmark harness tailored to your app automatically.
+        </p>
+      </div>
+    `;
+
+  const modeCards: Array<{
+    id: BenchmarkSetupMode;
+    title: string;
+    desc: string;
+    disabled: boolean;
+    disabledHint: string;
+    recommended: boolean;
+  }> = [
+    {
+      id: "build-custom",
+      title: "Build a Custom Benchmark Harness",
+      desc: "Gemini writes a deterministic benchmark for your goals, runs ≥4× untouched calibration passes, and SHA-256 hash-locks it after your review.",
+      disabled: false,
+      disabledHint: "",
+      recommended: !hasDetected,
+    },
+    {
+      id: "existing",
+      title: "Use Existing Benchmark(s)",
+      desc: "Measure untouched baselines and verify lossless wins using the existing benchmark script(s) selected above.",
+      disabled: !hasDetected,
+      disabledHint: "No existing benchmarks detected in this repo yet.",
+      recommended: hasDetected,
+    },
+    {
+      id: "both",
+      title: "Both (Existing + Custom Benchmark)",
+      desc: "Keep your existing suite AND pair it with a newly calibrated, SHA-256 hash-locked custom benchmark for deeper coverage.",
+      disabled: !hasDetected,
+      disabledHint: "Requires at least 1 detected existing benchmark.",
+      recommended: false,
+    },
+  ];
+
+  const designerHtml = isBuildingCustom
+    ? `
+      <div class="mf-bench-designer" id="opt-bench-designer">
+        <div class="mf-section-head">
+          <div>
+            <h3 class="mf-section-title">Custom Benchmark Designer</h3>
+            <p class="mf-section-sub" style="margin-top:2px;">
+              Every field below is optional — describe the exact workflow you care about, or leave blank and Gemini will design one from your Goals &amp; codebase scan.
+            </p>
+          </div>
+          <span class="mf-status-pill">All Fields Optional</span>
+        </div>
+
+        <div class="mf-bench-field">
+          <label class="mf-label" for="input-opt-bench-workflow">
+            What workflow, screen, API, or dataset should the custom benchmark measure?
+            <span style="font-weight:400;color:var(--mf-ink-muted);">(Leave blank to let Gemini auto-design from your Goals &amp; codebase scan)</span>
+          </label>
+          <textarea
+            class="mf-textarea mf-bench-workflow-input"
+            id="input-opt-bench-workflow"
+            rows="2"
+            placeholder="e.g., Rendering the 10k-row analytics table, exporting a 4K timeline clip, or /api/search p95 latency under 50 concurrent requests…"
+          >${esc(ui.benchCustomWorkflow)}</textarea>
+        </div>
+
+        <div class="mf-bench-spec-grid">
+          <div class="mf-bench-field">
+            <label class="mf-label" for="input-opt-bench-name">Benchmark Name <span style="font-weight:400;color:var(--mf-ink-muted);">(Optional)</span></label>
+            <input
+              type="text"
+              class="mf-input mf-input-compact"
+              id="input-opt-bench-name"
+              placeholder="e.g., Search API Latency"
+              value="${esc(ui.benchCustomName)}"
+            />
+          </div>
+          <div class="mf-bench-field">
+            <label class="mf-label" for="input-opt-bench-metric">Primary Metric</label>
+            <input
+              type="text"
+              class="mf-input mf-input-compact"
+              id="input-opt-bench-metric"
+              placeholder="e.g., p95 latency, FPS, memory"
+              value="${esc(ui.benchCustomMetric)}"
+            />
+          </div>
+          <div class="mf-bench-field">
+            <label class="mf-label" for="input-opt-bench-unit">Unit</label>
+            <input
+              type="text"
+              class="mf-input mf-input-compact"
+              id="input-opt-bench-unit"
+              placeholder="e.g., ms, fps, MB"
+              value="${esc(ui.benchCustomUnit)}"
+            />
+          </div>
+          <div class="mf-bench-field">
+            <label class="mf-label" for="select-opt-bench-direction">Direction</label>
+            <select class="mf-select mf-input-compact" id="select-opt-bench-direction">
+              <option value="minimize" ${ui.benchCustomDirection !== "maximize" ? "selected" : ""}>Lower is better</option>
+              <option value="maximize" ${ui.benchCustomDirection === "maximize" ? "selected" : ""}>Higher is better</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="mf-bench-field">
+          <label class="mf-label" for="input-opt-bench-workload">
+            Fixture / Workload Size <span style="font-weight:400;color:var(--mf-ink-muted);">(Optional)</span>
+          </label>
+          <input
+            type="text"
+            class="mf-input mf-input-compact"
+            id="input-opt-bench-workload"
+            placeholder="e.g., 10,000 deterministic JSON records, 1080p sample asset, or 100 replay queries"
+            value="${esc(ui.benchCustomWorkload)}"
+          />
+        </div>
+
+        <div>
+          <div class="mf-label" style="margin-bottom:8px;">Where to Save the Harness</div>
+          <div class="mf-bench-save-grid">
+            <button
+              type="button"
+              class="mf-tradeoff-option ${ui.benchSaveLocation === "repo-benchmarks" ? "mf-tradeoff-option--selected" : ""}"
+              data-opt-bench-save="repo-benchmarks"
+              data-selected="${ui.benchSaveLocation === "repo-benchmarks"}"
+              aria-pressed="${ui.benchSaveLocation === "repo-benchmarks"}"
+            >
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;width:100%;">
+                <strong style="font-size:13px;color:var(--mf-ink-strong);">Keep in Repo (benchmarks/)</strong>
+                ${
+                  ui.benchSaveLocation === "repo-benchmarks"
+                    ? `<span class="mf-status-pill mf-pill-success">✓ Selected</span>`
+                    : `<span class="mf-status-pill mf-pill-royal">Reusable</span>`
+                }
+              </div>
+              <span style="font-size:12px;color:var(--mf-ink-secondary);line-height:1.42;">
+                Reusable for future runs &amp; CI — saved cleanly under <code class="mf-mono">benchmarks/</code> and SHA-256 hash-locked.
+              </span>
+            </button>
+
+            <button
+              type="button"
+              class="mf-tradeoff-option ${ui.benchSaveLocation === "campaign-only" ? "mf-tradeoff-option--selected" : ""}"
+              data-opt-bench-save="campaign-only"
+              data-selected="${ui.benchSaveLocation === "campaign-only"}"
+              aria-pressed="${ui.benchSaveLocation === "campaign-only"}"
+            >
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;width:100%;">
+                <strong style="font-size:13px;color:var(--mf-ink-strong);">Campaign-Only (Temporary)</strong>
+                ${
+                  ui.benchSaveLocation === "campaign-only"
+                    ? `<span class="mf-status-pill mf-pill-success">✓ Selected</span>`
+                    : `<span class="mf-status-pill">Zero Repo Diff</span>`
+                }
+              </div>
+              <span style="font-size:12px;color:var(--mf-ink-secondary);line-height:1.42;">
+                Keeps your working tree untouched — stored inside Builder Suite's campaign folder only.
+              </span>
+            </button>
+          </div>
+        </div>
+      </div>
+    `
+    : "";
+
+  return `
+    <div class="mf-card mf-opt-wizard-card" id="opt-benchmark-setup-screen" data-bench-state="setup">
+      <div class="mf-section-head" style="align-items:flex-start;flex-wrap:wrap;gap:12px;">
+        <div style="min-width:0;flex:1 1 240px;">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
+            <span class="mf-status-pill mf-pill-royal">${esc(stepBadge)}</span>
+            <span class="mf-status-pill">SHA-256 Hash-Lock Guard</span>
+            ${fbRefineNext ? `<span class="mf-status-pill mf-pill-success">Next: 1. Feature Builder · Refine Task</span>` : ""}
+            ${cb?.checkedAt ? `<span class="mf-status-pill">Scanned ${esc(fmtTime(cb.checkedAt))}</span>` : ""}
+          </div>
+          <h2 class="mf-hero-headline">Choose or Build Your Benchmark Harness</h2>
+          <p class="mf-section-sub">
+            Optimizer proves every speedup against a repeatable, hash-locked benchmark before keeping a change. Reuse your repo's existing benchmark scripts or let Gemini build and calibrate a custom one automatically.
+          </p>
+        </div>
+        <div class="mf-cloud-header-actions">
+          <button type="button" class="mf-btn mf-btn-frosted ${detectBtn.extraCls}" id="btn-opt-detect-benchmarks" ${ui.benchDetecting ? "disabled" : detectBtn.attrs}>
+            ${ui.benchDetecting ? `<span class="mf-spinner"></span> Scanning…` : detectBtn.html}
+          </button>
+        </div>
+      </div>
+
+      ${
+        ui.benchDetecting
+          ? renderLiveProgressBar({
+              label: "Scanning repository for existing benchmarks…",
+              detail: "Inspecting package scripts, Cargo/pytest/asv suites, and benchmark folders (strictly read-only)…",
+              indeterminate: true,
+            })
+          : ""
+      }
+
+      ${detectedSectionHtml}
+
+      <div>
+        <div class="mf-label" style="margin-bottom:8px;">How Should Optimizer Measure Performance?</div>
+        <div class="mf-bench-mode-grid">
+          ${modeCards
+            .map((mc) => {
+              const isSel = !mc.disabled && effectiveMode === mc.id;
+              return `
+                <button
+                  type="button"
+                  class="mf-bench-mode-card ${isSel ? "mf-bench-mode-card--selected" : ""} ${mc.disabled ? "mf-bench-mode-card--disabled" : ""}"
+                  data-opt-bench-mode="${mc.id}"
+                  data-selected="${isSel}"
+                  aria-pressed="${isSel}"
+                  ${mc.disabled ? "disabled" : ""}
+                >
+                  <div class="mf-bench-mode-top">
+                    <strong class="mf-bench-mode-title">${esc(mc.title)}</strong>
+                    ${
+                      isSel
+                        ? `<span class="mf-status-pill mf-pill-success">✓ Selected</span>`
+                        : mc.disabled
+                          ? `<span class="mf-status-pill">Unavailable</span>`
+                          : mc.recommended
+                            ? `<span class="mf-status-pill mf-pill-royal">Recommended</span>`
+                            : ""
+                    }
+                  </div>
+                  <span class="mf-bench-mode-desc">${esc(mc.disabled ? mc.disabledHint : mc.desc)}</span>
+                </button>
+              `;
+            })
+            .join("")}
+        </div>
+      </div>
+
+      ${
+        missingExistingSelection
+          ? `<div class="mf-criteria-validation" id="opt-bench-validation" role="alert">
+              Select at least one detected benchmark above, or switch to "Build a Custom Benchmark Harness".
+            </div>`
+          : ""
+      }
+
+      ${designerHtml}
+
+      <div class="mf-card-footer">
+        <div class="mf-action-grid">
+          <button type="button" class="mf-btn mf-btn-frosted" id="btn-opt-bench-back">
+            ${showCloud ? "← Back to Cloud" : "← Back to Goals"}
+          </button>
+          ${
+            ui.benchEditMode && (status === "designing" || status === "ready-for-approval" || status === "locked")
+              ? `<button type="button" class="mf-btn mf-btn-frosted" id="btn-opt-bench-cancel-edit">Cancel Edit</button>`
+              : ""
+          }
+        </div>
+        <button type="button" class="mf-btn mf-btn-primary ${saveBtn.extraCls}" id="btn-opt-bench-save" ${missingExistingSelection ? "disabled" : saveBtn.attrs}>
+          ${saveBtn.html}
+        </button>
+      </div>
+    </div>
+  `;
+}
+
 function renderOptimizerPillBar(
   opt: any,
   ui: OptUiState,
@@ -891,8 +1749,10 @@ function renderOptimizerPillBar(
   );
   const hasCampaign = Boolean(opt?.has_campaign);
   const goalsConfirmed = Boolean(opt?.criteria?.confirmed);
+  const costSelected = Boolean(ui.criteriaDraft.cost || opt?.criteria?.goals?.cost);
   const cloudConfirmed = Boolean(opt?.cloudBaselines?.confirmed);
-  const wizardReady = goalsConfirmed && (!ui.criteriaDraft.cost || cloudConfirmed);
+  const benchConfirmed = isBenchmarkSetupComplete(opt?.customBenchmark);
+  const wizardReady = goalsConfirmed && (!costSelected || cloudConfirmed) && benchConfirmed;
 
   return `
     <div class="mf-section-head mf-opt-toolbar-row">
@@ -903,6 +1763,7 @@ function renderOptimizerPillBar(
             ? `<button type="button" class="mf-pill-item" data-opt-view="cloud" data-active="${ui.view === "cloud"}">2. Cloud</button>`
             : ""
         }
+        <button type="button" class="mf-pill-item" data-opt-view="benchmark-setup" data-active="${ui.view === "benchmark-setup"}">${showCloudTab ? "3. Benchmark" : "2. Benchmark"}</button>
         ${
           hasCampaign
             ? `
@@ -1202,9 +2063,10 @@ export function renderOptimizerWorkspace(
   const criteriaConfirmed = Boolean(opt?.criteria?.confirmed);
   const costSelected = Boolean(ui.criteriaDraft.cost || opt?.criteria?.goals?.cost);
   const cloudConfirmed = Boolean(opt?.cloudBaselines?.confirmed);
-  const wizardReady = criteriaConfirmed && (!costSelected || cloudConfirmed);
+  const benchConfirmed = isBenchmarkSetupComplete(opt?.customBenchmark);
+  const wizardReady = criteriaConfirmed && (!costSelected || cloudConfirmed) && benchConfirmed;
 
-  // Dedicated uncluttered Goals & Cloud wizard screens (work both before and after a campaign exists!)
+  // Dedicated uncluttered Goals, Cloud & Benchmark Setup wizard screens (work both before and after a campaign exists!)
   if (ui.view === "criteria") {
     return `
       ${renderOptimizerPillBar(opt, ui, (opt?.wins || []).length, Boolean(opt?.has_campaign), exportPdfBtn)}
@@ -1215,6 +2077,12 @@ export function renderOptimizerWorkspace(
     return `
       ${renderOptimizerPillBar(opt, ui, (opt?.wins || []).length, Boolean(opt?.has_campaign), exportPdfBtn)}
       ${renderOptimizerCloudScreen(payload, ui, guard)}
+    `;
+  }
+  if (ui.view === "benchmark-setup") {
+    return `
+      ${renderOptimizerPillBar(opt, ui, (opt?.wins || []).length, Boolean(opt?.has_campaign), exportPdfBtn)}
+      ${renderBenchmarkSetupScreen(payload, ui, guard)}
     `;
   }
 
@@ -1229,6 +2097,12 @@ export function renderOptimizerWorkspace(
       return `
         ${renderOptimizerPillBar(opt, { ...ui, view: "cloud" }, 0, false, exportPdfBtn)}
         ${renderOptimizerCloudScreen(payload, ui, guard)}
+      `;
+    }
+    if (!benchConfirmed) {
+      return `
+        ${renderOptimizerPillBar(opt, { ...ui, view: "benchmark-setup" }, 0, false, exportPdfBtn)}
+        ${renderBenchmarkSetupScreen(payload, ui, guard)}
       `;
     }
 
