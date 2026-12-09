@@ -90,8 +90,18 @@ Every candidate milestone submitted to the **Clean-Room Evaluator** MUST pass AL
 | **Stage D** | UI Visual, Interactive & Console/Network Parity ($I_{\text{UI}}$) *(when `has_ui=true`)* | Every UI view, layout check, interactive flow passes; visual diff within strict anti-aliasing tolerance; 0 new console/page/network errors | Log `--ui-failed --ui-failures '[...]'` → `REGRESSION_NEEDS_REPAIR` |
 | **Stage E** | Lossless Output-Quality Parity ($I_{\text{qual}}$) *(mandatory unless user explicitly opted in)* | Rendered output, frames, audio, exports, or numerical accuracy match baseline with zero degradation | Log `--quality-failed --quality-failures '[...]'` → `QUALITY_DEGRADATION_REJECTED` (NEVER promoted; yardstick invalidated) |
 
-**Anti-Skip Enforcement in `dd_campaign.py`**:
-The Evaluator CANNOT log a passing non-baseline evaluation unless it explicitly supplies `--func-verified`, `--quality-verified` (when lossless quality is enforced, the default), AND `--ui-verified` (when `has_ui=true`). Omitting any required flag returns exit code `2`.
+**Mechanical Anti-Skip Enforcement in `dd_campaign.py` (Zero Honor-System Bypass):**
+1. **Auto-UI on GUI Platforms:** `init` automatically sets `has_ui = True` on `web`, `macos`, `windows`, and `ios` (only `--no-ui` explicitly opts out for genuine headless/CLI tools) and **mechanically requires** non-empty `--surrounding-check-cmd` (always) and `--ui-check-cmd` (whenever `has_ui = True`).
+2. **Non-Empty Phase 0 Baseline:** `record-baseline` rejects empty `--surrounding-features`, empty `--ui-checks` (when `has_ui = True`), or empty `--quality-checks` (when lossless quality is enforced).
+3. **Mandatory Executed Verification Receipt per Iteration (`verify-iteration`):** Before logging ANY non-baseline passing evaluation, the Clean-Room Evaluator MUST run:
+   ```bash
+   python3 "$OPT_CLI" verify-iteration \
+     --campaign-dir "$CAMPAIGN_DIR" \
+     --snapshot-hash <HASH> \
+     --worktree <CLEANROOM_WORKTREE>
+   ```
+   `verify-iteration` verifies the worktree's allowlisted files match `<HASH>` (`SNAPSHOT_HASH_MISMATCH` otherwise), executes Stage A (`cleanroom-audit`), Stage B (`correctness_cmd`), Stage C (`surrounding_check_cmd`), Stage D (`ui_check_cmd`), and Stage E (`quality_check_cmd`), and writes a tamper-evident SHA-256 receipt to `verification_receipts/<HASH>.json` bound to the frozen contract fingerprint. Both `record-eval` and `victory-check` reject (`exit 2`) any passing iteration lacking a valid passing receipt (as well as omitting `--func-verified`, `--quality-verified`, or `--ui-verified`).
+4. **Inner-Loop Smoke Guard on Worker Yardsticks:** `register-yardstick` rejects any worker proxy yardstick that lacks `--includes-regression-smoke` (and `--includes-quality-guard` under lossless mode) so broken features and UI regressions are caught during fast inner-loop edits.
 
 ---
 

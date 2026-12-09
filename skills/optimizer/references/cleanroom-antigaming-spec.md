@@ -55,12 +55,9 @@ Every diff staged by the **Clean-Room Evaluator** and audited by the **Victory A
 When the campaign stops (budget reached, target metric achieved, or user requests stop):
 1. Victory Auditor runs `dd_campaign.py select-best` and confirms the winning snapshot has $\ge 2\text{–}3$ independent clean-room re-evaluations.
 2. Victory Auditor stages ONLY the winning snapshot's allowlisted diff onto a fresh clean copy of $x_0$ and re-executes:
-   - `dd_campaign.py cleanroom-audit`
-   - Full unit & integration test suite ($C_{\text{unit}}$)
+   - `dd_campaign.py verify-iteration --campaign-dir .duodiscover --snapshot-hash <WIN_HASH> --worktree <STAGED_WS>` (mechanically runs Stage A `cleanroom-audit`, Stage B unit/integration tests $C_{\text{unit}}$, Stage C Surrounding Functionality Suite $I_{\text{func}}$, Stage D UI Parity Suite $I_{\text{UI}}$ when `has_ui=true`, and Stage E Lossless Quality Parity $I_{\text{qual}}$, refreshing the tamper-evident SHA-256 verification receipt)
    - Repeated canonical benchmarks ($R_{\text{perf}}$, reporting median + Student-$t$ LCB)
-   - Full Surrounding Functionality Suite ($I_{\text{func}}$)
-   - Full UI Visual, Layout, Interactive & Console/Network Parity Suite ($I_{\text{UI}}$, when `has_ui=true`)
-   - `dd_campaign.py victory-check --campaign-dir .duodiscover --worktree <STAGED_WS> --min-reevals 2`
+   - `dd_campaign.py victory-check --campaign-dir .duodiscover --worktree <STAGED_WS> --min-reevals 2` (verifies ledger hash chain, allowlist diff audit, locked benchmark SHA-256 digests, AND the winning snapshot's SHA-256 iteration verification receipt!)
 3. **On `CONFIRM`**: Publish ONLY the audited allowlisted diff to the user's workspace and present the provenance report (baseline vs. final median & LCB speedup, ledger summary, zero-regression verification evidence, and diff summary).
 4. **On `REJECT`**:
    - **Never** publish the rejected diff!

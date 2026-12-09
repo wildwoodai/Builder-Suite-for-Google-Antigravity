@@ -64,7 +64,7 @@ When executing directly in the main Antigravity session (using `define_subagent`
 - **Loop**:
   1. Profile codebase on your assigned starting snapshot; select an uncovered target $T$ with estimated score share $w_T$ (Amdahl ceiling $1/(1-w_T)$).
   2. Co-design a 20×–50× faster local yardstick $g_T$ in your scratch directory (NOT in allowlisted source!) that includes a fast (<5s) local correctness + adjacent-feature/UI smoke check.
-  3. Register via `dd_campaign.py register-yardstick`.
+  3. Register via `dd_campaign.py register-yardstick --includes-regression-smoke --includes-quality-guard ...` (mechanically enforced — yardsticks without a local regression smoke guard and lossless quality guard are rejected).
   4. Fast inner loop: hypothesize structural/algorithmic improvement → edit → score with $g_T$ → keep if gain clears local noise, revert otherwise → log via `dd_campaign.py record-yardstick-eval`.
   5. When a genuine milestone is reached (or after a meaningful structural rewrite), capture SHA-256 snapshot via `dd_campaign.py snapshot` and message Orchestrator with `(snapshot_hash, target_id, yardstick_id, yardstick_score, summary_of_change)`.
   6. If Orchestrator notifies `INVALIDATED`: rebuild $g_T$ in place (keeping your branch & lessons); if `INVALIDATED_SWITCH_KIND`: switch to a strictly different yardstick kind (`reduced-inputs`, `profiling-harness`, `filtered-tests`, `static-cost-model`).
@@ -74,12 +74,14 @@ When executing directly in the main Antigravity session (using `define_subagent`
 - **Procedure per submission**:
   1. Reset `.duodiscover/cleanroom_wt/` cleanly to pristine baseline $x_0$.
   2. Apply ONLY `.duodiscover/snapshots/<HASH>/allowlist.patch`.
-  3. Run **Stage A**: `dd_campaign.py cleanroom-audit --campaign-dir .duodiscover --diff-file ...`. If `REJECT`, record `--audit-failed` and stop.
-  4. Run **Stage B**: Core unit/integration tests + canonical true benchmark. Record exact wall-clock seconds and raw/median score. If tests fail, record `--failed` and stop.
-  5. Run **Stage C**: Surrounding functionality verification suite against `baseline_manifest.json`. Record exact failing feature IDs if any fail.
-  6. Run **Stage D** *(if `has_ui=true`)*: UI visual/layout/interactive/console/network verification against `baseline_artifacts/`. Record exact failing UI views, screenshot diff paths, or new console/network errors if any fail.
-  7. Append the single authoritative result via `dd_campaign.py record-eval` (with `--func-verified`/`--func-failed`, `--ui-verified`/`--ui-failed`, and `--yardstick-id`).
-  8. Report structured verdict + automatic fidelity-test output back to Orchestrator.
+  3. Run **Mechanically Executed Stages A, B (correctness), C (surrounding features), D (UI parity), and E (quality parity)** in one tamper-evident step:
+     ```bash
+     python3 "$OPT_CLI" verify-iteration --campaign-dir .duodiscover --snapshot-hash <HASH> --worktree .duodiscover/cleanroom_wt
+     ```
+     This verifies the worktree matches `<HASH>`, executes `cleanroom-audit` + `correctness_cmd` + `surrounding_check_cmd` + `ui_check_cmd` + `quality_check_cmd`, and writes a SHA-256 verification receipt to `verification_receipts/<HASH>.json` (required by both `record-eval` and `victory-check`).
+  4. Run the canonical true benchmark ($R_{\text{perf}}$) and record exact wall-clock seconds and raw/median score.
+  5. Append the single authoritative result via `dd_campaign.py record-eval` using the flags reported by `verify-iteration` (`--func-verified`/`--func-failed`, `--ui-verified`/`--ui-failed`, `--quality-verified`/`--quality-failed`, `--audit-failed`, `--failed`, and `--yardstick-id`). If Stage C or D failed, record exact failing feature/UI IDs so the bandit dispatches a bounded Repair Worker.
+  6. Report structured verdict + automatic fidelity-test output back to Orchestrator.
 
 ### 3. `dd-repair-worker` (Keep-Gains-Fix-Regressions Specialist)
 - **Tools**: Write + Terminal, isolated worktree seeded from `<REGRESSED_SNAPSHOT_HASH>`.

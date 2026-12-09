@@ -4970,7 +4970,7 @@ export class BuilderSuiteManager {
     return bestIso || stateObj?.updated_at || "";
   }
 
-  optExportPdf({ projectScope = null, campaignDir = "", outputPath = "", openAfterExport = true } = {}) {
+  async optExportPdf({ projectScope = null, campaignDir = "", outputPath = "", openAfterExport = true } = {}) {
     const payload = this.buildUnifiedPayload({
       projectScope,
       optOpts: { campaignDir: campaignDir || undefined },
@@ -4993,7 +4993,7 @@ export class BuilderSuiteManager {
           path.join(this.dataDir, "optimizer", scopeKey),
         ]
       : [];
-    return exportOptimizerReportPdf({
+    return await exportOptimizerReportPdf({
       project: payload.project,
       workflow: payload.workflow,
       optimizer: payload.optimizer,

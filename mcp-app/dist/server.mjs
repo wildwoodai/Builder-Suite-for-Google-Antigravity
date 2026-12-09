@@ -38397,20 +38397,1273 @@ async function pickFolderNative() {
   };
 }
 
+// src/pdf-exporter.mjs
+import crypto from "node:crypto";
+import fs2 from "node:fs";
+import os from "node:os";
+import path2 from "node:path";
+import { spawn, spawnSync } from "node:child_process";
+import { pathToFileURL } from "node:url";
+var MAX_SYMLINK_HOPS2 = 16;
+var ORPHAN_PROFILE_RE = /^(?:bs-pdf-chrome-|mqa-chrome-profile-|bs-[a-z0-9_-]*chrome-)/i;
+var activePdfChromeProcs = /* @__PURE__ */ new Map();
+var pdfExitCleanupInstalled = false;
+function killProcessTreeSync(pid, sig = "SIGKILL") {
+  if (!Number.isInteger(pid) || pid <= 1) return;
+  if (process.platform === "win32") {
+    try {
+      spawnSync("taskkill", ["/PID", String(pid), "/T", "/F"], { stdio: "ignore", timeout: 3e3 });
+      return;
+    } catch {
+    }
+  } else {
+    try {
+      process.kill(-pid, sig);
+      return;
+    } catch {
+    }
+  }
+  try {
+    process.kill(pid, sig);
+  } catch {
+  }
+}
+function cleanupActivePdfChromeSync() {
+  for (const [pid, meta3] of Array.from(activePdfChromeProcs.entries())) {
+    killProcessTreeSync(pid, "SIGKILL");
+    if (meta3?.profileDir) {
+      try {
+        fs2.rmSync(meta3.profileDir, { recursive: true, force: true });
+      } catch {
+      }
+    }
+    activePdfChromeProcs.delete(pid);
+  }
+}
+function installPdfExitCleanup() {
+  if (pdfExitCleanupInstalled) return;
+  pdfExitCleanupInstalled = true;
+  process.on("exit", () => cleanupActivePdfChromeSync());
+  for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"]) {
+    process.on(sig, () => {
+      cleanupActivePdfChromeSync();
+      if (process.listenerCount(sig) <= 1) {
+        process.exit(sig === "SIGINT" ? 130 : sig === "SIGHUP" ? 129 : 143);
+      }
+    });
+  }
+}
+function reapOrphanedBuilderSuiteChrome() {
+  if (process.platform === "win32") return { reapedPids: [], removedDirs: [] };
+  const tmpRoots = /* @__PURE__ */ new Set();
+  for (const raw of [os.tmpdir(), "/tmp"]) {
+    if (!raw) continue;
+    tmpRoots.add(path2.resolve(raw));
+    try {
+      tmpRoots.add(fs2.realpathSync(raw));
+    } catch {
+    }
+  }
+  const isInsideTmp = (dirPath) => {
+    if (!dirPath) return false;
+    const resolved = path2.resolve(dirPath);
+    for (const root of tmpRoots) {
+      const rel = path2.relative(root, resolved);
+      if (rel && !rel.startsWith("..") && !path2.isAbsolute(rel)) {
+        const topSeg = rel.split(path2.sep)[0] || "";
+        if (ORPHAN_PROFILE_RE.test(topSeg)) return true;
+      }
+    }
+    return false;
+  };
+  let psOut = "";
+  try {
+    const r2 = spawnSync("ps", ["-axo", "pid=,ppid=,command="], { encoding: "utf8", timeout: 3e3 });
+    if (r2.status !== 0 || !r2.stdout) return { reapedPids: [], removedDirs: [] };
+    psOut = r2.stdout;
+  } catch {
+    return { reapedPids: [], removedDirs: [] };
+  }
+  const orphanRoots = /* @__PURE__ */ new Set();
+  const orphanProfileDirs = /* @__PURE__ */ new Set();
+  const rows = [];
+  for (const line of psOut.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const m2 = trimmed.match(/^(\d+)\s+(\d+)\s+(.*)$/);
+    if (!m2) continue;
+    const pid = Number(m2[1]);
+    const ppid = Number(m2[2]);
+    const cmd = m2[3];
+    rows.push({ pid, ppid, cmd });
+    if (ppid !== 1 || activePdfChromeProcs.has(pid)) continue;
+    if (!/(?:Chrome|Chromium|chrome-headless-shell)/i.test(cmd)) continue;
+    const udm = cmd.match(/--user-data-dir=([^\s]+)/);
+    if (!udm) continue;
+    if (isInsideTmp(udm[1]) && (cmd.includes("--headless") || cmd.includes("--type="))) {
+      orphanRoots.add(pid);
+      orphanProfileDirs.add(udm[1]);
+    }
+  }
+  if (orphanRoots.size === 0) return { reapedPids: [], removedDirs: [] };
+  const toKill = new Set(orphanRoots);
+  for (const row of rows) {
+    if (orphanRoots.has(row.ppid)) {
+      toKill.add(row.pid);
+    } else {
+      const udm = row.cmd.match(/--user-data-dir=([^\s]+)/);
+      if (udm && orphanProfileDirs.has(udm[1]) && !activePdfChromeProcs.has(row.pid)) {
+        toKill.add(row.pid);
+      }
+    }
+  }
+  const reapedPids = [];
+  for (const pid of toKill) {
+    try {
+      process.kill(pid, "SIGKILL");
+      reapedPids.push(pid);
+    } catch {
+    }
+  }
+  const removedDirs = [];
+  for (const dir of orphanProfileDirs) {
+    try {
+      if (fs2.existsSync(dir)) {
+        fs2.rmSync(dir, { recursive: true, force: true });
+        removedDirs.push(dir);
+      }
+    } catch {
+    }
+  }
+  return { reapedPids, removedDirs };
+}
+function canonicalPath2(p2) {
+  if (!p2 || typeof p2 !== "string") return "";
+  const trimmed = p2.trim();
+  if (!trimmed || trimmed.includes("\0")) return "";
+  let current = path2.resolve(trimmed);
+  let symlinkCount = 0;
+  while (true) {
+    const parsed = path2.parse(current);
+    const root = parsed.root;
+    const rest = current.slice(root.length);
+    const segments = rest.split(/[\\/]+/).filter(Boolean);
+    let built = root;
+    let restarted = false;
+    for (let i = 0; i < segments.length; i++) {
+      const next = path2.join(built, segments[i]);
+      let lst = null;
+      try {
+        lst = fs2.lstatSync(next);
+      } catch (err) {
+        if (err && err.code === "ELOOP") return "";
+        return path2.normalize(path2.join(next, ...segments.slice(i + 1)));
+      }
+      if (lst.isSymbolicLink()) {
+        symlinkCount += 1;
+        if (symlinkCount > MAX_SYMLINK_HOPS2) return "";
+        let linkTarget;
+        try {
+          linkTarget = fs2.readlinkSync(next);
+        } catch {
+          return "";
+        }
+        const resolvedTarget = path2.resolve(path2.dirname(next), linkTarget);
+        const remaining = segments.slice(i + 1);
+        current = remaining.length > 0 ? path2.join(resolvedTarget, ...remaining) : resolvedTarget;
+        restarted = true;
+        break;
+      }
+      built = next;
+    }
+    if (!restarted) {
+      try {
+        return fs2.realpathSync(built);
+      } catch {
+        return path2.normalize(built);
+      }
+    }
+  }
+}
+function assertNotSymlink(filePath) {
+  try {
+    if (fs2.lstatSync(filePath).isSymbolicLink()) {
+      throw new Error(`Forbidden: refusing to write through symlink: ${filePath}`);
+    }
+  } catch (err) {
+    if (err && err.code !== "ENOENT") throw err;
+  }
+}
+function isInsideRoot2(targetPath, rootDir) {
+  if (!targetPath || !rootDir) return false;
+  const root = canonicalPath2(rootDir);
+  const target = canonicalPath2(targetPath);
+  if (!root || !target) return false;
+  const cmpRoot = process.platform === "win32" || process.platform === "darwin" ? root.toLowerCase() : root;
+  const cmpTarget = process.platform === "win32" || process.platform === "darwin" ? target.toLowerCase() : target;
+  const rel = path2.relative(cmpRoot, cmpTarget);
+  return rel === "" || !rel.startsWith("..") && !path2.isAbsolute(rel);
+}
+function esc2(val) {
+  return String(val ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+}
+function slugify2(str) {
+  return String(str || "project").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 48) || "project";
+}
+function isCompositeIndexUnit(unit, metricName) {
+  return /\bindex\b|x0\s*=\s*100|composite|weighted/i.test(`${unit || ""} ${metricName || ""}`);
+}
+function formatGainBadge(f2) {
+  const raw = String(f2?.roi_verdict || "").trim();
+  const norm = raw.toLowerCase();
+  if (norm === "high" || norm === "high roi" || norm === "high gain" || norm === "strong") {
+    return { label: "High Gain", cls: "pill-success" };
+  }
+  if (norm === "medium" || norm === "med" || norm === "moderate" || norm === "medium roi" || norm === "moderate gain") {
+    return { label: "Moderate Gain", cls: "pill-royal" };
+  }
+  if (norm === "low" || norm === "small" || norm === "low roi" || norm === "small gain") {
+    return { label: "Small Gain", cls: "pill-warning" };
+  }
+  if (norm === "skip" || norm === "none" || norm === "noise" || f2?.recommended === false) {
+    return { label: "Skip (Low ROI)", cls: "pill-warning" };
+  }
+  return {
+    label: raw || (f2?.recommended ? "High Gain" : "Skip (Low ROI)"),
+    cls: f2?.recommended ? "pill-success" : "pill-warning"
+  };
+}
+function formatReadableDate(iso) {
+  if (!iso) return (/* @__PURE__ */ new Date()).toLocaleString();
+  const d2 = new Date(iso);
+  if (Number.isNaN(d2.getTime())) return String(iso);
+  return d2.toLocaleString(void 0, {
+    year: "numeric",
+    month: "short",
+    day: "numeric",
+    hour: "numeric",
+    minute: "2-digit"
+  });
+}
+function findPlaywrightHeadlessShell() {
+  const cacheRoots = process.platform === "darwin" ? [path2.join(os.homedir(), "Library", "Caches", "ms-playwright")] : process.platform === "linux" ? [path2.join(os.homedir(), ".cache", "ms-playwright")] : [];
+  for (const root of cacheRoots) {
+    if (!fs2.existsSync(root)) continue;
+    try {
+      const dirs = fs2.readdirSync(root).filter((d2) => d2.startsWith("chromium_headless_shell-")).sort().reverse();
+      for (const d2 of dirs) {
+        const base = path2.join(root, d2);
+        const subdirs = process.platform === "darwin" ? ["chrome-headless-shell-mac-arm64", "chrome-headless-shell-mac-x64", "chrome-mac"] : ["chrome-linux", "chrome-headless-shell-linux64"];
+        for (const sub of subdirs) {
+          const bin = path2.join(base, sub, "chrome-headless-shell");
+          if (fs2.existsSync(bin) && fs2.statSync(bin).isFile()) {
+            return { path: bin, isHeadlessShell: true };
+          }
+        }
+      }
+    } catch {
+    }
+  }
+  return null;
+}
+function findChromeBinary() {
+  const headlessShell = findPlaywrightHeadlessShell();
+  if (headlessShell) return headlessShell;
+  const candidates = process.platform === "darwin" ? [
+    // Prefer Chromium over branded Google Chrome on macOS so LaunchServices never sees com.google.Chrome
+    "/Applications/Chromium.app/Contents/MacOS/Chromium",
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+    "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser"
+  ] : process.platform === "win32" ? [
+    path2.join(process.env["PROGRAMFILES"] || "C:\\Program Files", "Google", "Chrome", "Application", "chrome.exe"),
+    path2.join(process.env["PROGRAMFILES(X86)"] || "C:\\Program Files (x86)", "Google", "Chrome", "Application", "chrome.exe"),
+    path2.join(process.env["LOCALAPPDATA"] || "", "Google", "Chrome", "Application", "chrome.exe"),
+    path2.join(process.env["PROGRAMFILES(X86)"] || "C:\\Program Files (x86)", "Microsoft", "Edge", "Application", "msedge.exe")
+  ] : [
+    "/usr/bin/chromium",
+    "/usr/bin/chromium-browser",
+    "/snap/bin/chromium",
+    "/usr/bin/google-chrome",
+    "/usr/bin/google-chrome-stable"
+  ];
+  for (const c of candidates) {
+    if (c && fs2.existsSync(c)) return { path: c, isHeadlessShell: false };
+  }
+  return null;
+}
+async function runHeadlessPdfExport(chromeInfo, { tmpHtml, tmpOut, profileDir, timeoutMs = 3e4 }) {
+  installPdfExitCleanup();
+  const args = [
+    ...chromeInfo.isHeadlessShell ? [] : ["--headless=new"],
+    "--disable-gpu",
+    "--no-sandbox",
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--disable-extensions",
+    "--disable-sync",
+    "--disable-background-networking",
+    `--user-data-dir=${profileDir}`,
+    "--no-pdf-header-footer",
+    `--print-to-pdf=${tmpOut}`,
+    pathToFileURL(tmpHtml).href
+  ];
+  const proc = spawn(chromeInfo.path, args, {
+    stdio: ["ignore", "pipe", "pipe"],
+    detached: process.platform !== "win32"
+  });
+  activePdfChromeProcs.set(proc.pid, { profileDir });
+  let stderrBuf = "";
+  proc.stderr?.on("data", (c) => {
+    stderrBuf += c.toString("utf8");
+    if (stderrBuf.length > 8192) stderrBuf = stderrBuf.slice(-4096);
+  });
+  let timedOut = false;
+  let timer = null;
+  try {
+    await new Promise((resolve, reject) => {
+      timer = setTimeout(() => {
+        timedOut = true;
+        killProcessTreeSync(proc.pid, "SIGTERM");
+        setTimeout(() => killProcessTreeSync(proc.pid, "SIGKILL"), 1200).unref();
+      }, timeoutMs);
+      proc.once("error", (err) => reject(err));
+      proc.once("exit", (code, signal) => {
+        if (timedOut) {
+          reject(new Error(`Headless PDF export timed out after ${timeoutMs}ms.`));
+        } else if (code !== 0) {
+          reject(new Error(`Headless PDF export failed (code=${code}, signal=${signal || "none"}): ${stderrBuf.trim()}`));
+        } else {
+          resolve();
+        }
+      });
+    });
+  } finally {
+    if (timer) clearTimeout(timer);
+    killProcessTreeSync(proc.pid, "SIGKILL");
+    activePdfChromeProcs.delete(proc.pid);
+  }
+}
+function formatTradeoffPriorityLabel(priority) {
+  switch (String(priority || "pareto-choose")) {
+    case "performance":
+      return "Speed Wins Ties";
+    case "efficiency":
+      return "Hardware Efficiency Wins Ties";
+    case "cost":
+      return "Lower Cloud Bills Win Ties";
+    case "pareto-choose":
+    default:
+      return "Show Side-by-Side Trade-Offs (Decide Per Target)";
+  }
+}
+function formatCloudAuthBadge(authStatus) {
+  switch (String(authStatus || "")) {
+    case "signed-in":
+      return { label: "Signed In \u2713", cls: "pill-success" };
+    case "api-key-present":
+      return { label: "API Key Present", cls: "pill-royal" };
+    case "not-signed-in":
+      return { label: "Not Signed In", cls: "pill-warning" };
+    case "cli-missing":
+      return { label: "CLI Not Installed", cls: "pill-warning" };
+    case "dashboard-only":
+    default:
+      return { label: "Dashboard Billing", cls: "" };
+  }
+}
+function formatUsdMonthly(val) {
+  if (val === null || val === void 0 || val === "") return "\u2014";
+  const n = Number(val);
+  if (!Number.isFinite(n) || n < 0) return "\u2014";
+  return `$${n.toLocaleString("en-US", { maximumFractionDigits: n % 1 === 0 ? 0 : 2 })}/mo`;
+}
+function buildOptimizerReportHtml({ project, workflow, optimizer }) {
+  const projectName = optimizer?.contract?.project_name || project?.projectName || "Project";
+  const platformLabel = project?.platformLabel || project?.platform || "App";
+  const scopeLabel = workflow?.optimizerScope === "entire-app" ? "Entire App Scope" : workflow?.tools?.featureBuilder ? "Task-Related Area Scope" : "Focused Module Scope";
+  const criteria = optimizer?.criteria || null;
+  const cloudBaselines = optimizer?.cloudBaselines || null;
+  const cloudProviders = Array.isArray(cloudBaselines?.providers) ? cloudBaselines.providers : [];
+  const dossier = optimizer?.research_dossier || null;
+  const survey = dossier?.codebase_survey || null;
+  const findings = Array.isArray(dossier?.research_findings) ? dossier.research_findings : [];
+  const rejected = Array.isArray(dossier?.rejected_ideas) ? dossier.rejected_ideas : [];
+  const stats = dossier?.stats || {};
+  const items = Array.isArray(optimizer?.discovery?.items) ? optimizer.discovery.items : [];
+  const options = Array.isArray(optimizer?.discovery?.options) ? optimizer.discovery.options : [];
+  const goals = optimizer?.goals || null;
+  const forecasts = Array.isArray(goals?.project_forecasts) ? goals.project_forecasts : [];
+  const wins = Array.isArray(optimizer?.wins) ? optimizer.wins : [];
+  const activeGoalLabels = [];
+  if (criteria?.goals?.performance) activeGoalLabels.push("Improve Performance");
+  if (criteria?.goals?.efficiency) activeGoalLabels.push("Improve Efficiency");
+  if (criteria?.goals?.cost) activeGoalLabels.push("Lower Costs");
+  const showCriteriaOrCloud = Boolean(criteria?.confirmed || cloudProviders.length > 0);
+  const perTargetPicks = criteria?.perTargetTradeoffs && typeof criteria.perTargetTradeoffs === "object" ? Object.entries(criteria.perTargetTradeoffs).filter(([k2, v2]) => k2 && v2) : [];
+  const totalTrackedMonthlySpend = cloudProviders.filter((p2) => !p2?.skipped && Number.isFinite(Number(p2?.monthlySpendUsd))).reduce((sum, p2) => sum + Number(p2.monthlySpendUsd), 0);
+  const hasAnyMonthlySpend = cloudProviders.some(
+    (p2) => !p2?.skipped && p2?.monthlySpendUsd !== null && p2?.monthlySpendUsd !== void 0 && Number.isFinite(Number(p2.monthlySpendUsd))
+  );
+  const criteriaAndCloudHtml = showCriteriaOrCloud ? `
+    <section class="section">
+      <h2>Optimization Goals, Trade-Off Priority &amp; Cloud Usage Baselines</h2>
+      <div class="card avoid-break" style="gap:9px;">
+        <div class="card-head">
+          <div>
+            <div class="mini-label">Confirmed Optimization Criteria</div>
+            <div class="chip-row" style="margin-top:4px;">
+              ${activeGoalLabels.length ? activeGoalLabels.map((lbl) => `<span class="pill ${lbl === "Lower Costs" ? "pill-success" : "pill-royal"}">${esc2(lbl)}</span>`).join("") : `<span class="pill">Performance (Default)</span>`}
+            </div>
+          </div>
+          <div style="text-align:right;">
+            <div class="mini-label">Trade-Off Tie-Breaker</div>
+            <span class="pill pill-royal">${esc2(formatTradeoffPriorityLabel(criteria?.tradeoffPriority))}</span>
+          </div>
+        </div>
+        ${criteria?.notes ? `
+            <div class="sub-box">
+              <div class="mini-label">Guardrails &amp; Constraints</div>
+              <div class="small-text">${esc2(criteria.notes)}</div>
+            </div>
+          ` : ""}
+        ${perTargetPicks.length ? `
+            <div class="sub-box">
+              <div class="mini-label">Per-Target Trade-Off Selections</div>
+              <div class="chip-row" style="margin-top:3px;">
+                ${perTargetPicks.map(([tid, optId]) => {
+    const matchedItem = items.find((it) => it.id === tid);
+    const matchedOpt = Array.isArray(matchedItem?.tradeoff_options) ? matchedItem.tradeoff_options.find((o) => o.id === optId) : null;
+    const itemLabel = matchedItem?.title || tid;
+    const optLabel = matchedOpt?.label || optId;
+    return `<span class="pill pill-royal">${esc2(itemLabel)}: ${esc2(optLabel)}</span>`;
+  }).join("")}
+              </div>
+            </div>
+          ` : ""}
+        ${cloudProviders.length > 0 || cloudBaselines?.customMonthlyBudgetUsd != null || cloudBaselines?.billingNotes ? `
+            <div style="margin-top:2px;">
+              <div class="card-head" style="margin-bottom:6px;align-items:center;">
+                <div class="mini-label" style="margin:0;">Cloud &amp; Metered API Usage Baselines</div>
+                <div class="chip-row">
+                  <span class="pill ${cloudBaselines?.baselineMode === "live-cloud" ? "pill-success" : "pill-warning"}">${esc2(
+    cloudBaselines?.baselineMode === "live-cloud" ? "Live Cloud Telemetry" : "Code & Spend Estimates Only"
+  )}</span>
+                  ${hasAnyMonthlySpend ? `<span class="pill pill-royal">Tracked Spend: ${esc2(formatUsdMonthly(totalTrackedMonthlySpend))}</span>` : ""}
+                  ${cloudBaselines?.customMonthlyBudgetUsd != null ? `<span class="pill">Budget Target: ${esc2(formatUsdMonthly(cloudBaselines.customMonthlyBudgetUsd))}</span>` : ""}
+                </div>
+              </div>
+              ${cloudProviders.length > 0 ? `
+                <table class="roi-table">
+                  <thead>
+                    <tr>
+                      <th style="width:24%;">Provider</th>
+                      <th style="width:24%;">Detected Services</th>
+                      <th style="width:24%;">Sign-In Status</th>
+                      <th style="width:28%;">Est. Monthly Spend &amp; Usage</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    ${cloudProviders.map((p2) => {
+    const badge = formatCloudAuthBadge(p2?.authStatus);
+    const services = Array.isArray(p2?.detectedServices) ? p2.detectedServices : [];
+    return `
+                        <tr class="avoid-break"${p2?.skipped ? ` style="opacity:0.65;"` : ""}>
+                          <td>
+                            <div class="td-title">${esc2(p2?.name || p2?.id || "Provider")}</div>
+                            <div class="chip-row" style="margin-top:3px;">
+                              <span class="pill">${p2?.detectedInCode ? "Auto-detected" : "Added manually"}</span>
+                              ${p2?.skipped ? `<span class="pill pill-warning">Skipped</span>` : ""}
+                            </div>
+                          </td>
+                          <td>
+                            ${services.length ? `<div class="chip-row">${services.map((s) => `<span class="pill">${esc2(s)}</span>`).join("")}</div>` : `<span class="td-sub">\u2014</span>`}
+                          </td>
+                          <td>
+                            <span class="pill ${badge.cls}">${esc2(badge.label)}</span>
+                            ${p2?.accountLabel ? `<div class="td-sub" style="margin-top:3px;">${esc2(p2.accountLabel)}</div>` : ""}
+                          </td>
+                          <td>
+                            <div class="td-title mono">${esc2(formatUsdMonthly(p2?.monthlySpendUsd))}</div>
+                            ${p2?.usageSummary ? `<div class="td-sub">${esc2(p2.usageSummary)}</div>` : ""}
+                          </td>
+                        </tr>
+                      `;
+  }).join("")}
+                  </tbody>
+                </table>
+              ` : ""}
+              ${cloudBaselines?.billingNotes ? `
+                  <div class="sub-box" style="margin-top:8px;">
+                    <div class="mini-label">Billing &amp; Usage Notes</div>
+                    <div class="small-text">${esc2(cloudBaselines.billingNotes)}</div>
+                  </div>
+                ` : ""}
+            </div>
+          ` : ""}
+      </div>
+    </section>
+  ` : "";
+  const unit = String(goals?.unit || "").trim();
+  const isComposite = isCompositeIndexUnit(unit, goals?.metric_name);
+  const isMinimize = String(goals?.direction || "").toLowerCase() === "minimize";
+  let baselineText = "Not measured yet";
+  if (optimizer?.baseline_raw_median != null && !isComposite) {
+    baselineText = `${optimizer.baseline_raw_median}${unit ? ` ${unit}` : ""}`;
+  } else if (forecasts.length > 0) {
+    baselineText = `${forecasts.length} target${forecasts.length === 1 ? "" : "s"} measured`;
+  } else if (goals?.baseline_value != null && !isComposite) {
+    baselineText = `${goals.baseline_value}${unit ? ` ${unit}` : ""}`;
+  }
+  let bestText = "Not run yet";
+  if (optimizer?.best_lcb?.median_raw_score != null) {
+    if (isComposite && optimizer?.baseline_raw_median) {
+      const base = Number(optimizer.baseline_raw_median);
+      const best = Number(optimizer.best_lcb.median_raw_score);
+      const pct = base > 0 ? Math.round((isMinimize ? base - best : best - base) / base * 100) : 0;
+      bestText = `${pct}% avg ${isMinimize ? "reduction" : "speedup"}`;
+    } else {
+      bestText = `${optimizer.best_lcb.median_raw_score}${unit ? ` ${unit}` : ""}`;
+    }
+  }
+  const modestPct = Math.round(Math.abs(Number(goals?.modest?.pct_improvement ?? 0)));
+  const ambitiousPct = Math.round(Math.abs(Number(goals?.ambitious?.pct_improvement ?? 0)));
+  const modestPill = isComposite ? `~${modestPct}% avg ${isMinimize ? "reduction" : "speedup"}` : `${goals?.baseline_value ?? ""} \u2192 ${goals?.modest?.target_value ?? ""} ${unit} (${isMinimize ? "-" : "+"}${modestPct}%)`.trim();
+  const ambitiousPill = isComposite ? `~${ambitiousPct}% avg ${isMinimize ? "reduction" : "speedup"}` : `${goals?.baseline_value ?? ""} \u2192 ${goals?.ambitious?.target_value ?? ""} ${unit} (${isMinimize ? "-" : "+"}${ambitiousPct}%)`.trim();
+  const recordedAt = formatReadableDate(optimizer?.assessment_recorded_at || optimizer?.updated_at);
+  const exportedAt = formatReadableDate((/* @__PURE__ */ new Date()).toISOString());
+  const targetsHtml = items.length ? `
+    <section class="section">
+      <div class="section-head">
+        <h2>1. Research-Backed Optimization Targets (${items.length})</h2>
+        ${options.length ? `<div class="chip-row">${options.map((o) => `<span class="pill pill-royal">${esc2(o.label || o.id)} (${(o.includes_items || []).length})</span>`).join("")}</div>` : ""}
+      </div>
+      <div class="card-grid-2">
+        ${items.map((it, idx) => {
+    const mechs = Array.isArray(it.researched_mechanisms) ? it.researched_mechanisms : [];
+    const impacts = it.criteria_impacts && typeof it.criteria_impacts === "object" ? it.criteria_impacts : null;
+    const impactPills = impacts ? [
+      impacts.performance === "improves" ? `<span class="pill pill-royal">+Speed</span>` : impacts.performance === "tradeoff" ? `<span class="pill pill-warning">Speed Trade-Off</span>` : "",
+      impacts.efficiency === "improves" ? `<span class="pill pill-royal">+Efficiency</span>` : impacts.efficiency === "tradeoff" ? `<span class="pill pill-warning">Efficiency Trade-Off</span>` : "",
+      impacts.cost === "improves" ? `<span class="pill pill-success">-Cloud Bill</span>` : impacts.cost === "tradeoff" ? `<span class="pill pill-warning">Cost Trade-Off</span>` : ""
+    ].filter(Boolean) : [];
+    const chosenOptId = criteria?.perTargetTradeoffs?.[it.id] || "";
+    const chosenOpt = chosenOptId && Array.isArray(it.tradeoff_options) ? it.tradeoff_options.find((o) => o.id === chosenOptId) : null;
+    return `
+            <article class="card avoid-break">
+              <div class="card-head">
+                <div class="card-title"><span class="idx-badge">${idx + 1}</span>${esc2(it.title || it.id)}</div>
+                <span class="pill pill-royal">${esc2(it.category || "codebase")}</span>
+              </div>
+              <p class="body-text">${esc2(it.benchmark_summary || "")}</p>
+              ${impactPills.length ? `<div class="chip-row">${impactPills.join("")}</div>` : ""}
+              ${chosenOpt ? `<div class="sub-box"><div class="mini-label">Chosen Trade-Off Direction</div><div class="small-text"><strong>${esc2(chosenOpt.label)}:</strong> ${esc2(chosenOpt.gains || "")}${chosenOpt.tradeoff ? ` (Trade-off: ${esc2(chosenOpt.tradeoff)})` : ""}</div></div>` : ""}
+              ${mechs.length ? `
+                  <div class="sub-box">
+                    <div class="mini-label">Researched Lossless Approach</div>
+                    <ul class="bullet-list">
+                      ${mechs.map((m2) => `<li>${esc2(m2)}</li>`).join("")}
+                    </ul>
+                  </div>
+                ` : ""}
+              <div class="card-foot">
+                <span class="mono">${esc2(it.benchmark_metric || "")}${it.direction ? ` (${esc2(it.direction)})` : ""}</span>
+                <span class="pill">${it.may_affect_output_quality ? "Lossless Guarded" : "Pure Speed"}</span>
+              </div>
+            </article>
+          `;
+  }).join("")}
+      </div>
+    </section>
+  ` : "";
+  const roiHtml = forecasts.length || goals ? `
+    <section class="section">
+      <h2>2. Measured Baselines &amp; Expected Performance Gains</h2>
+      ${forecasts.length ? `
+        <table class="roi-table">
+          <thead>
+            <tr>
+              <th style="width:36%;">Target &amp; Lossless Mechanism</th>
+              <th style="width:24%;">Measured Baseline</th>
+              <th style="width:26%;">Expected Improvement</th>
+              <th style="width:14%;">Performance Gains</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${forecasts.map((f2) => {
+    const badge = formatGainBadge(f2);
+    return `
+                <tr class="avoid-break">
+                  <td>
+                    <div class="td-title">${esc2(f2.title || f2.id)}</div>
+                    <div class="td-sub">${esc2(f2.expected_gain_summary || "")}</div>
+                  </td>
+                  <td class="mono">${esc2(f2.baseline_display || "\u2014")}</td>
+                  <td>
+                    <div><strong>Modest:</strong> ${esc2(f2.modest_display || "\u2014")}</div>
+                    <div style="color:#153d72;margin-top:2px;"><strong>Ambitious:</strong> ${esc2(f2.ambitious_display || "\u2014")}</div>
+                  </td>
+                  <td><span class="pill ${badge.cls}">${esc2(badge.label)}</span></td>
+                </tr>
+              `;
+  }).join("")}
+          </tbody>
+        </table>
+      ` : ""}
+
+      ${goals ? `
+        <div class="card-grid-2" style="margin-top:12px;">
+          <div class="card avoid-break">
+            <div class="card-head">
+              <div>
+                <div class="mini-label">Option 1 \xB7 Faster &amp; Lower Risk</div>
+                <div class="card-title">Modest \u2014 Quick, High-Certainty Wins</div>
+              </div>
+              <span class="pill pill-success">${esc2(modestPill)}</span>
+            </div>
+            <p class="body-text">${esc2(goals.modest?.rationale || "Surgical, high-certainty fixes with minimal code churn.")}</p>
+            <div class="card-foot">
+              <span class="mono">~${esc2(goals.modest?.estimated_hours || 1.25)}h wall time</span>
+              <span class="pill pill-success">Surgical fixes</span>
+            </div>
+          </div>
+          <div class="card card-accent avoid-break">
+            <div class="card-head">
+              <div>
+                <div class="mini-label">Option 2 \xB7 Maximum Savings</div>
+                <div class="card-title">Ambitious \u2014 Deep Full-Stack Optimization</div>
+              </div>
+              <span class="pill pill-royal">${esc2(ambitiousPill)}</span>
+            </div>
+            <p class="body-text">${esc2(goals.ambitious?.rationale || "Deep end-to-end architectural refactors for maximum lossless savings.")}</p>
+            <div class="card-foot">
+              <span class="mono">~${esc2(goals.ambitious?.estimated_hours || 2.5)}h wall time</span>
+              <span class="pill pill-royal">Deep refactors</span>
+            </div>
+          </div>
+        </div>
+      ` : ""}
+    </section>
+  ` : "";
+  const dossierHtml = dossier ? `
+    <section class="section">
+      <h2>3. Phase 00A &amp; 00B \xB7 Codebase Survey &amp; Deep Research Dossier</h2>
+      <div class="card avoid-break" style="margin-bottom:10px;">
+        <p class="body-text" style="margin:0;">${esc2(survey?.survey_summary || "Exhaustive scoped codebase study and external SOTA lossless research.")}</p>
+        <div class="chip-row" style="margin-top:8px;">
+          <span class="pill pill-royal">${esc2(stats.files_scanned_count ?? survey?.files_scanned_count ?? 0)} files studied</span>
+          <span class="pill">${esc2(stats.subsystems_count ?? survey?.subsystems_mapped?.length ?? 0)} subsystems mapped</span>
+          <span class="pill pill-success">${esc2(stats.findings_count ?? findings.length)} research findings</span>
+          <span class="pill">${esc2(stats.distinct_queries_count ?? 0)} queries \xB7 ${esc2(stats.sources_count ?? 0)} cited sources</span>
+        </div>
+      </div>
+
+      ${findings.map(
+    (f2, i) => `
+          <article class="card avoid-break" style="margin-bottom:10px;">
+            <div class="card-head">
+              <div class="card-title"><span class="idx-badge">${i + 1}</span>${esc2(f2.topic || f2.id)}</div>
+              <span class="pill pill-royal">${esc2(f2.category || "codebase")}</span>
+            </div>
+            ${Array.isArray(f2.key_techniques) && f2.key_techniques.length ? `
+                <div class="sub-box">
+                  <div class="mini-label">Researched Lossless Techniques</div>
+                  <ul class="bullet-list">${f2.key_techniques.map((t) => `<li>${esc2(t)}</li>`).join("")}</ul>
+                </div>
+              ` : ""}
+            <div class="card-grid-3">
+              <div class="sub-box">
+                <div class="mini-label">Expected Roofline / Impact</div>
+                <div class="small-text">${esc2(f2.expected_impact || "\u2014")}</div>
+              </div>
+              <div class="sub-box">
+                <div class="mini-label">Lossless Guarantee</div>
+                <div class="small-text">${esc2(f2.lossless_guarantees || "Bit-exact / lossless parity required.")}</div>
+              </div>
+              <div class="sub-box">
+                <div class="mini-label">Pitfalls &amp; Tradeoffs</div>
+                <div class="small-text">${esc2(f2.pitfalls_and_tradeoffs || "\u2014")}</div>
+              </div>
+            </div>
+            ${Array.isArray(f2.sources) && f2.sources.length ? `<div class="sources-row"><span class="mini-label" style="margin:0;">Sources:</span> ${f2.sources.map((s) => {
+      const rawUrl = typeof s?.url === "string" ? s.url.trim() : "";
+      const label = esc2(s?.title || rawUrl || "Source");
+      return /^https?:\/\//i.test(rawUrl) ? `<a class="source-link" href="${esc2(rawUrl)}">${label}</a>` : `<span class="source-link">${label}</span>`;
+    }).join(" \xB7 ")}</div>` : ""}
+          </article>
+        `
+  ).join("")}
+
+      ${rejected.length ? `
+          <div class="card avoid-break">
+            <div class="card-head">
+              <div class="card-title">Ruled-Out Ideas (Lossy or Low-ROI)</div>
+              <span class="pill pill-warning">${rejected.length} rejected</span>
+            </div>
+            <ul class="bullet-list">
+              ${rejected.map((r2) => `<li><strong>${esc2(r2.idea || "")}:</strong> ${esc2(r2.reason_rejected || "")}</li>`).join("")}
+            </ul>
+          </div>
+        ` : ""}
+    </section>
+  ` : "";
+  const winsHtml = wins.length ? `
+    <section class="section">
+      <h2>4. Verified Lossless Wins (${wins.length})</h2>
+      ${wins.map(
+    (w2) => `
+          <article class="card avoid-break" style="margin-bottom:10px;border-color:rgba(4,120,87,0.35);">
+            <div class="card-head">
+              <div class="card-title">${esc2(w2.title || w2.snapshot_hash)}</div>
+              <span class="pill pill-success">${esc2(w2.before_value)} \u2192 ${esc2(w2.after_value)} ${esc2(w2.unit || "")} ${w2.lift_pct ? `(${w2.lift_pct > 0 ? "+" : ""}${Number(w2.lift_pct).toFixed(1)}%)` : ""}</span>
+            </div>
+            <p class="body-text"><strong>What Changed:</strong> ${esc2(w2.what_changed || "")}</p>
+            <p class="body-text"><strong>Why It Worked:</strong> ${esc2(w2.why_it_worked || "")}</p>
+            ${Array.isArray(w2.files_changed) && w2.files_changed.length ? `<div class="chip-row">${w2.files_changed.map((fp) => `<span class="pill mono">${esc2(fp)}</span>`).join("")}</div>` : ""}
+          </article>
+        `
+  ).join("")}
+    </section>
+  ` : "";
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>${esc2(projectName)} \u2014 Builder Suite Optimization Report</title>
+<style>
+  @page {
+    size: letter portrait;
+    margin: 0.48in 0.5in;
+  }
+  * {
+    box-sizing: border-box;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
+  body {
+    margin: 0;
+    padding: 0;
+    font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", system-ui, sans-serif;
+    color: #08182e;
+    background: #ffffff;
+    font-size: 11px;
+    line-height: 1.48;
+  }
+  .hero {
+    background: linear-gradient(145deg, #051122 0%, #091d38 58%, #153d72 100%);
+    color: #ffffff;
+    border-radius: 12px;
+    padding: 20px 22px;
+    margin-bottom: 14px;
+  }
+  .hero-top {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 12px;
+  }
+  .brand-kicker {
+    font-size: 10px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: rgba(226, 236, 248, 0.78);
+    margin-bottom: 4px;
+  }
+  .hero h1 {
+    margin: 0;
+    font-size: 20px;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    color: #ffffff;
+  }
+  .hero-sub {
+    margin: 5px 0 0 0;
+    font-size: 11px;
+    color: rgba(226, 236, 248, 0.86);
+  }
+  .hero-pills {
+    display: flex;
+    gap: 6px;
+    flex-wrap: wrap;
+    margin-top: 12px;
+  }
+  .hero-pill {
+    display: inline-flex;
+    align-items: center;
+    padding: 3px 9px;
+    border-radius: 9999px;
+    background: rgba(255, 255, 255, 0.14);
+    border: 1px solid rgba(255, 255, 255, 0.22);
+    color: #ffffff;
+    font-size: 10px;
+    font-weight: 600;
+  }
+  .hero-pill-warn {
+    background: #fef2f2;
+    border-color: #fca5a5;
+    color: #b91c1c;
+  }
+  .kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 10px;
+    margin-bottom: 16px;
+  }
+  .kpi {
+    background: #f7fafe;
+    border: 1px solid #e2eaf3;
+    border-radius: 10px;
+    padding: 10px 12px;
+  }
+  .kpi-label {
+    font-size: 9px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: #586c85;
+  }
+  .kpi-val {
+    font-size: 15px;
+    font-weight: 700;
+    color: #08182e;
+    margin-top: 3px;
+  }
+  .kpi-sub {
+    font-size: 9.5px;
+    color: #3d516b;
+    margin-top: 2px;
+  }
+  .section {
+    margin-bottom: 16px;
+  }
+  .section-head {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    margin-bottom: 8px;
+  }
+  h2 {
+    margin: 0 0 8px 0;
+    font-size: 13.5px;
+    font-weight: 700;
+    color: #08182e;
+    padding-bottom: 5px;
+    border-bottom: 1.5px solid #e2eaf3;
+    break-after: avoid;
+    page-break-after: avoid;
+  }
+  .card-grid-2 {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+  }
+  .card-grid-3 {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 8px;
+  }
+  .card {
+    background: #ffffff;
+    border: 1px solid #d8e2ee;
+    border-radius: 10px;
+    padding: 11px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+  }
+  .card-accent {
+    border-color: #1f5698;
+    background: #f9fbff;
+  }
+  .avoid-break {
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+  .card-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 8px;
+  }
+  .card-title {
+    font-size: 11.5px;
+    font-weight: 700;
+    color: #08182e;
+    line-height: 1.35;
+  }
+  .idx-badge {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 17px;
+    height: 17px;
+    border-radius: 9999px;
+    background: #e6effa;
+    color: #153d72;
+    font-size: 9.5px;
+    font-weight: 700;
+    margin-right: 6px;
+    vertical-align: middle;
+  }
+  .body-text {
+    margin: 0;
+    font-size: 10.5px;
+    color: #1e3148;
+  }
+  .small-text {
+    font-size: 9.8px;
+    color: #1e3148;
+    line-height: 1.42;
+  }
+  .sub-box {
+    background: #f7fafe;
+    border: 1px solid #e2eaf3;
+    border-radius: 7px;
+    padding: 7px 9px;
+  }
+  .mini-label {
+    font-size: 8.8px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: #586c85;
+    margin-bottom: 3px;
+  }
+  .bullet-list {
+    margin: 0;
+    padding-left: 15px;
+    font-size: 10px;
+    color: #1e3148;
+  }
+  .bullet-list li {
+    margin-bottom: 2px;
+  }
+  .card-foot {
+    margin-top: auto;
+    padding-top: 6px;
+    border-top: 1px solid #edf2f8;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .chip-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+  }
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 8px;
+    border-radius: 9999px;
+    border: 1px solid #d8e2ee;
+    background: #f7fafe;
+    color: #1e3148;
+    font-size: 9.5px;
+    font-weight: 600;
+    white-space: nowrap;
+  }
+  .pill-royal {
+    background: #e6effa;
+    border-color: rgba(31, 86, 152, 0.25);
+    color: #153d72;
+  }
+  .pill-success {
+    background: #ecfdf5;
+    border-color: rgba(4, 120, 87, 0.28);
+    color: #047857;
+  }
+  .pill-warning {
+    background: #fffbeb;
+    border-color: rgba(154, 52, 18, 0.28);
+    color: #9a3412;
+  }
+  .mono {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 9.5px;
+    color: #3d516b;
+  }
+  .roi-table {
+    width: 100%;
+    border-collapse: collapse;
+    border: 1px solid #d8e2ee;
+    border-radius: 10px;
+    overflow: hidden;
+    font-size: 10px;
+  }
+  .roi-table th {
+    text-align: left;
+    background: #f1f5fa;
+    color: #3d516b;
+    font-size: 9px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    padding: 7px 9px;
+    border-bottom: 1px solid #d8e2ee;
+  }
+  .roi-table td {
+    padding: 8px 9px;
+    border-bottom: 1px solid #edf2f8;
+    vertical-align: top;
+  }
+  .td-title {
+    font-weight: 700;
+    color: #08182e;
+    margin-bottom: 2px;
+  }
+  .td-sub {
+    font-size: 9.5px;
+    color: #3d516b;
+  }
+  .sources-row {
+    font-size: 9.5px;
+    color: #3d516b;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    align-items: center;
+  }
+  .source-link {
+    color: #153d72;
+    text-decoration: none;
+    font-weight: 600;
+  }
+  .footer {
+    margin-top: 14px;
+    padding-top: 8px;
+    border-top: 1px solid #e2eaf3;
+    display: flex;
+    justify-content: space-between;
+    font-size: 9px;
+    color: #586c85;
+  }
+</style>
+</head>
+<body>
+  <header class="hero">
+    <div class="hero-top">
+      <div>
+        <div class="brand-kicker">Builder Suite for Google Antigravity \xB7 Optimizer Report</div>
+        <h1>${esc2(projectName)} \u2014 Lossless Optimization Plan</h1>
+        <p class="hero-sub">${esc2(platformLabel)} \xB7 ${esc2(scopeLabel)}${project?.branch ? ` \xB7 Branch: ${esc2(project.branch)}` : ""}</p>
+      </div>
+      <div style="text-align:right;font-size:9.5px;color:rgba(226,236,248,0.82);">
+        <div>Assessment: ${esc2(recordedAt)}</div>
+        <div>Exported: ${esc2(exportedAt)}</div>
+      </div>
+    </div>
+    <div class="hero-pills">
+      <span class="hero-pill">Lossless &amp; Zero-Regression Locked \u2713</span>
+      ${activeGoalLabels.length && criteria?.confirmed ? `<span class="hero-pill">Goals: ${esc2(activeGoalLabels.join(" \xB7 "))}</span>` : ""}
+      <span class="hero-pill">${items.length} Optimization Target${items.length === 1 ? "" : "s"}</span>
+      ${findings.length ? `<span class="hero-pill">${findings.length} Deep Research Finding${findings.length === 1 ? "" : "s"}</span>` : ""}
+      ${wins.length ? `<span class="hero-pill">${wins.length} Verified Win${wins.length === 1 ? "" : "s"}</span>` : ""}
+      ${optimizer?.is_previous_assessment ? `<span class="hero-pill hero-pill-warn">Previous Assessment Snapshot</span>` : ""}
+    </div>
+  </header>
+
+  <section class="kpi-grid">
+    <div class="kpi">
+      <div class="kpi-label">Optimizer Scope</div>
+      <div class="kpi-val">${esc2(scopeLabel)}</div>
+      <div class="kpi-sub">${esc2(projectName)}</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">Untouched Baseline</div>
+      <div class="kpi-val">${esc2(baselineText)}</div>
+      <div class="kpi-sub">Lossless parity locked</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">Best Verified Result</div>
+      <div class="kpi-val" style="color:${wins.length ? "#047857" : "#3d516b"};">${esc2(bestText)}</div>
+      <div class="kpi-sub">${wins.length} confirmed lossless win${wins.length === 1 ? "" : "s"}</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">Research Coverage</div>
+      <div class="kpi-val">${esc2(stats.files_scanned_count ?? survey?.files_scanned_count ?? items.length)} ${stats.files_scanned_count || survey?.files_scanned_count ? "files" : "targets"}</div>
+      <div class="kpi-sub">${esc2(stats.sources_count ?? 0)} cited sources \xB7 ${findings.length} findings</div>
+    </div>
+  </section>
+
+  ${criteriaAndCloudHtml}
+  ${targetsHtml}
+  ${roiHtml}
+  ${dossierHtml}
+  ${winsHtml}
+
+  <footer class="footer">
+    <span>Generated by Builder Suite for Google Antigravity (Wildwood Design System v2027.4)</span>
+    <span>${esc2(projectName)} \xB7 ${esc2(exportedAt)}</span>
+  </footer>
+</body>
+</html>`;
+}
+async function exportOptimizerReportPdf({
+  project,
+  workflow,
+  optimizer,
+  outputPath = "",
+  scopedDataDir = "",
+  scopedDataDirs = [],
+  dataDir = "",
+  demoDir = "",
+  openAfterExport = true
+}) {
+  const projectName = optimizer?.contract?.project_name || project?.projectName || "project";
+  const now = /* @__PURE__ */ new Date();
+  const stamp = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}-${String(now.getHours()).padStart(2, "0")}${String(now.getMinutes()).padStart(2, "0")}`;
+  const downloadsDir = path2.join(os.homedir(), "Downloads");
+  const extraScoped = [
+    ...Array.isArray(scopedDataDirs) ? scopedDataDirs : [],
+    ...scopedDataDir ? [scopedDataDir] : [],
+    ...project?.sourceType === "demo" && demoDir ? [demoDir] : []
+  ].filter(Boolean);
+  const allowedRoots = [
+    project?.localPath || "",
+    downloadsDir,
+    os.tmpdir(),
+    ...extraScoped
+  ].filter(Boolean);
+  const isAllowedOutput = (candidatePath) => {
+    if (!candidatePath) return false;
+    if (dataDir && isInsideRoot2(candidatePath, dataDir)) {
+      return extraScoped.some((root) => isInsideRoot2(candidatePath, root));
+    }
+    return allowedRoots.some((root) => isInsideRoot2(candidatePath, root));
+  };
+  let requestedOutput = "";
+  if (outputPath && String(outputPath).trim()) {
+    const rawOut = String(outputPath).trim();
+    if (rawOut.includes("\0")) {
+      throw new Error("Invalid export outputPath: NUL byte rejected.");
+    }
+    const resolvedRaw = path2.resolve(rawOut);
+    assertNotSymlink(resolvedRaw);
+    const canonOut = canonicalPath2(rawOut);
+    if (!canonOut) {
+      throw new Error("Invalid export outputPath: could not resolve canonical path.");
+    }
+    const outExt = path2.extname(canonOut).toLowerCase();
+    if (outExt !== ".pdf" && outExt !== ".html") {
+      throw new Error("Export outputPath must have a .pdf or .html extension.");
+    }
+    const allowed = isAllowedOutput(canonOut);
+    if (!allowed) {
+      throw new Error(
+        "Forbidden: export outputPath must be inside the active project directory, ~/Downloads, the temp directory, or the active project's scoped data directory."
+      );
+    }
+    requestedOutput = canonOut;
+  }
+  const baseDir = requestedOutput ? path2.dirname(requestedOutput) : fs2.existsSync(downloadsDir) ? canonicalPath2(downloadsDir) : canonicalPath2(os.tmpdir());
+  fs2.mkdirSync(baseDir, { recursive: true });
+  const html = buildOptimizerReportHtml({ project, workflow, optimizer });
+  const chromeBin = findChromeBinary();
+  let targetFile = "";
+  let format = "pdf";
+  const wantsHtml = requestedOutput ? path2.extname(requestedOutput).toLowerCase() === ".html" : false;
+  if (chromeBin && !wantsHtml) {
+    targetFile = requestedOutput || path2.join(baseDir, `${slugify2(projectName)}-optimizations-${stamp}.pdf`);
+    if (!isAllowedOutput(targetFile)) {
+      throw new Error("Forbidden: resolved export targetFile escaped allowed roots.");
+    }
+    assertNotSymlink(targetFile);
+    const tmpDir = fs2.mkdtempSync(path2.join(os.tmpdir(), "bs-pdf-"));
+    const tmpProfile = fs2.mkdtempSync(path2.join(os.tmpdir(), "bs-pdf-chrome-"));
+    const tmpHtml = path2.join(tmpDir, "report.html");
+    const tmpOut = `${targetFile}.${process.pid}.${crypto.randomBytes(8).toString("hex")}.tmp`;
+    fs2.writeFileSync(tmpHtml, html, { encoding: "utf8", flag: "wx", mode: 384 });
+    try {
+      reapOrphanedBuilderSuiteChrome();
+      await runHeadlessPdfExport(chromeBin, {
+        tmpHtml,
+        tmpOut,
+        profileDir: tmpProfile,
+        timeoutMs: 3e4
+      });
+      assertNotSymlink(targetFile);
+      if (!fs2.existsSync(tmpOut)) {
+        throw new Error("Headless browser did not produce temporary PDF output.");
+      }
+      fs2.renameSync(tmpOut, targetFile);
+    } catch (err) {
+      try {
+        fs2.rmSync(tmpOut, { force: true });
+      } catch {
+      }
+      throw err;
+    } finally {
+      for (const dir of [tmpProfile, tmpDir]) {
+        try {
+          fs2.rmSync(dir, { recursive: true, force: true });
+        } catch {
+        }
+      }
+    }
+  } else {
+    format = "html";
+    targetFile = requestedOutput ? requestedOutput.replace(/\.pdf$/i, ".html") : path2.join(baseDir, `${slugify2(projectName)}-optimizations-${stamp}.html`);
+    if (!isAllowedOutput(targetFile)) {
+      throw new Error("Forbidden: resolved export targetFile escaped allowed roots.");
+    }
+    assertNotSymlink(targetFile);
+    const tmpOut = `${targetFile}.${process.pid}.${crypto.randomBytes(8).toString("hex")}.tmp`;
+    try {
+      fs2.writeFileSync(tmpOut, html, { encoding: "utf8", flag: "wx", mode: 384 });
+      assertNotSymlink(targetFile);
+      fs2.renameSync(tmpOut, targetFile);
+    } catch (err) {
+      try {
+        fs2.rmSync(tmpOut, { force: true });
+      } catch {
+      }
+      throw err;
+    }
+  }
+  let opened = false;
+  const finalExt = path2.extname(targetFile).toLowerCase();
+  const canAutoOpen = openAfterExport && fs2.existsSync(targetFile) && (finalExt === ".pdf" || finalExt === ".html") && isAllowedOutput(targetFile);
+  if (canAutoOpen) {
+    try {
+      const child = process.platform === "win32" ? spawn("explorer.exe", [targetFile], { detached: true, stdio: "ignore", windowsHide: true }) : spawn(process.platform === "darwin" ? "open" : "xdg-open", [targetFile], {
+        detached: true,
+        stdio: "ignore"
+      });
+      child.unref();
+      opened = true;
+    } catch {
+      opened = false;
+    }
+  }
+  const stat = fs2.existsSync(targetFile) ? fs2.statSync(targetFile) : null;
+  return {
+    ok: Boolean(stat && stat.size > 0),
+    format,
+    filePath: targetFile,
+    fileName: path2.basename(targetFile),
+    bytes: stat ? stat.size : 0,
+    opened
+  };
+}
+
 // src/suite-state.mjs
 import fs7 from "node:fs";
 import os3 from "node:os";
 import path7 from "node:path";
 import crypto3 from "node:crypto";
 import zlib from "node:zlib";
-import { execFileSync as execFileSync6 } from "node:child_process";
+import { execFileSync as execFileSync5 } from "node:child_process";
 import { pathToFileURL as pathToFileURL2 } from "node:url";
 
 // src/cloud-detector.mjs
-import fs2 from "node:fs";
-import path2 from "node:path";
+import fs3 from "node:fs";
+import path3 from "node:path";
 import { execFileSync as execFileSync2 } from "node:child_process";
-var MAX_SYMLINK_HOPS2 = 16;
+var MAX_SYMLINK_HOPS3 = 16;
 var MAX_SCAN_DIRS = 24;
 var MAX_MANIFEST_READS = 30;
 var MAX_TEXT_BYTES = 131072;
@@ -38583,40 +39836,40 @@ var VALID_CLOUD_PROVIDER_IDS = new Set(SUPPORTED_CLOUD_PROVIDERS.map((p2) => p2.
 function utcNow() {
   return (/* @__PURE__ */ new Date()).toISOString().replace(/\.\d{3}Z$/, "Z");
 }
-function canonicalPath2(p2) {
+function canonicalPath3(p2) {
   if (!p2 || typeof p2 !== "string") return "";
   const trimmed = p2.trim();
   if (!trimmed || trimmed.includes("\0")) return "";
-  let current = path2.resolve(trimmed);
+  let current = path3.resolve(trimmed);
   let symlinkCount = 0;
   while (true) {
-    const parsed = path2.parse(current);
+    const parsed = path3.parse(current);
     const root = parsed.root;
     const rest = current.slice(root.length);
     const segments = rest.split(/[\\/]+/).filter(Boolean);
     let built = root;
     let restarted = false;
     for (let i = 0; i < segments.length; i++) {
-      const next = path2.join(built, segments[i]);
+      const next = path3.join(built, segments[i]);
       let lst = null;
       try {
-        lst = fs2.lstatSync(next);
+        lst = fs3.lstatSync(next);
       } catch (err) {
         if (err && err.code === "ELOOP") return "";
-        return path2.normalize(path2.join(next, ...segments.slice(i + 1)));
+        return path3.normalize(path3.join(next, ...segments.slice(i + 1)));
       }
       if (lst.isSymbolicLink()) {
         symlinkCount += 1;
-        if (symlinkCount > MAX_SYMLINK_HOPS2) return "";
+        if (symlinkCount > MAX_SYMLINK_HOPS3) return "";
         let linkTarget;
         try {
-          linkTarget = fs2.readlinkSync(next);
+          linkTarget = fs3.readlinkSync(next);
         } catch {
           return "";
         }
-        const resolvedTarget = path2.resolve(path2.dirname(next), linkTarget);
+        const resolvedTarget = path3.resolve(path3.dirname(next), linkTarget);
         const remaining = segments.slice(i + 1);
-        current = remaining.length > 0 ? path2.join(resolvedTarget, ...remaining) : resolvedTarget;
+        current = remaining.length > 0 ? path3.join(resolvedTarget, ...remaining) : resolvedTarget;
         restarted = true;
         break;
       }
@@ -38624,60 +39877,60 @@ function canonicalPath2(p2) {
     }
     if (!restarted) {
       try {
-        return fs2.realpathSync(built);
+        return fs3.realpathSync(built);
       } catch {
-        return path2.normalize(built);
+        return path3.normalize(built);
       }
     }
   }
 }
-function isInsideRoot2(targetPath, rootDir) {
+function isInsideRoot3(targetPath, rootDir) {
   if (!targetPath || !rootDir) return false;
-  const root = canonicalPath2(rootDir);
-  const target = canonicalPath2(targetPath);
+  const root = canonicalPath3(rootDir);
+  const target = canonicalPath3(targetPath);
   if (!root || !target) return false;
   const cmpRoot = process.platform === "win32" || process.platform === "darwin" ? root.toLowerCase() : root;
   const cmpTarget = process.platform === "win32" || process.platform === "darwin" ? target.toLowerCase() : target;
-  const rel = path2.relative(cmpRoot, cmpTarget);
-  return rel === "" || !rel.startsWith("..") && !path2.isAbsolute(rel);
+  const rel = path3.relative(cmpRoot, cmpTarget);
+  return rel === "" || !rel.startsWith("..") && !path3.isAbsolute(rel);
 }
 function safeIsDir2(p2, rootDir) {
   try {
-    const real = canonicalPath2(p2);
+    const real = canonicalPath3(p2);
     if (!real) return false;
-    if (rootDir && !isInsideRoot2(real, rootDir)) return false;
-    return fs2.statSync(real).isDirectory();
+    if (rootDir && !isInsideRoot3(real, rootDir)) return false;
+    return fs3.statSync(real).isDirectory();
   } catch {
     return false;
   }
 }
 function safeIsFile(p2, rootDir) {
   try {
-    const real = canonicalPath2(p2);
+    const real = canonicalPath3(p2);
     if (!real) return false;
-    if (rootDir && !isInsideRoot2(real, rootDir)) return false;
-    return fs2.lstatSync(real).isFile();
+    if (rootDir && !isInsideRoot3(real, rootDir)) return false;
+    return fs3.lstatSync(real).isFile();
   } catch {
     return false;
   }
 }
 function safeReadText2(filePath, rootDir, maxBytes = MAX_TEXT_BYTES) {
   try {
-    const realFile = canonicalPath2(filePath);
+    const realFile = canonicalPath3(filePath);
     if (!realFile) return "";
-    if (!rootDir || !isInsideRoot2(realFile, rootDir)) return "";
-    const st = fs2.lstatSync(realFile);
+    if (!rootDir || !isInsideRoot3(realFile, rootDir)) return "";
+    const st = fs3.lstatSync(realFile);
     if (!st.isFile()) return "";
     const len = Math.min(st.size, maxBytes);
     if (len <= 0) return "";
     const buf = Buffer.alloc(len);
-    const fd = fs2.openSync(realFile, "r");
+    const fd = fs3.openSync(realFile, "r");
     try {
-      const fst = fs2.fstatSync(fd);
+      const fst = fs3.fstatSync(fd);
       if (!fst.isFile()) return "";
-      fs2.readSync(fd, buf, 0, Math.min(len, fst.size), 0);
+      fs3.readSync(fd, buf, 0, Math.min(len, fst.size), 0);
     } finally {
-      fs2.closeSync(fd);
+      fs3.closeSync(fd);
     }
     return buf.toString("utf8");
   } catch {
@@ -38704,7 +39957,7 @@ var CONFIG_FILE_SIGNALS = [
   { file: "fly.toml", provider: "fly", service: "Fly Machines" },
   { file: "railway.json", provider: "railway", service: "Railway Services" },
   { file: "railway.toml", provider: "railway", service: "Railway Services" },
-  { file: path2.join("supabase", "config.toml"), provider: "supabase", service: "Supabase Postgres" },
+  { file: path3.join("supabase", "config.toml"), provider: "supabase", service: "Supabase Postgres" },
   { file: "serverless.yml", provider: "aws", service: "Serverless / Lambda" },
   { file: "serverless.yaml", provider: "aws", service: "Serverless / Lambda" },
   { file: "serverless.ts", provider: "aws", service: "Serverless / Lambda" },
@@ -38714,7 +39967,7 @@ var CONFIG_FILE_SIGNALS = [
   { file: "samconfig.toml", provider: "aws", service: "AWS SAM" },
   { file: "azure.yaml", provider: "azure", service: "Azure Developer CLI" },
   { file: "staticwebapp.config.json", provider: "azure", service: "Static Web Apps" },
-  { file: path2.join(".do", "app.yaml"), provider: "digitalocean", service: "App Platform" }
+  { file: path3.join(".do", "app.yaml"), provider: "digitalocean", service: "App Platform" }
 ];
 var JS_DEP_RULES = [
   // GCP / Firebase
@@ -38866,8 +40119,8 @@ function collectCandidateDirs(rootDir) {
   const dirs = [];
   const add = (p2) => {
     if (dirs.length >= MAX_SCAN_DIRS) return;
-    const real = canonicalPath2(p2);
-    if (!real || !isInsideRoot2(real, rootDir) || !safeIsDir2(real, rootDir)) return;
+    const real = canonicalPath3(p2);
+    if (!real || !isInsideRoot3(real, rootDir) || !safeIsDir2(real, rootDir)) return;
     const key = process.platform === "win32" || process.platform === "darwin" ? real.toLowerCase() : real;
     if (seen.has(key)) return;
     seen.add(key);
@@ -38875,14 +40128,14 @@ function collectCandidateDirs(rootDir) {
   };
   add(rootDir);
   for (const fixed of ["web", "server", "api", "mcp-app", "backend", "frontend", "worker", "workers", "functions", "infra", "terraform"]) {
-    add(path2.join(rootDir, fixed));
+    add(path3.join(rootDir, fixed));
   }
   for (const container of ["apps", "packages", "services"]) {
-    const parent = path2.join(rootDir, container);
+    const parent = path3.join(rootDir, container);
     if (!safeIsDir2(parent, rootDir)) continue;
     let ents = [];
     try {
-      ents = fs2.readdirSync(parent, { withFileTypes: true });
+      ents = fs3.readdirSync(parent, { withFileTypes: true });
     } catch {
       continue;
     }
@@ -38890,7 +40143,7 @@ function collectCandidateDirs(rootDir) {
       if (dirs.length >= MAX_SCAN_DIRS) break;
       if (ent.name.startsWith(".") || SKIP_DIRS.has(ent.name)) continue;
       if (ent.isDirectory()) {
-        add(path2.join(parent, ent.name));
+        add(path3.join(parent, ent.name));
       }
     }
   }
@@ -38911,12 +40164,12 @@ function scanWorkspaceForCloudSignals(rootDir) {
   const dirs = collectCandidateDirs(rootDir);
   let manifestReads = 0;
   const relLabel = (absPath) => {
-    const rel = path2.relative(rootDir, absPath).replace(/\\/g, "/");
-    return rel || path2.basename(absPath);
+    const rel = path3.relative(rootDir, absPath).replace(/\\/g, "/");
+    return rel || path3.basename(absPath);
   };
   for (const dir of dirs) {
     for (const sig of CONFIG_FILE_SIGNALS) {
-      const full = path2.join(dir, sig.file);
+      const full = path3.join(dir, sig.file);
       if (!safeIsFile(full, rootDir)) continue;
       record2(sig.provider, sig.service, relLabel(full));
       if (sig.parseWrangler && manifestReads < MAX_MANIFEST_READS) {
@@ -38932,7 +40185,7 @@ function scanWorkspaceForCloudSignals(rootDir) {
     }
     let ents = [];
     try {
-      ents = fs2.readdirSync(dir, { withFileTypes: true });
+      ents = fs3.readdirSync(dir, { withFileTypes: true });
     } catch {
       ents = [];
     }
@@ -38941,7 +40194,7 @@ function scanWorkspaceForCloudSignals(rootDir) {
       if (!ent.isFile()) continue;
       const name = ent.name;
       const lower = name.toLowerCase();
-      const full = path2.join(dir, name);
+      const full = path3.join(dir, name);
       if (/^\.env$/i.test(name) || /^\.env\./i.test(name) && !/^\.env\.(example|sample|template)$/i.test(name)) {
         continue;
       }
@@ -39185,7 +40438,7 @@ ${res.stderr}`;
 }
 function detectCloudProviders(folderPath, { probeAuth = true, extraProviderIds = [] } = {}) {
   const checkedAt = utcNow();
-  const rootDir = folderPath && typeof folderPath === "string" ? canonicalPath2(folderPath) : "";
+  const rootDir = folderPath && typeof folderPath === "string" ? canonicalPath3(folderPath) : "";
   const codeHits = rootDir && safeIsDir2(rootDir, rootDir) ? scanWorkspaceForCloudSignals(rootDir) : /* @__PURE__ */ new Map();
   const extraSet = new Set(
     (Array.isArray(extraProviderIds) ? extraProviderIds : []).map((id) => String(id || "").trim().toLowerCase()).filter((id) => VALID_CLOUD_PROVIDER_IDS.has(id))
@@ -39241,9 +40494,9 @@ function detectCloudProviders(folderPath, { probeAuth = true, extraProviderIds =
 }
 
 // src/context-map.mjs
-import fs3 from "node:fs";
-import path3 from "node:path";
-var MAX_SYMLINK_HOPS3 = 16;
+import fs4 from "node:fs";
+import path4 from "node:path";
+var MAX_SYMLINK_HOPS4 = 16;
 var MAX_LINES = 160;
 var MAX_BYTES = 8191;
 var TIME_BUDGET_MS = 190;
@@ -39342,8 +40595,8 @@ var RULE_FILES = [
   "VERIFICATION.md",
   ".cursorrules",
   "CONTRIBUTING.md",
-  path3.join(".qa", "master-qa-loop", "profile.json"),
-  path3.join(".qa", "master-qa-loop", "diff-rules.json")
+  path4.join(".qa", "master-qa-loop", "profile.json"),
+  path4.join(".qa", "master-qa-loop", "diff-rules.json")
 ];
 var ENTRYPOINT_CANDIDATES = [
   "src/index.ts",
@@ -39378,40 +40631,40 @@ var ENTRYPOINT_CANDIDATES = [
 function utcNow2() {
   return (/* @__PURE__ */ new Date()).toISOString().replace(/\.\d{3}Z$/, "Z");
 }
-function canonicalPath3(p2) {
+function canonicalPath4(p2) {
   if (!p2 || typeof p2 !== "string") return "";
   const trimmed = p2.trim();
   if (!trimmed || trimmed.includes("\0")) return "";
-  let current = path3.resolve(trimmed);
+  let current = path4.resolve(trimmed);
   let symlinkCount = 0;
   while (true) {
-    const parsed = path3.parse(current);
+    const parsed = path4.parse(current);
     const root = parsed.root;
     const rest = current.slice(root.length);
     const segments = rest.split(/[\\/]+/).filter(Boolean);
     let built = root;
     let restarted = false;
     for (let i = 0; i < segments.length; i++) {
-      const next = path3.join(built, segments[i]);
+      const next = path4.join(built, segments[i]);
       let lst = null;
       try {
-        lst = fs3.lstatSync(next);
+        lst = fs4.lstatSync(next);
       } catch (err) {
         if (err && err.code === "ELOOP") return "";
-        return path3.normalize(path3.join(next, ...segments.slice(i + 1)));
+        return path4.normalize(path4.join(next, ...segments.slice(i + 1)));
       }
       if (lst.isSymbolicLink()) {
         symlinkCount += 1;
-        if (symlinkCount > MAX_SYMLINK_HOPS3) return "";
+        if (symlinkCount > MAX_SYMLINK_HOPS4) return "";
         let linkTarget;
         try {
-          linkTarget = fs3.readlinkSync(next);
+          linkTarget = fs4.readlinkSync(next);
         } catch {
           return "";
         }
-        const resolvedTarget = path3.resolve(path3.dirname(next), linkTarget);
+        const resolvedTarget = path4.resolve(path4.dirname(next), linkTarget);
         const remaining = segments.slice(i + 1);
-        current = remaining.length > 0 ? path3.join(resolvedTarget, ...remaining) : resolvedTarget;
+        current = remaining.length > 0 ? path4.join(resolvedTarget, ...remaining) : resolvedTarget;
         restarted = true;
         break;
       }
@@ -39419,33 +40672,33 @@ function canonicalPath3(p2) {
     }
     if (!restarted) {
       try {
-        return fs3.realpathSync(built);
+        return fs4.realpathSync(built);
       } catch {
-        return path3.normalize(built);
+        return path4.normalize(built);
       }
     }
   }
 }
-function isInsideRoot3(targetPath, rootDir) {
+function isInsideRoot4(targetPath, rootDir) {
   if (!targetPath || !rootDir) return false;
-  const root = canonicalPath3(rootDir);
-  const target = canonicalPath3(targetPath);
+  const root = canonicalPath4(rootDir);
+  const target = canonicalPath4(targetPath);
   if (!root || !target) return false;
   const cmpRoot = process.platform === "win32" || process.platform === "darwin" ? root.toLowerCase() : root;
   const cmpTarget = process.platform === "win32" || process.platform === "darwin" ? target.toLowerCase() : target;
-  const rel = path3.relative(cmpRoot, cmpTarget);
-  return rel === "" || !rel.startsWith("..") && !path3.isAbsolute(rel);
+  const rel = path4.relative(cmpRoot, cmpTarget);
+  return rel === "" || !rel.startsWith("..") && !path4.isAbsolute(rel);
 }
 function safeCanonicalInRoot(targetPath, rootDir) {
-  const real = canonicalPath3(targetPath);
-  if (!real || !isInsideRoot3(real, rootDir)) return "";
+  const real = canonicalPath4(targetPath);
+  if (!real || !isInsideRoot4(real, rootDir)) return "";
   return real;
 }
 function safeIsDir3(p2, rootDir) {
   try {
     const real = safeCanonicalInRoot(p2, rootDir);
     if (!real) return false;
-    return fs3.statSync(real).isDirectory();
+    return fs4.statSync(real).isDirectory();
   } catch {
     return false;
   }
@@ -39454,7 +40707,7 @@ function safeIsFile2(p2, rootDir) {
   try {
     const real = safeCanonicalInRoot(p2, rootDir);
     if (!real) return false;
-    return fs3.lstatSync(real).isFile();
+    return fs4.lstatSync(real).isFile();
   } catch {
     return false;
   }
@@ -39463,22 +40716,22 @@ function safeReadText3(filePath, rootDir, maxBytes = MAX_TEXT_READ_BYTES) {
   try {
     const realFile = safeCanonicalInRoot(filePath, rootDir);
     if (!realFile) return "";
-    const base = path3.basename(realFile);
+    const base = path4.basename(realFile);
     if (/^\.env$/i.test(base) || /^\.env\./i.test(base) && !/^\.env\.(example|sample|template)$/i.test(base)) {
       return "";
     }
-    const st = fs3.lstatSync(realFile);
+    const st = fs4.lstatSync(realFile);
     if (!st.isFile()) return "";
     const len = Math.min(st.size, maxBytes);
     if (len <= 0) return "";
     const buf = Buffer.alloc(len);
-    const fd = fs3.openSync(realFile, "r");
+    const fd = fs4.openSync(realFile, "r");
     try {
-      const fst = fs3.fstatSync(fd);
+      const fst = fs4.fstatSync(fd);
       if (!fst.isFile()) return "";
-      fs3.readSync(fd, buf, 0, Math.min(len, fst.size), 0);
+      fs4.readSync(fd, buf, 0, Math.min(len, fst.size), 0);
     } finally {
-      fs3.closeSync(fd);
+      fs4.closeSync(fd);
     }
     return buf.toString("utf8");
   } catch {
@@ -39492,11 +40745,11 @@ function redactInline(str, maxLen = 140) {
   ).replace(/\bBearer\s+[A-Za-z0-9._~+/-]{12,}\b/gi, "Bearer [redacted]").replace(/[\r\n]+/g, " ").replace(/\s+/g, " ").trim().slice(0, maxLen);
 }
 function relPosix(rootDir, absPath) {
-  const rel = path3.relative(rootDir, absPath).replace(/\\/g, "/");
+  const rel = path4.relative(rootDir, absPath).replace(/\\/g, "/");
   return rel || ".";
 }
 function readGitBranchFast(rootDir) {
-  const headPath = path3.join(rootDir, ".git", "HEAD");
+  const headPath = path4.join(rootDir, ".git", "HEAD");
   const headText = safeReadText3(headPath, rootDir, 512).trim();
   if (!headText) return "";
   const refMatch = headText.match(/^ref:\s+refs\/heads\/(.+)$/);
@@ -39520,7 +40773,7 @@ function countFilesBounded(dirPath, rootDir, deadlineMs, maxDepth = MAX_COUNT_DE
     visited.add(visitKey);
     let ents = [];
     try {
-      ents = fs3.readdirSync(real, { withFileTypes: true });
+      ents = fs4.readdirSync(real, { withFileTypes: true });
     } catch {
       return;
     }
@@ -39530,12 +40783,12 @@ function countFilesBounded(dirPath, rootDir, deadlineMs, maxDepth = MAX_COUNT_DE
         return;
       }
       if (SKIP_DIRS2.has(ent.name)) continue;
-      const full = path3.join(real, ent.name);
+      const full = path4.join(real, ent.name);
       if (ent.isSymbolicLink()) {
         const target = safeCanonicalInRoot(full, rootDir);
         if (!target) continue;
         try {
-          if (fs3.statSync(target).isFile()) count += 1;
+          if (fs4.statSync(target).isFile()) count += 1;
         } catch {
         }
         continue;
@@ -39552,10 +40805,10 @@ function countFilesBounded(dirPath, rootDir, deadlineMs, maxDepth = MAX_COUNT_DE
 }
 function detectPackageManager(dirPath, rootDir) {
   const check2 = (dir) => {
-    if (safeIsFile2(path3.join(dir, "pnpm-lock.yaml"), rootDir)) return "pnpm";
-    if (safeIsFile2(path3.join(dir, "yarn.lock"), rootDir)) return "yarn";
-    if (safeIsFile2(path3.join(dir, "bun.lockb"), rootDir) || safeIsFile2(path3.join(dir, "bun.lock"), rootDir)) return "bun";
-    if (safeIsFile2(path3.join(dir, "package-lock.json"), rootDir)) return "npm";
+    if (safeIsFile2(path4.join(dir, "pnpm-lock.yaml"), rootDir)) return "pnpm";
+    if (safeIsFile2(path4.join(dir, "yarn.lock"), rootDir)) return "yarn";
+    if (safeIsFile2(path4.join(dir, "bun.lockb"), rootDir) || safeIsFile2(path4.join(dir, "bun.lock"), rootDir)) return "bun";
+    if (safeIsFile2(path4.join(dir, "package-lock.json"), rootDir)) return "npm";
     return "";
   };
   return check2(dirPath) || check2(rootDir) || "npm";
@@ -39593,7 +40846,7 @@ function extractCommandsFromDir(dirPath, rootDir, commands, detectedFrameworks, 
     if (list.length >= 8) return;
     list.push(cleanRaw ? { cmd: cleanCmd, script: cleanRaw, dir: relDir } : { cmd: cleanCmd, dir: relDir });
   };
-  const pkgPath = path3.join(dirPath, "package.json");
+  const pkgPath = path4.join(dirPath, "package.json");
   if (safeIsFile2(pkgPath, rootDir)) {
     manifests.add(relPosix(rootDir, pkgPath));
     const txt = safeReadText3(pkgPath, rootDir);
@@ -39609,17 +40862,17 @@ function extractCommandsFromDir(dirPath, rootDir, commands, detectedFrameworks, 
       }
       for (const field of ["main", "module"]) {
         if (typeof pkg?.[field] === "string" && pkg[field].trim()) {
-          const ep = path3.join(dirPath, pkg[field].trim());
+          const ep = path4.join(dirPath, pkg[field].trim());
           if (safeIsFile2(ep, rootDir)) entrypoints.add(relPosix(rootDir, ep));
         }
       }
       if (typeof pkg?.bin === "string" && pkg.bin.trim()) {
-        const ep = path3.join(dirPath, pkg.bin.trim());
+        const ep = path4.join(dirPath, pkg.bin.trim());
         if (safeIsFile2(ep, rootDir)) entrypoints.add(relPosix(rootDir, ep));
       } else if (pkg?.bin && typeof pkg.bin === "object") {
         for (const bp of Object.values(pkg.bin)) {
           if (typeof bp === "string" && bp.trim()) {
-            const ep = path3.join(dirPath, bp.trim());
+            const ep = path4.join(dirPath, bp.trim());
             if (safeIsFile2(ep, rootDir)) entrypoints.add(relPosix(rootDir, ep));
           }
         }
@@ -39642,7 +40895,7 @@ function extractCommandsFromDir(dirPath, rootDir, commands, detectedFrameworks, 
     }
   }
   for (const mkName of ["Makefile", "makefile", "GNUmakefile"]) {
-    const mkPath = path3.join(dirPath, mkName);
+    const mkPath = path4.join(dirPath, mkName);
     if (!safeIsFile2(mkPath, rootDir)) continue;
     manifests.add(relPosix(rootDir, mkPath));
     const txt = safeReadText3(mkPath, rootDir, 32768);
@@ -39660,12 +40913,12 @@ function extractCommandsFromDir(dirPath, rootDir, commands, detectedFrameworks, 
     }
     break;
   }
-  const pyPath = path3.join(dirPath, "pyproject.toml");
+  const pyPath = path4.join(dirPath, "pyproject.toml");
   if (safeIsFile2(pyPath, rootDir)) {
     manifests.add(relPosix(rootDir, pyPath));
     detectedFrameworks.add("Python");
     const txt = safeReadText3(pyPath, rootDir, 32768);
-    const hasUv = safeIsFile2(path3.join(dirPath, "uv.lock"), rootDir) || safeIsFile2(path3.join(rootDir, "uv.lock"), rootDir);
+    const hasUv = safeIsFile2(path4.join(dirPath, "uv.lock"), rootDir) || safeIsFile2(path4.join(rootDir, "uv.lock"), rootDir);
     const hasPoetry = /\[tool\.poetry\]/i.test(txt);
     const runner = hasUv ? "uv run " : hasPoetry ? "poetry run " : "";
     if (/pytest/i.test(txt)) pushCmd("test", `${labelPrefix}${runner}pytest`);
@@ -39676,7 +40929,7 @@ function extractCommandsFromDir(dirPath, rootDir, commands, detectedFrameworks, 
     if (/django/i.test(txt)) detectedFrameworks.add("Django");
     if (/flask/i.test(txt)) detectedFrameworks.add("Flask");
   }
-  const cargoPath = path3.join(dirPath, "Cargo.toml");
+  const cargoPath = path4.join(dirPath, "Cargo.toml");
   if (safeIsFile2(cargoPath, rootDir)) {
     manifests.add(relPosix(rootDir, cargoPath));
     detectedFrameworks.add("Rust");
@@ -39686,7 +40939,7 @@ function extractCommandsFromDir(dirPath, rootDir, commands, detectedFrameworks, 
     pushCmd("lint", `cargo clippy${mFlag}`);
     pushCmd("dev", `cargo run${mFlag}`);
   }
-  const swiftPath = path3.join(dirPath, "Package.swift");
+  const swiftPath = path4.join(dirPath, "Package.swift");
   if (safeIsFile2(swiftPath, rootDir)) {
     manifests.add(relPosix(rootDir, swiftPath));
     detectedFrameworks.add("Swift");
@@ -39694,7 +40947,7 @@ function extractCommandsFromDir(dirPath, rootDir, commands, detectedFrameworks, 
     pushCmd("build", `swift build${pFlag}`);
     pushCmd("test", `swift test${pFlag}`);
   }
-  const goPath = path3.join(dirPath, "go.mod");
+  const goPath = path4.join(dirPath, "go.mod");
   if (safeIsFile2(goPath, rootDir)) {
     manifests.add(relPosix(rootDir, goPath));
     detectedFrameworks.add("Go");
@@ -39706,7 +40959,7 @@ function extractCommandsFromDir(dirPath, rootDir, commands, detectedFrameworks, 
 function collectRuleFiles(rootDir) {
   const found = [];
   for (const rel of RULE_FILES) {
-    const full = path3.join(rootDir, rel);
+    const full = path4.join(rootDir, rel);
     if (!safeIsFile2(full, rootDir)) continue;
     const normRel = rel.replace(/\\/g, "/");
     let hint = "";
@@ -39730,19 +40983,19 @@ function collectRuleFiles(rootDir) {
     }
     found.push({ path: normRel, hint });
   }
-  for (const rulesSub of ["rules", path3.join(".agents", "rules")]) {
-    const rulesDir = path3.join(rootDir, rulesSub);
+  for (const rulesSub of ["rules", path4.join(".agents", "rules")]) {
+    const rulesDir = path4.join(rootDir, rulesSub);
     if (!safeIsDir3(rulesDir, rootDir)) continue;
     let ents = [];
     try {
-      ents = fs3.readdirSync(rulesDir, { withFileTypes: true });
+      ents = fs4.readdirSync(rulesDir, { withFileTypes: true });
     } catch {
       continue;
     }
     for (const ent of ents) {
       if (found.length >= 12) break;
       if (!ent.isFile() || !ent.name.toLowerCase().endsWith(".md")) continue;
-      const full = path3.join(rulesDir, ent.name);
+      const full = path4.join(rulesDir, ent.name);
       if (!safeIsFile2(full, rootDir)) continue;
       found.push({ path: relPosix(rootDir, full), hint: "repo rule" });
     }
@@ -39769,11 +41022,11 @@ function generateRepoContextMap(folderPath, { projectState = null, cloudProvider
   const generatedAt = utcNow2();
   const startMs = Date.now();
   const deadlineMs = startMs + TIME_BUDGET_MS;
-  const rootDir = folderPath && typeof folderPath === "string" ? canonicalPath3(folderPath) : "";
+  const rootDir = folderPath && typeof folderPath === "string" ? canonicalPath4(folderPath) : "";
   if (!rootDir || !safeIsDir3(rootDir, rootDir)) {
     throw new Error(`Invalid or inaccessible workspace directory for context map: ${folderPath || "(empty)"}`);
   }
-  const projectName = redactInline(projectState?.projectName || path3.basename(rootDir) || "Workspace", 80);
+  const projectName = redactInline(projectState?.projectName || path4.basename(rootDir) || "Workspace", 80);
   const platformLabel = redactInline(projectState?.platformLabel || projectState?.platform || "Unknown", 40);
   const branch = redactInline(projectState?.branch || readGitBranchFast(rootDir) || "", 80);
   const detectedFrameworks = new Set(
@@ -39787,7 +41040,7 @@ function generateRepoContextMap(folderPath, { projectState = null, cloudProvider
   extractCommandsFromDir(rootDir, rootDir, commands, detectedFrameworks, manifests, entrypoints);
   let rootEntries = [];
   try {
-    rootEntries = fs3.readdirSync(rootDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+    rootEntries = fs4.readdirSync(rootDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
   } catch {
     rootEntries = [];
   }
@@ -39795,12 +41048,12 @@ function generateRepoContextMap(folderPath, { projectState = null, cloudProvider
   const subdirsToInspect = [];
   for (const ent of rootEntries) {
     if (SKIP_DIRS2.has(ent.name)) continue;
-    const full = path3.join(rootDir, ent.name);
+    const full = path4.join(rootDir, ent.name);
     if (ent.isSymbolicLink()) {
       const target = safeCanonicalInRoot(full, rootDir);
       if (!target) continue;
       try {
-        if (fs3.statSync(target).isFile()) rootFileCount += 1;
+        if (fs4.statSync(target).isFile()) rootFileCount += 1;
       } catch {
       }
       continue;
@@ -39827,13 +41080,13 @@ function generateRepoContextMap(folderPath, { projectState = null, cloudProvider
       if (WORKSPACE_CONTAINERS.has(ent.name)) {
         let children = [];
         try {
-          children = fs3.readdirSync(full, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+          children = fs4.readdirSync(full, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
         } catch {
           children = [];
         }
         for (const ch of children) {
           if (SKIP_DIRS2.has(ch.name) || ch.name.startsWith(".") || ch.isSymbolicLink() || !ch.isDirectory()) continue;
-          const chPath = path3.join(full, ch.name);
+          const chPath = path4.join(full, ch.name);
           if (!safeIsDir3(chPath, rootDir)) continue;
           const chCount = countFilesBounded(chPath, rootDir, deadlineMs, 3);
           workspacePackages.push({
@@ -39843,9 +41096,9 @@ function generateRepoContextMap(folderPath, { projectState = null, cloudProvider
           });
           if (subdirsToInspect.length < 18) subdirsToInspect.push(chPath);
         }
-      } else if (STANDARD_SUBPROJECTS.includes(ent.name) || safeIsFile2(path3.join(full, "package.json"), rootDir) || safeIsFile2(path3.join(full, "Cargo.toml"), rootDir) || safeIsFile2(path3.join(full, "pyproject.toml"), rootDir) || safeIsFile2(path3.join(full, "Package.swift"), rootDir)) {
+      } else if (STANDARD_SUBPROJECTS.includes(ent.name) || safeIsFile2(path4.join(full, "package.json"), rootDir) || safeIsFile2(path4.join(full, "Cargo.toml"), rootDir) || safeIsFile2(path4.join(full, "pyproject.toml"), rootDir) || safeIsFile2(path4.join(full, "Package.swift"), rootDir)) {
         if (subdirsToInspect.length < 18) subdirsToInspect.push(full);
-        if (safeIsFile2(path3.join(full, "package.json"), rootDir) || safeIsFile2(path3.join(full, "Cargo.toml"), rootDir) || safeIsFile2(path3.join(full, "pyproject.toml"), rootDir) || safeIsFile2(path3.join(full, "Package.swift"), rootDir)) {
+        if (safeIsFile2(path4.join(full, "package.json"), rootDir) || safeIsFile2(path4.join(full, "Cargo.toml"), rootDir) || safeIsFile2(path4.join(full, "pyproject.toml"), rootDir) || safeIsFile2(path4.join(full, "Package.swift"), rootDir)) {
           workspacePackages.push({
             path: ent.name,
             fileCount: counted.count,
@@ -39860,7 +41113,7 @@ function generateRepoContextMap(folderPath, { projectState = null, cloudProvider
     extractCommandsFromDir(sub, rootDir, commands, detectedFrameworks, manifests, entrypoints);
     for (const epRel of ENTRYPOINT_CANDIDATES) {
       if (entrypoints.size >= 16) break;
-      const candidate = path3.join(sub, epRel);
+      const candidate = path4.join(sub, epRel);
       if (safeIsFile2(candidate, rootDir)) {
         entrypoints.add(relPosix(rootDir, candidate));
       }
@@ -39868,20 +41121,20 @@ function generateRepoContextMap(folderPath, { projectState = null, cloudProvider
   }
   for (const epRel of ENTRYPOINT_CANDIDATES) {
     if (entrypoints.size >= 16) break;
-    const candidate = path3.join(rootDir, epRel);
+    const candidate = path4.join(rootDir, epRel);
     if (safeIsFile2(candidate, rootDir)) {
       entrypoints.add(relPosix(rootDir, candidate));
     }
   }
   for (const binDir of ["bin", "scripts"]) {
-    const absBin = path3.join(rootDir, binDir);
+    const absBin = path4.join(rootDir, binDir);
     if (!safeIsDir3(absBin, rootDir)) continue;
     try {
-      const ents = fs3.readdirSync(absBin, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+      const ents = fs4.readdirSync(absBin, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
       for (const ent of ents) {
         if (entrypoints.size >= 16) break;
         if (!ent.isFile() || ent.isSymbolicLink() || ent.name.startsWith(".")) continue;
-        const full = path3.join(absBin, ent.name);
+        const full = path4.join(absBin, ent.name);
         if (safeIsFile2(full, rootDir)) entrypoints.add(relPosix(rootDir, full));
       }
     } catch {
@@ -39995,12 +41248,12 @@ function generateRepoContextMap(folderPath, { projectState = null, cloudProvider
 }
 
 // src/cloud-baseline-runner.mjs
-import fs4 from "node:fs";
-import path4 from "node:path";
+import fs5 from "node:fs";
+import path5 from "node:path";
 import { execFileSync as execFileSync3 } from "node:child_process";
 var CLI_TIMEOUT_MS = 5e3;
 var MAX_CLI_BUFFER = 512 * 1024;
-var MAX_SYMLINK_HOPS4 = 16;
+var MAX_SYMLINK_HOPS5 = 16;
 var MAX_CONFIG_BYTES = 65536;
 var GCP_PROJECT_ID_RE = /^[a-z][a-z0-9-]{4,30}$/;
 var BILLABLE_GCP_APIS = /* @__PURE__ */ new Map([
@@ -40059,40 +41312,40 @@ function redactSecrets(raw, maxLen = 300) {
     "[redacted]"
   ).replace(/\bBearer\s+[A-Za-z0-9._~+/-]{12,}\b/gi, "Bearer [redacted]").replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi, "[id]").replace(/\b[0-9a-f]{32,}\b/gi, "[id]").replace(/[\r\n]+/g, " ").replace(/\s+/g, " ").trim().slice(0, maxLen);
 }
-function canonicalPath4(p2) {
+function canonicalPath5(p2) {
   if (!p2 || typeof p2 !== "string") return "";
   const trimmed = p2.trim();
   if (!trimmed || trimmed.includes("\0")) return "";
-  let current = path4.resolve(trimmed);
+  let current = path5.resolve(trimmed);
   let symlinkCount = 0;
   while (true) {
-    const parsed = path4.parse(current);
+    const parsed = path5.parse(current);
     const root = parsed.root;
     const rest = current.slice(root.length);
     const segments = rest.split(/[\\/]+/).filter(Boolean);
     let built = root;
     let restarted = false;
     for (let i = 0; i < segments.length; i++) {
-      const next = path4.join(built, segments[i]);
+      const next = path5.join(built, segments[i]);
       let lst = null;
       try {
-        lst = fs4.lstatSync(next);
+        lst = fs5.lstatSync(next);
       } catch (err) {
         if (err && err.code === "ELOOP") return "";
-        return path4.normalize(path4.join(next, ...segments.slice(i + 1)));
+        return path5.normalize(path5.join(next, ...segments.slice(i + 1)));
       }
       if (lst.isSymbolicLink()) {
         symlinkCount += 1;
-        if (symlinkCount > MAX_SYMLINK_HOPS4) return "";
+        if (symlinkCount > MAX_SYMLINK_HOPS5) return "";
         let linkTarget;
         try {
-          linkTarget = fs4.readlinkSync(next);
+          linkTarget = fs5.readlinkSync(next);
         } catch {
           return "";
         }
-        const resolvedTarget = path4.resolve(path4.dirname(next), linkTarget);
+        const resolvedTarget = path5.resolve(path5.dirname(next), linkTarget);
         const remaining = segments.slice(i + 1);
-        current = remaining.length > 0 ? path4.join(resolvedTarget, ...remaining) : resolvedTarget;
+        current = remaining.length > 0 ? path5.join(resolvedTarget, ...remaining) : resolvedTarget;
         restarted = true;
         break;
       }
@@ -40100,49 +41353,49 @@ function canonicalPath4(p2) {
     }
     if (!restarted) {
       try {
-        return fs4.realpathSync(built);
+        return fs5.realpathSync(built);
       } catch {
-        return path4.normalize(built);
+        return path5.normalize(built);
       }
     }
   }
 }
-function isInsideRoot4(targetPath, rootDir) {
+function isInsideRoot5(targetPath, rootDir) {
   if (!targetPath || !rootDir) return false;
-  const root = canonicalPath4(rootDir);
-  const target = canonicalPath4(targetPath);
+  const root = canonicalPath5(rootDir);
+  const target = canonicalPath5(targetPath);
   if (!root || !target) return false;
   const cmpRoot = process.platform === "win32" || process.platform === "darwin" ? root.toLowerCase() : root;
   const cmpTarget = process.platform === "win32" || process.platform === "darwin" ? target.toLowerCase() : target;
-  const rel = path4.relative(cmpRoot, cmpTarget);
-  return rel === "" || !rel.startsWith("..") && !path4.isAbsolute(rel);
+  const rel = path5.relative(cmpRoot, cmpTarget);
+  return rel === "" || !rel.startsWith("..") && !path5.isAbsolute(rel);
 }
 function safeIsDir4(p2, rootDir) {
   try {
-    const real = canonicalPath4(p2);
+    const real = canonicalPath5(p2);
     if (!real) return false;
-    if (rootDir && !isInsideRoot4(real, rootDir)) return false;
-    return fs4.statSync(real).isDirectory();
+    if (rootDir && !isInsideRoot5(real, rootDir)) return false;
+    return fs5.statSync(real).isDirectory();
   } catch {
     return false;
   }
 }
 function safeReadContainedText(filePath, rootDir, maxBytes = MAX_CONFIG_BYTES) {
   try {
-    const realFile = canonicalPath4(filePath);
-    if (!realFile || !rootDir || !isInsideRoot4(realFile, rootDir)) return "";
-    const st = fs4.lstatSync(realFile);
+    const realFile = canonicalPath5(filePath);
+    if (!realFile || !rootDir || !isInsideRoot5(realFile, rootDir)) return "";
+    const st = fs5.lstatSync(realFile);
     if (!st.isFile()) return "";
     const len = Math.min(st.size, maxBytes);
     if (len <= 0) return "";
     const buf = Buffer.alloc(len);
-    const fd = fs4.openSync(realFile, "r");
+    const fd = fs5.openSync(realFile, "r");
     try {
-      const fst = fs4.fstatSync(fd);
+      const fst = fs5.fstatSync(fd);
       if (!fst.isFile()) return "";
-      fs4.readSync(fd, buf, 0, Math.min(len, fst.size), 0);
+      fs5.readSync(fd, buf, 0, Math.min(len, fst.size), 0);
     } finally {
-      fs4.closeSync(fd);
+      fs5.closeSync(fd);
     }
     return buf.toString("utf8");
   } catch {
@@ -40201,8 +41454,8 @@ function findWranglerConfigs(rootDir) {
   const seenDirs = /* @__PURE__ */ new Set();
   const addDir = (p2) => {
     if (candidateDirs.length >= 20) return;
-    const real = canonicalPath4(p2);
-    if (!real || !isInsideRoot4(real, rootDir) || !safeIsDir4(real, rootDir)) return;
+    const real = canonicalPath5(p2);
+    if (!real || !isInsideRoot5(real, rootDir) || !safeIsDir4(real, rootDir)) return;
     const key = process.platform === "win32" || process.platform === "darwin" ? real.toLowerCase() : real;
     if (seenDirs.has(key)) return;
     seenDirs.add(key);
@@ -40210,16 +41463,16 @@ function findWranglerConfigs(rootDir) {
   };
   addDir(rootDir);
   for (const sub of ["worker", "workers", "web", "api", "server", "backend", "frontend", "functions", "mcp-app"]) {
-    addDir(path4.join(rootDir, sub));
+    addDir(path5.join(rootDir, sub));
   }
   for (const parentName of ["apps", "packages", "services"]) {
-    const parent = path4.join(rootDir, parentName);
+    const parent = path5.join(rootDir, parentName);
     if (!safeIsDir4(parent, rootDir)) continue;
     try {
-      for (const ent of fs4.readdirSync(parent, { withFileTypes: true })) {
+      for (const ent of fs5.readdirSync(parent, { withFileTypes: true })) {
         if (candidateDirs.length >= 20) break;
         if (!ent.isDirectory() || ent.isSymbolicLink() || ent.name.startsWith(".") || SKIP_DIRS3.has(ent.name)) continue;
-        addDir(path4.join(parent, ent.name));
+        addDir(path5.join(parent, ent.name));
       }
     } catch {
     }
@@ -40227,12 +41480,12 @@ function findWranglerConfigs(rootDir) {
   const found = [];
   for (const dir of candidateDirs) {
     for (const fname of ["wrangler.toml", "wrangler.jsonc", "wrangler.json"]) {
-      const full = path4.join(dir, fname);
-      const real = canonicalPath4(full);
-      if (!real || !isInsideRoot4(real, rootDir)) continue;
+      const full = path5.join(dir, fname);
+      const real = canonicalPath5(full);
+      if (!real || !isInsideRoot5(real, rootDir)) continue;
       try {
-        if (fs4.lstatSync(real).isFile()) {
-          found.push({ absPath: real, relPath: path4.relative(rootDir, real).replace(/\\/g, "/") || fname });
+        if (fs5.lstatSync(real).isFile()) {
+          found.push({ absPath: real, relPath: path5.relative(rootDir, real).replace(/\\/g, "/") || fname });
         }
       } catch {
       }
@@ -40289,7 +41542,7 @@ function sanitizeResourceName(val) {
   return clean;
 }
 function parseWranglerBindings(folderPath) {
-  const rootDir = folderPath && typeof folderPath === "string" ? canonicalPath4(folderPath) : "";
+  const rootDir = folderPath && typeof folderPath === "string" ? canonicalPath5(folderPath) : "";
   if (!rootDir) return null;
   const configs = findWranglerConfigs(rootDir);
   if (configs.length === 0) return null;
@@ -41080,1060 +42333,13 @@ function collectCloudUsageBaselines({ folderPath = "", providers = [], isDemo = 
   return { collectedAt, results };
 }
 
-// src/pdf-exporter.mjs
-import crypto from "node:crypto";
-import fs5 from "node:fs";
-import os from "node:os";
-import path5 from "node:path";
-import { execFileSync as execFileSync4, spawn } from "node:child_process";
-import { pathToFileURL } from "node:url";
-var MAX_SYMLINK_HOPS5 = 16;
-function canonicalPath5(p2) {
-  if (!p2 || typeof p2 !== "string") return "";
-  const trimmed = p2.trim();
-  if (!trimmed || trimmed.includes("\0")) return "";
-  let current = path5.resolve(trimmed);
-  let symlinkCount = 0;
-  while (true) {
-    const parsed = path5.parse(current);
-    const root = parsed.root;
-    const rest = current.slice(root.length);
-    const segments = rest.split(/[\\/]+/).filter(Boolean);
-    let built = root;
-    let restarted = false;
-    for (let i = 0; i < segments.length; i++) {
-      const next = path5.join(built, segments[i]);
-      let lst = null;
-      try {
-        lst = fs5.lstatSync(next);
-      } catch (err) {
-        if (err && err.code === "ELOOP") return "";
-        return path5.normalize(path5.join(next, ...segments.slice(i + 1)));
-      }
-      if (lst.isSymbolicLink()) {
-        symlinkCount += 1;
-        if (symlinkCount > MAX_SYMLINK_HOPS5) return "";
-        let linkTarget;
-        try {
-          linkTarget = fs5.readlinkSync(next);
-        } catch {
-          return "";
-        }
-        const resolvedTarget = path5.resolve(path5.dirname(next), linkTarget);
-        const remaining = segments.slice(i + 1);
-        current = remaining.length > 0 ? path5.join(resolvedTarget, ...remaining) : resolvedTarget;
-        restarted = true;
-        break;
-      }
-      built = next;
-    }
-    if (!restarted) {
-      try {
-        return fs5.realpathSync(built);
-      } catch {
-        return path5.normalize(built);
-      }
-    }
-  }
-}
-function assertNotSymlink(filePath) {
-  try {
-    if (fs5.lstatSync(filePath).isSymbolicLink()) {
-      throw new Error(`Forbidden: refusing to write through symlink: ${filePath}`);
-    }
-  } catch (err) {
-    if (err && err.code !== "ENOENT") throw err;
-  }
-}
-function isInsideRoot5(targetPath, rootDir) {
-  if (!targetPath || !rootDir) return false;
-  const root = canonicalPath5(rootDir);
-  const target = canonicalPath5(targetPath);
-  if (!root || !target) return false;
-  const cmpRoot = process.platform === "win32" || process.platform === "darwin" ? root.toLowerCase() : root;
-  const cmpTarget = process.platform === "win32" || process.platform === "darwin" ? target.toLowerCase() : target;
-  const rel = path5.relative(cmpRoot, cmpTarget);
-  return rel === "" || !rel.startsWith("..") && !path5.isAbsolute(rel);
-}
-function esc2(val) {
-  return String(val ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
-}
-function slugify2(str) {
-  return String(str || "project").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 48) || "project";
-}
-function isCompositeIndexUnit(unit, metricName) {
-  return /\bindex\b|x0\s*=\s*100|composite|weighted/i.test(`${unit || ""} ${metricName || ""}`);
-}
-function formatGainBadge(f2) {
-  const raw = String(f2?.roi_verdict || "").trim();
-  const norm = raw.toLowerCase();
-  if (norm === "high" || norm === "high roi" || norm === "high gain" || norm === "strong") {
-    return { label: "High Gain", cls: "pill-success" };
-  }
-  if (norm === "medium" || norm === "med" || norm === "moderate" || norm === "medium roi" || norm === "moderate gain") {
-    return { label: "Moderate Gain", cls: "pill-royal" };
-  }
-  if (norm === "low" || norm === "small" || norm === "low roi" || norm === "small gain") {
-    return { label: "Small Gain", cls: "pill-warning" };
-  }
-  if (norm === "skip" || norm === "none" || norm === "noise" || f2?.recommended === false) {
-    return { label: "Skip (Low ROI)", cls: "pill-warning" };
-  }
-  return {
-    label: raw || (f2?.recommended ? "High Gain" : "Skip (Low ROI)"),
-    cls: f2?.recommended ? "pill-success" : "pill-warning"
-  };
-}
-function formatReadableDate(iso) {
-  if (!iso) return (/* @__PURE__ */ new Date()).toLocaleString();
-  const d2 = new Date(iso);
-  if (Number.isNaN(d2.getTime())) return String(iso);
-  return d2.toLocaleString(void 0, {
-    year: "numeric",
-    month: "short",
-    day: "numeric",
-    hour: "numeric",
-    minute: "2-digit"
-  });
-}
-function findChromeBinary() {
-  const candidates = process.platform === "darwin" ? [
-    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-    "/Applications/Chromium.app/Contents/MacOS/Chromium",
-    "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
-    "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser"
-  ] : process.platform === "win32" ? [
-    path5.join(process.env["PROGRAMFILES"] || "C:\\Program Files", "Google", "Chrome", "Application", "chrome.exe"),
-    path5.join(process.env["PROGRAMFILES(X86)"] || "C:\\Program Files (x86)", "Google", "Chrome", "Application", "chrome.exe"),
-    path5.join(process.env["LOCALAPPDATA"] || "", "Google", "Chrome", "Application", "chrome.exe"),
-    path5.join(process.env["PROGRAMFILES(X86)"] || "C:\\Program Files (x86)", "Microsoft", "Edge", "Application", "msedge.exe")
-  ] : [
-    "/usr/bin/google-chrome",
-    "/usr/bin/google-chrome-stable",
-    "/usr/bin/chromium",
-    "/usr/bin/chromium-browser",
-    "/snap/bin/chromium"
-  ];
-  for (const c of candidates) {
-    if (c && fs5.existsSync(c)) return c;
-  }
-  return null;
-}
-function formatTradeoffPriorityLabel(priority) {
-  switch (String(priority || "pareto-choose")) {
-    case "performance":
-      return "Speed Wins Ties";
-    case "efficiency":
-      return "Hardware Efficiency Wins Ties";
-    case "cost":
-      return "Lower Cloud Bills Win Ties";
-    case "pareto-choose":
-    default:
-      return "Show Side-by-Side Trade-Offs (Decide Per Target)";
-  }
-}
-function formatCloudAuthBadge(authStatus) {
-  switch (String(authStatus || "")) {
-    case "signed-in":
-      return { label: "Signed In \u2713", cls: "pill-success" };
-    case "api-key-present":
-      return { label: "API Key Present", cls: "pill-royal" };
-    case "not-signed-in":
-      return { label: "Not Signed In", cls: "pill-warning" };
-    case "cli-missing":
-      return { label: "CLI Not Installed", cls: "pill-warning" };
-    case "dashboard-only":
-    default:
-      return { label: "Dashboard Billing", cls: "" };
-  }
-}
-function formatUsdMonthly(val) {
-  if (val === null || val === void 0 || val === "") return "\u2014";
-  const n = Number(val);
-  if (!Number.isFinite(n) || n < 0) return "\u2014";
-  return `$${n.toLocaleString("en-US", { maximumFractionDigits: n % 1 === 0 ? 0 : 2 })}/mo`;
-}
-function buildOptimizerReportHtml({ project, workflow, optimizer }) {
-  const projectName = optimizer?.contract?.project_name || project?.projectName || "Project";
-  const platformLabel = project?.platformLabel || project?.platform || "App";
-  const scopeLabel = workflow?.optimizerScope === "entire-app" ? "Entire App Scope" : workflow?.tools?.featureBuilder ? "Task-Related Area Scope" : "Focused Module Scope";
-  const criteria = optimizer?.criteria || null;
-  const cloudBaselines = optimizer?.cloudBaselines || null;
-  const cloudProviders = Array.isArray(cloudBaselines?.providers) ? cloudBaselines.providers : [];
-  const dossier = optimizer?.research_dossier || null;
-  const survey = dossier?.codebase_survey || null;
-  const findings = Array.isArray(dossier?.research_findings) ? dossier.research_findings : [];
-  const rejected = Array.isArray(dossier?.rejected_ideas) ? dossier.rejected_ideas : [];
-  const stats = dossier?.stats || {};
-  const items = Array.isArray(optimizer?.discovery?.items) ? optimizer.discovery.items : [];
-  const options = Array.isArray(optimizer?.discovery?.options) ? optimizer.discovery.options : [];
-  const goals = optimizer?.goals || null;
-  const forecasts = Array.isArray(goals?.project_forecasts) ? goals.project_forecasts : [];
-  const wins = Array.isArray(optimizer?.wins) ? optimizer.wins : [];
-  const activeGoalLabels = [];
-  if (criteria?.goals?.performance) activeGoalLabels.push("Improve Performance");
-  if (criteria?.goals?.efficiency) activeGoalLabels.push("Improve Efficiency");
-  if (criteria?.goals?.cost) activeGoalLabels.push("Lower Costs");
-  const showCriteriaOrCloud = Boolean(criteria?.confirmed || cloudProviders.length > 0);
-  const perTargetPicks = criteria?.perTargetTradeoffs && typeof criteria.perTargetTradeoffs === "object" ? Object.entries(criteria.perTargetTradeoffs).filter(([k2, v2]) => k2 && v2) : [];
-  const totalTrackedMonthlySpend = cloudProviders.filter((p2) => !p2?.skipped && Number.isFinite(Number(p2?.monthlySpendUsd))).reduce((sum, p2) => sum + Number(p2.monthlySpendUsd), 0);
-  const hasAnyMonthlySpend = cloudProviders.some(
-    (p2) => !p2?.skipped && p2?.monthlySpendUsd !== null && p2?.monthlySpendUsd !== void 0 && Number.isFinite(Number(p2.monthlySpendUsd))
-  );
-  const criteriaAndCloudHtml = showCriteriaOrCloud ? `
-    <section class="section">
-      <h2>Optimization Goals, Trade-Off Priority &amp; Cloud Usage Baselines</h2>
-      <div class="card avoid-break" style="gap:9px;">
-        <div class="card-head">
-          <div>
-            <div class="mini-label">Confirmed Optimization Criteria</div>
-            <div class="chip-row" style="margin-top:4px;">
-              ${activeGoalLabels.length ? activeGoalLabels.map((lbl) => `<span class="pill ${lbl === "Lower Costs" ? "pill-success" : "pill-royal"}">${esc2(lbl)}</span>`).join("") : `<span class="pill">Performance (Default)</span>`}
-            </div>
-          </div>
-          <div style="text-align:right;">
-            <div class="mini-label">Trade-Off Tie-Breaker</div>
-            <span class="pill pill-royal">${esc2(formatTradeoffPriorityLabel(criteria?.tradeoffPriority))}</span>
-          </div>
-        </div>
-        ${criteria?.notes ? `
-            <div class="sub-box">
-              <div class="mini-label">Guardrails &amp; Constraints</div>
-              <div class="small-text">${esc2(criteria.notes)}</div>
-            </div>
-          ` : ""}
-        ${perTargetPicks.length ? `
-            <div class="sub-box">
-              <div class="mini-label">Per-Target Trade-Off Selections</div>
-              <div class="chip-row" style="margin-top:3px;">
-                ${perTargetPicks.map(([tid, optId]) => {
-    const matchedItem = items.find((it) => it.id === tid);
-    const matchedOpt = Array.isArray(matchedItem?.tradeoff_options) ? matchedItem.tradeoff_options.find((o) => o.id === optId) : null;
-    const itemLabel = matchedItem?.title || tid;
-    const optLabel = matchedOpt?.label || optId;
-    return `<span class="pill pill-royal">${esc2(itemLabel)}: ${esc2(optLabel)}</span>`;
-  }).join("")}
-              </div>
-            </div>
-          ` : ""}
-        ${cloudProviders.length > 0 || cloudBaselines?.customMonthlyBudgetUsd != null || cloudBaselines?.billingNotes ? `
-            <div style="margin-top:2px;">
-              <div class="card-head" style="margin-bottom:6px;align-items:center;">
-                <div class="mini-label" style="margin:0;">Cloud &amp; Metered API Usage Baselines</div>
-                <div class="chip-row">
-                  <span class="pill ${cloudBaselines?.baselineMode === "live-cloud" ? "pill-success" : "pill-warning"}">${esc2(
-    cloudBaselines?.baselineMode === "live-cloud" ? "Live Cloud Telemetry" : "Code & Spend Estimates Only"
-  )}</span>
-                  ${hasAnyMonthlySpend ? `<span class="pill pill-royal">Tracked Spend: ${esc2(formatUsdMonthly(totalTrackedMonthlySpend))}</span>` : ""}
-                  ${cloudBaselines?.customMonthlyBudgetUsd != null ? `<span class="pill">Budget Target: ${esc2(formatUsdMonthly(cloudBaselines.customMonthlyBudgetUsd))}</span>` : ""}
-                </div>
-              </div>
-              ${cloudProviders.length > 0 ? `
-                <table class="roi-table">
-                  <thead>
-                    <tr>
-                      <th style="width:24%;">Provider</th>
-                      <th style="width:24%;">Detected Services</th>
-                      <th style="width:24%;">Sign-In Status</th>
-                      <th style="width:28%;">Est. Monthly Spend &amp; Usage</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    ${cloudProviders.map((p2) => {
-    const badge = formatCloudAuthBadge(p2?.authStatus);
-    const services = Array.isArray(p2?.detectedServices) ? p2.detectedServices : [];
-    return `
-                        <tr class="avoid-break"${p2?.skipped ? ` style="opacity:0.65;"` : ""}>
-                          <td>
-                            <div class="td-title">${esc2(p2?.name || p2?.id || "Provider")}</div>
-                            <div class="chip-row" style="margin-top:3px;">
-                              <span class="pill">${p2?.detectedInCode ? "Auto-detected" : "Added manually"}</span>
-                              ${p2?.skipped ? `<span class="pill pill-warning">Skipped</span>` : ""}
-                            </div>
-                          </td>
-                          <td>
-                            ${services.length ? `<div class="chip-row">${services.map((s) => `<span class="pill">${esc2(s)}</span>`).join("")}</div>` : `<span class="td-sub">\u2014</span>`}
-                          </td>
-                          <td>
-                            <span class="pill ${badge.cls}">${esc2(badge.label)}</span>
-                            ${p2?.accountLabel ? `<div class="td-sub" style="margin-top:3px;">${esc2(p2.accountLabel)}</div>` : ""}
-                          </td>
-                          <td>
-                            <div class="td-title mono">${esc2(formatUsdMonthly(p2?.monthlySpendUsd))}</div>
-                            ${p2?.usageSummary ? `<div class="td-sub">${esc2(p2.usageSummary)}</div>` : ""}
-                          </td>
-                        </tr>
-                      `;
-  }).join("")}
-                  </tbody>
-                </table>
-              ` : ""}
-              ${cloudBaselines?.billingNotes ? `
-                  <div class="sub-box" style="margin-top:8px;">
-                    <div class="mini-label">Billing &amp; Usage Notes</div>
-                    <div class="small-text">${esc2(cloudBaselines.billingNotes)}</div>
-                  </div>
-                ` : ""}
-            </div>
-          ` : ""}
-      </div>
-    </section>
-  ` : "";
-  const unit = String(goals?.unit || "").trim();
-  const isComposite = isCompositeIndexUnit(unit, goals?.metric_name);
-  const isMinimize = String(goals?.direction || "").toLowerCase() === "minimize";
-  let baselineText = "Not measured yet";
-  if (optimizer?.baseline_raw_median != null && !isComposite) {
-    baselineText = `${optimizer.baseline_raw_median}${unit ? ` ${unit}` : ""}`;
-  } else if (forecasts.length > 0) {
-    baselineText = `${forecasts.length} target${forecasts.length === 1 ? "" : "s"} measured`;
-  } else if (goals?.baseline_value != null && !isComposite) {
-    baselineText = `${goals.baseline_value}${unit ? ` ${unit}` : ""}`;
-  }
-  let bestText = "Not run yet";
-  if (optimizer?.best_lcb?.median_raw_score != null) {
-    if (isComposite && optimizer?.baseline_raw_median) {
-      const base = Number(optimizer.baseline_raw_median);
-      const best = Number(optimizer.best_lcb.median_raw_score);
-      const pct = base > 0 ? Math.round((isMinimize ? base - best : best - base) / base * 100) : 0;
-      bestText = `${pct}% avg ${isMinimize ? "reduction" : "speedup"}`;
-    } else {
-      bestText = `${optimizer.best_lcb.median_raw_score}${unit ? ` ${unit}` : ""}`;
-    }
-  }
-  const modestPct = Math.round(Math.abs(Number(goals?.modest?.pct_improvement ?? 0)));
-  const ambitiousPct = Math.round(Math.abs(Number(goals?.ambitious?.pct_improvement ?? 0)));
-  const modestPill = isComposite ? `~${modestPct}% avg ${isMinimize ? "reduction" : "speedup"}` : `${goals?.baseline_value ?? ""} \u2192 ${goals?.modest?.target_value ?? ""} ${unit} (${isMinimize ? "-" : "+"}${modestPct}%)`.trim();
-  const ambitiousPill = isComposite ? `~${ambitiousPct}% avg ${isMinimize ? "reduction" : "speedup"}` : `${goals?.baseline_value ?? ""} \u2192 ${goals?.ambitious?.target_value ?? ""} ${unit} (${isMinimize ? "-" : "+"}${ambitiousPct}%)`.trim();
-  const recordedAt = formatReadableDate(optimizer?.assessment_recorded_at || optimizer?.updated_at);
-  const exportedAt = formatReadableDate((/* @__PURE__ */ new Date()).toISOString());
-  const targetsHtml = items.length ? `
-    <section class="section">
-      <div class="section-head">
-        <h2>1. Research-Backed Optimization Targets (${items.length})</h2>
-        ${options.length ? `<div class="chip-row">${options.map((o) => `<span class="pill pill-royal">${esc2(o.label || o.id)} (${(o.includes_items || []).length})</span>`).join("")}</div>` : ""}
-      </div>
-      <div class="card-grid-2">
-        ${items.map((it, idx) => {
-    const mechs = Array.isArray(it.researched_mechanisms) ? it.researched_mechanisms : [];
-    const impacts = it.criteria_impacts && typeof it.criteria_impacts === "object" ? it.criteria_impacts : null;
-    const impactPills = impacts ? [
-      impacts.performance === "improves" ? `<span class="pill pill-royal">+Speed</span>` : impacts.performance === "tradeoff" ? `<span class="pill pill-warning">Speed Trade-Off</span>` : "",
-      impacts.efficiency === "improves" ? `<span class="pill pill-royal">+Efficiency</span>` : impacts.efficiency === "tradeoff" ? `<span class="pill pill-warning">Efficiency Trade-Off</span>` : "",
-      impacts.cost === "improves" ? `<span class="pill pill-success">-Cloud Bill</span>` : impacts.cost === "tradeoff" ? `<span class="pill pill-warning">Cost Trade-Off</span>` : ""
-    ].filter(Boolean) : [];
-    const chosenOptId = criteria?.perTargetTradeoffs?.[it.id] || "";
-    const chosenOpt = chosenOptId && Array.isArray(it.tradeoff_options) ? it.tradeoff_options.find((o) => o.id === chosenOptId) : null;
-    return `
-            <article class="card avoid-break">
-              <div class="card-head">
-                <div class="card-title"><span class="idx-badge">${idx + 1}</span>${esc2(it.title || it.id)}</div>
-                <span class="pill pill-royal">${esc2(it.category || "codebase")}</span>
-              </div>
-              <p class="body-text">${esc2(it.benchmark_summary || "")}</p>
-              ${impactPills.length ? `<div class="chip-row">${impactPills.join("")}</div>` : ""}
-              ${chosenOpt ? `<div class="sub-box"><div class="mini-label">Chosen Trade-Off Direction</div><div class="small-text"><strong>${esc2(chosenOpt.label)}:</strong> ${esc2(chosenOpt.gains || "")}${chosenOpt.tradeoff ? ` (Trade-off: ${esc2(chosenOpt.tradeoff)})` : ""}</div></div>` : ""}
-              ${mechs.length ? `
-                  <div class="sub-box">
-                    <div class="mini-label">Researched Lossless Approach</div>
-                    <ul class="bullet-list">
-                      ${mechs.map((m2) => `<li>${esc2(m2)}</li>`).join("")}
-                    </ul>
-                  </div>
-                ` : ""}
-              <div class="card-foot">
-                <span class="mono">${esc2(it.benchmark_metric || "")}${it.direction ? ` (${esc2(it.direction)})` : ""}</span>
-                <span class="pill">${it.may_affect_output_quality ? "Lossless Guarded" : "Pure Speed"}</span>
-              </div>
-            </article>
-          `;
-  }).join("")}
-      </div>
-    </section>
-  ` : "";
-  const roiHtml = forecasts.length || goals ? `
-    <section class="section">
-      <h2>2. Measured Baselines &amp; Expected Performance Gains</h2>
-      ${forecasts.length ? `
-        <table class="roi-table">
-          <thead>
-            <tr>
-              <th style="width:36%;">Target &amp; Lossless Mechanism</th>
-              <th style="width:24%;">Measured Baseline</th>
-              <th style="width:26%;">Expected Improvement</th>
-              <th style="width:14%;">Performance Gains</th>
-            </tr>
-          </thead>
-          <tbody>
-            ${forecasts.map((f2) => {
-    const badge = formatGainBadge(f2);
-    return `
-                <tr class="avoid-break">
-                  <td>
-                    <div class="td-title">${esc2(f2.title || f2.id)}</div>
-                    <div class="td-sub">${esc2(f2.expected_gain_summary || "")}</div>
-                  </td>
-                  <td class="mono">${esc2(f2.baseline_display || "\u2014")}</td>
-                  <td>
-                    <div><strong>Modest:</strong> ${esc2(f2.modest_display || "\u2014")}</div>
-                    <div style="color:#153d72;margin-top:2px;"><strong>Ambitious:</strong> ${esc2(f2.ambitious_display || "\u2014")}</div>
-                  </td>
-                  <td><span class="pill ${badge.cls}">${esc2(badge.label)}</span></td>
-                </tr>
-              `;
-  }).join("")}
-          </tbody>
-        </table>
-      ` : ""}
-
-      ${goals ? `
-        <div class="card-grid-2" style="margin-top:12px;">
-          <div class="card avoid-break">
-            <div class="card-head">
-              <div>
-                <div class="mini-label">Option 1 \xB7 Faster &amp; Lower Risk</div>
-                <div class="card-title">Modest \u2014 Quick, High-Certainty Wins</div>
-              </div>
-              <span class="pill pill-success">${esc2(modestPill)}</span>
-            </div>
-            <p class="body-text">${esc2(goals.modest?.rationale || "Surgical, high-certainty fixes with minimal code churn.")}</p>
-            <div class="card-foot">
-              <span class="mono">~${esc2(goals.modest?.estimated_hours || 1.25)}h wall time</span>
-              <span class="pill pill-success">Surgical fixes</span>
-            </div>
-          </div>
-          <div class="card card-accent avoid-break">
-            <div class="card-head">
-              <div>
-                <div class="mini-label">Option 2 \xB7 Maximum Savings</div>
-                <div class="card-title">Ambitious \u2014 Deep Full-Stack Optimization</div>
-              </div>
-              <span class="pill pill-royal">${esc2(ambitiousPill)}</span>
-            </div>
-            <p class="body-text">${esc2(goals.ambitious?.rationale || "Deep end-to-end architectural refactors for maximum lossless savings.")}</p>
-            <div class="card-foot">
-              <span class="mono">~${esc2(goals.ambitious?.estimated_hours || 2.5)}h wall time</span>
-              <span class="pill pill-royal">Deep refactors</span>
-            </div>
-          </div>
-        </div>
-      ` : ""}
-    </section>
-  ` : "";
-  const dossierHtml = dossier ? `
-    <section class="section">
-      <h2>3. Phase 00A &amp; 00B \xB7 Codebase Survey &amp; Deep Research Dossier</h2>
-      <div class="card avoid-break" style="margin-bottom:10px;">
-        <p class="body-text" style="margin:0;">${esc2(survey?.survey_summary || "Exhaustive scoped codebase study and external SOTA lossless research.")}</p>
-        <div class="chip-row" style="margin-top:8px;">
-          <span class="pill pill-royal">${esc2(stats.files_scanned_count ?? survey?.files_scanned_count ?? 0)} files studied</span>
-          <span class="pill">${esc2(stats.subsystems_count ?? survey?.subsystems_mapped?.length ?? 0)} subsystems mapped</span>
-          <span class="pill pill-success">${esc2(stats.findings_count ?? findings.length)} research findings</span>
-          <span class="pill">${esc2(stats.distinct_queries_count ?? 0)} queries \xB7 ${esc2(stats.sources_count ?? 0)} cited sources</span>
-        </div>
-      </div>
-
-      ${findings.map(
-    (f2, i) => `
-          <article class="card avoid-break" style="margin-bottom:10px;">
-            <div class="card-head">
-              <div class="card-title"><span class="idx-badge">${i + 1}</span>${esc2(f2.topic || f2.id)}</div>
-              <span class="pill pill-royal">${esc2(f2.category || "codebase")}</span>
-            </div>
-            ${Array.isArray(f2.key_techniques) && f2.key_techniques.length ? `
-                <div class="sub-box">
-                  <div class="mini-label">Researched Lossless Techniques</div>
-                  <ul class="bullet-list">${f2.key_techniques.map((t) => `<li>${esc2(t)}</li>`).join("")}</ul>
-                </div>
-              ` : ""}
-            <div class="card-grid-3">
-              <div class="sub-box">
-                <div class="mini-label">Expected Roofline / Impact</div>
-                <div class="small-text">${esc2(f2.expected_impact || "\u2014")}</div>
-              </div>
-              <div class="sub-box">
-                <div class="mini-label">Lossless Guarantee</div>
-                <div class="small-text">${esc2(f2.lossless_guarantees || "Bit-exact / lossless parity required.")}</div>
-              </div>
-              <div class="sub-box">
-                <div class="mini-label">Pitfalls &amp; Tradeoffs</div>
-                <div class="small-text">${esc2(f2.pitfalls_and_tradeoffs || "\u2014")}</div>
-              </div>
-            </div>
-            ${Array.isArray(f2.sources) && f2.sources.length ? `<div class="sources-row"><span class="mini-label" style="margin:0;">Sources:</span> ${f2.sources.map((s) => {
-      const rawUrl = typeof s?.url === "string" ? s.url.trim() : "";
-      const label = esc2(s?.title || rawUrl || "Source");
-      return /^https?:\/\//i.test(rawUrl) ? `<a class="source-link" href="${esc2(rawUrl)}">${label}</a>` : `<span class="source-link">${label}</span>`;
-    }).join(" \xB7 ")}</div>` : ""}
-          </article>
-        `
-  ).join("")}
-
-      ${rejected.length ? `
-          <div class="card avoid-break">
-            <div class="card-head">
-              <div class="card-title">Ruled-Out Ideas (Lossy or Low-ROI)</div>
-              <span class="pill pill-warning">${rejected.length} rejected</span>
-            </div>
-            <ul class="bullet-list">
-              ${rejected.map((r2) => `<li><strong>${esc2(r2.idea || "")}:</strong> ${esc2(r2.reason_rejected || "")}</li>`).join("")}
-            </ul>
-          </div>
-        ` : ""}
-    </section>
-  ` : "";
-  const winsHtml = wins.length ? `
-    <section class="section">
-      <h2>4. Verified Lossless Wins (${wins.length})</h2>
-      ${wins.map(
-    (w2) => `
-          <article class="card avoid-break" style="margin-bottom:10px;border-color:rgba(4,120,87,0.35);">
-            <div class="card-head">
-              <div class="card-title">${esc2(w2.title || w2.snapshot_hash)}</div>
-              <span class="pill pill-success">${esc2(w2.before_value)} \u2192 ${esc2(w2.after_value)} ${esc2(w2.unit || "")} ${w2.lift_pct ? `(${w2.lift_pct > 0 ? "+" : ""}${Number(w2.lift_pct).toFixed(1)}%)` : ""}</span>
-            </div>
-            <p class="body-text"><strong>What Changed:</strong> ${esc2(w2.what_changed || "")}</p>
-            <p class="body-text"><strong>Why It Worked:</strong> ${esc2(w2.why_it_worked || "")}</p>
-            ${Array.isArray(w2.files_changed) && w2.files_changed.length ? `<div class="chip-row">${w2.files_changed.map((fp) => `<span class="pill mono">${esc2(fp)}</span>`).join("")}</div>` : ""}
-          </article>
-        `
-  ).join("")}
-    </section>
-  ` : "";
-  return `<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8" />
-<title>${esc2(projectName)} \u2014 Builder Suite Optimization Report</title>
-<style>
-  @page {
-    size: letter portrait;
-    margin: 0.48in 0.5in;
-  }
-  * {
-    box-sizing: border-box;
-    -webkit-print-color-adjust: exact !important;
-    print-color-adjust: exact !important;
-  }
-  body {
-    margin: 0;
-    padding: 0;
-    font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", system-ui, sans-serif;
-    color: #08182e;
-    background: #ffffff;
-    font-size: 11px;
-    line-height: 1.48;
-  }
-  .hero {
-    background: linear-gradient(145deg, #051122 0%, #091d38 58%, #153d72 100%);
-    color: #ffffff;
-    border-radius: 12px;
-    padding: 20px 22px;
-    margin-bottom: 14px;
-  }
-  .hero-top {
-    display: flex;
-    justify-content: space-between;
-    align-items: flex-start;
-    gap: 12px;
-  }
-  .brand-kicker {
-    font-size: 10px;
-    font-weight: 700;
-    text-transform: uppercase;
-    letter-spacing: 0.08em;
-    color: rgba(226, 236, 248, 0.78);
-    margin-bottom: 4px;
-  }
-  .hero h1 {
-    margin: 0;
-    font-size: 20px;
-    font-weight: 700;
-    letter-spacing: -0.02em;
-    color: #ffffff;
-  }
-  .hero-sub {
-    margin: 5px 0 0 0;
-    font-size: 11px;
-    color: rgba(226, 236, 248, 0.86);
-  }
-  .hero-pills {
-    display: flex;
-    gap: 6px;
-    flex-wrap: wrap;
-    margin-top: 12px;
-  }
-  .hero-pill {
-    display: inline-flex;
-    align-items: center;
-    padding: 3px 9px;
-    border-radius: 9999px;
-    background: rgba(255, 255, 255, 0.14);
-    border: 1px solid rgba(255, 255, 255, 0.22);
-    color: #ffffff;
-    font-size: 10px;
-    font-weight: 600;
-  }
-  .hero-pill-warn {
-    background: #fef2f2;
-    border-color: #fca5a5;
-    color: #b91c1c;
-  }
-  .kpi-grid {
-    display: grid;
-    grid-template-columns: repeat(4, minmax(0, 1fr));
-    gap: 10px;
-    margin-bottom: 16px;
-  }
-  .kpi {
-    background: #f7fafe;
-    border: 1px solid #e2eaf3;
-    border-radius: 10px;
-    padding: 10px 12px;
-  }
-  .kpi-label {
-    font-size: 9px;
-    font-weight: 700;
-    text-transform: uppercase;
-    letter-spacing: 0.06em;
-    color: #586c85;
-  }
-  .kpi-val {
-    font-size: 15px;
-    font-weight: 700;
-    color: #08182e;
-    margin-top: 3px;
-  }
-  .kpi-sub {
-    font-size: 9.5px;
-    color: #3d516b;
-    margin-top: 2px;
-  }
-  .section {
-    margin-bottom: 16px;
-  }
-  .section-head {
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-    margin-bottom: 8px;
-  }
-  h2 {
-    margin: 0 0 8px 0;
-    font-size: 13.5px;
-    font-weight: 700;
-    color: #08182e;
-    padding-bottom: 5px;
-    border-bottom: 1.5px solid #e2eaf3;
-    break-after: avoid;
-    page-break-after: avoid;
-  }
-  .card-grid-2 {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 10px;
-  }
-  .card-grid-3 {
-    display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: 8px;
-  }
-  .card {
-    background: #ffffff;
-    border: 1px solid #d8e2ee;
-    border-radius: 10px;
-    padding: 11px 12px;
-    display: flex;
-    flex-direction: column;
-    gap: 7px;
-  }
-  .card-accent {
-    border-color: #1f5698;
-    background: #f9fbff;
-  }
-  .avoid-break {
-    break-inside: avoid;
-    page-break-inside: avoid;
-  }
-  .card-head {
-    display: flex;
-    justify-content: space-between;
-    align-items: flex-start;
-    gap: 8px;
-  }
-  .card-title {
-    font-size: 11.5px;
-    font-weight: 700;
-    color: #08182e;
-    line-height: 1.35;
-  }
-  .idx-badge {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    width: 17px;
-    height: 17px;
-    border-radius: 9999px;
-    background: #e6effa;
-    color: #153d72;
-    font-size: 9.5px;
-    font-weight: 700;
-    margin-right: 6px;
-    vertical-align: middle;
-  }
-  .body-text {
-    margin: 0;
-    font-size: 10.5px;
-    color: #1e3148;
-  }
-  .small-text {
-    font-size: 9.8px;
-    color: #1e3148;
-    line-height: 1.42;
-  }
-  .sub-box {
-    background: #f7fafe;
-    border: 1px solid #e2eaf3;
-    border-radius: 7px;
-    padding: 7px 9px;
-  }
-  .mini-label {
-    font-size: 8.8px;
-    font-weight: 700;
-    text-transform: uppercase;
-    letter-spacing: 0.05em;
-    color: #586c85;
-    margin-bottom: 3px;
-  }
-  .bullet-list {
-    margin: 0;
-    padding-left: 15px;
-    font-size: 10px;
-    color: #1e3148;
-  }
-  .bullet-list li {
-    margin-bottom: 2px;
-  }
-  .card-foot {
-    margin-top: auto;
-    padding-top: 6px;
-    border-top: 1px solid #edf2f8;
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    gap: 6px;
-    flex-wrap: wrap;
-  }
-  .chip-row {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 5px;
-  }
-  .pill {
-    display: inline-flex;
-    align-items: center;
-    padding: 2px 8px;
-    border-radius: 9999px;
-    border: 1px solid #d8e2ee;
-    background: #f7fafe;
-    color: #1e3148;
-    font-size: 9.5px;
-    font-weight: 600;
-    white-space: nowrap;
-  }
-  .pill-royal {
-    background: #e6effa;
-    border-color: rgba(31, 86, 152, 0.25);
-    color: #153d72;
-  }
-  .pill-success {
-    background: #ecfdf5;
-    border-color: rgba(4, 120, 87, 0.28);
-    color: #047857;
-  }
-  .pill-warning {
-    background: #fffbeb;
-    border-color: rgba(154, 52, 18, 0.28);
-    color: #9a3412;
-  }
-  .mono {
-    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-    font-size: 9.5px;
-    color: #3d516b;
-  }
-  .roi-table {
-    width: 100%;
-    border-collapse: collapse;
-    border: 1px solid #d8e2ee;
-    border-radius: 10px;
-    overflow: hidden;
-    font-size: 10px;
-  }
-  .roi-table th {
-    text-align: left;
-    background: #f1f5fa;
-    color: #3d516b;
-    font-size: 9px;
-    font-weight: 700;
-    text-transform: uppercase;
-    letter-spacing: 0.05em;
-    padding: 7px 9px;
-    border-bottom: 1px solid #d8e2ee;
-  }
-  .roi-table td {
-    padding: 8px 9px;
-    border-bottom: 1px solid #edf2f8;
-    vertical-align: top;
-  }
-  .td-title {
-    font-weight: 700;
-    color: #08182e;
-    margin-bottom: 2px;
-  }
-  .td-sub {
-    font-size: 9.5px;
-    color: #3d516b;
-  }
-  .sources-row {
-    font-size: 9.5px;
-    color: #3d516b;
-    display: flex;
-    flex-wrap: wrap;
-    gap: 6px;
-    align-items: center;
-  }
-  .source-link {
-    color: #153d72;
-    text-decoration: none;
-    font-weight: 600;
-  }
-  .footer {
-    margin-top: 14px;
-    padding-top: 8px;
-    border-top: 1px solid #e2eaf3;
-    display: flex;
-    justify-content: space-between;
-    font-size: 9px;
-    color: #586c85;
-  }
-</style>
-</head>
-<body>
-  <header class="hero">
-    <div class="hero-top">
-      <div>
-        <div class="brand-kicker">Builder Suite for Google Antigravity \xB7 Optimizer Report</div>
-        <h1>${esc2(projectName)} \u2014 Lossless Optimization Plan</h1>
-        <p class="hero-sub">${esc2(platformLabel)} \xB7 ${esc2(scopeLabel)}${project?.branch ? ` \xB7 Branch: ${esc2(project.branch)}` : ""}</p>
-      </div>
-      <div style="text-align:right;font-size:9.5px;color:rgba(226,236,248,0.82);">
-        <div>Assessment: ${esc2(recordedAt)}</div>
-        <div>Exported: ${esc2(exportedAt)}</div>
-      </div>
-    </div>
-    <div class="hero-pills">
-      <span class="hero-pill">Lossless &amp; Zero-Regression Locked \u2713</span>
-      ${activeGoalLabels.length && criteria?.confirmed ? `<span class="hero-pill">Goals: ${esc2(activeGoalLabels.join(" \xB7 "))}</span>` : ""}
-      <span class="hero-pill">${items.length} Optimization Target${items.length === 1 ? "" : "s"}</span>
-      ${findings.length ? `<span class="hero-pill">${findings.length} Deep Research Finding${findings.length === 1 ? "" : "s"}</span>` : ""}
-      ${wins.length ? `<span class="hero-pill">${wins.length} Verified Win${wins.length === 1 ? "" : "s"}</span>` : ""}
-      ${optimizer?.is_previous_assessment ? `<span class="hero-pill hero-pill-warn">Previous Assessment Snapshot</span>` : ""}
-    </div>
-  </header>
-
-  <section class="kpi-grid">
-    <div class="kpi">
-      <div class="kpi-label">Optimizer Scope</div>
-      <div class="kpi-val">${esc2(scopeLabel)}</div>
-      <div class="kpi-sub">${esc2(projectName)}</div>
-    </div>
-    <div class="kpi">
-      <div class="kpi-label">Untouched Baseline</div>
-      <div class="kpi-val">${esc2(baselineText)}</div>
-      <div class="kpi-sub">Lossless parity locked</div>
-    </div>
-    <div class="kpi">
-      <div class="kpi-label">Best Verified Result</div>
-      <div class="kpi-val" style="color:${wins.length ? "#047857" : "#3d516b"};">${esc2(bestText)}</div>
-      <div class="kpi-sub">${wins.length} confirmed lossless win${wins.length === 1 ? "" : "s"}</div>
-    </div>
-    <div class="kpi">
-      <div class="kpi-label">Research Coverage</div>
-      <div class="kpi-val">${esc2(stats.files_scanned_count ?? survey?.files_scanned_count ?? items.length)} ${stats.files_scanned_count || survey?.files_scanned_count ? "files" : "targets"}</div>
-      <div class="kpi-sub">${esc2(stats.sources_count ?? 0)} cited sources \xB7 ${findings.length} findings</div>
-    </div>
-  </section>
-
-  ${criteriaAndCloudHtml}
-  ${targetsHtml}
-  ${roiHtml}
-  ${dossierHtml}
-  ${winsHtml}
-
-  <footer class="footer">
-    <span>Generated by Builder Suite for Google Antigravity (Wildwood Design System v2027.4)</span>
-    <span>${esc2(projectName)} \xB7 ${esc2(exportedAt)}</span>
-  </footer>
-</body>
-</html>`;
-}
-function exportOptimizerReportPdf({
-  project,
-  workflow,
-  optimizer,
-  outputPath = "",
-  scopedDataDir = "",
-  scopedDataDirs = [],
-  dataDir = "",
-  demoDir = "",
-  openAfterExport = true
-}) {
-  const projectName = optimizer?.contract?.project_name || project?.projectName || "project";
-  const now = /* @__PURE__ */ new Date();
-  const stamp = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}-${String(now.getHours()).padStart(2, "0")}${String(now.getMinutes()).padStart(2, "0")}`;
-  const downloadsDir = path5.join(os.homedir(), "Downloads");
-  const extraScoped = [
-    ...Array.isArray(scopedDataDirs) ? scopedDataDirs : [],
-    ...scopedDataDir ? [scopedDataDir] : [],
-    ...project?.sourceType === "demo" && demoDir ? [demoDir] : []
-  ].filter(Boolean);
-  const allowedRoots = [
-    project?.localPath || "",
-    downloadsDir,
-    os.tmpdir(),
-    ...extraScoped
-  ].filter(Boolean);
-  const isAllowedOutput = (candidatePath) => {
-    if (!candidatePath) return false;
-    if (dataDir && isInsideRoot5(candidatePath, dataDir)) {
-      return extraScoped.some((root) => isInsideRoot5(candidatePath, root));
-    }
-    return allowedRoots.some((root) => isInsideRoot5(candidatePath, root));
-  };
-  let requestedOutput = "";
-  if (outputPath && String(outputPath).trim()) {
-    const rawOut = String(outputPath).trim();
-    if (rawOut.includes("\0")) {
-      throw new Error("Invalid export outputPath: NUL byte rejected.");
-    }
-    const resolvedRaw = path5.resolve(rawOut);
-    assertNotSymlink(resolvedRaw);
-    const canonOut = canonicalPath5(rawOut);
-    if (!canonOut) {
-      throw new Error("Invalid export outputPath: could not resolve canonical path.");
-    }
-    const outExt = path5.extname(canonOut).toLowerCase();
-    if (outExt !== ".pdf" && outExt !== ".html") {
-      throw new Error("Export outputPath must have a .pdf or .html extension.");
-    }
-    const allowed = isAllowedOutput(canonOut);
-    if (!allowed) {
-      throw new Error(
-        "Forbidden: export outputPath must be inside the active project directory, ~/Downloads, the temp directory, or the active project's scoped data directory."
-      );
-    }
-    requestedOutput = canonOut;
-  }
-  const baseDir = requestedOutput ? path5.dirname(requestedOutput) : fs5.existsSync(downloadsDir) ? canonicalPath5(downloadsDir) : canonicalPath5(os.tmpdir());
-  fs5.mkdirSync(baseDir, { recursive: true });
-  const html = buildOptimizerReportHtml({ project, workflow, optimizer });
-  const chromeBin = findChromeBinary();
-  let targetFile = "";
-  let format = "pdf";
-  const wantsHtml = requestedOutput ? path5.extname(requestedOutput).toLowerCase() === ".html" : false;
-  if (chromeBin && !wantsHtml) {
-    targetFile = requestedOutput || path5.join(baseDir, `${slugify2(projectName)}-optimizations-${stamp}.pdf`);
-    if (!isAllowedOutput(targetFile)) {
-      throw new Error("Forbidden: resolved export targetFile escaped allowed roots.");
-    }
-    assertNotSymlink(targetFile);
-    const tmpDir = fs5.mkdtempSync(path5.join(os.tmpdir(), "bs-pdf-"));
-    const tmpHtml = path5.join(tmpDir, "report.html");
-    const tmpOut = `${targetFile}.${process.pid}.${crypto.randomBytes(8).toString("hex")}.tmp`;
-    fs5.writeFileSync(tmpHtml, html, { encoding: "utf8", flag: "wx", mode: 384 });
-    try {
-      execFileSync4(
-        chromeBin,
-        [
-          "--headless=new",
-          "--disable-gpu",
-          "--no-sandbox",
-          "--no-pdf-header-footer",
-          `--print-to-pdf=${tmpOut}`,
-          pathToFileURL(tmpHtml).href
-        ],
-        { timeout: 3e4, stdio: ["ignore", "pipe", "pipe"] }
-      );
-      assertNotSymlink(targetFile);
-      if (!fs5.existsSync(tmpOut)) {
-        throw new Error("Headless browser did not produce temporary PDF output.");
-      }
-      fs5.renameSync(tmpOut, targetFile);
-    } catch (err) {
-      try {
-        fs5.rmSync(tmpOut, { force: true });
-      } catch {
-      }
-      throw err;
-    } finally {
-      try {
-        fs5.rmSync(tmpDir, { recursive: true, force: true });
-      } catch {
-      }
-    }
-  } else {
-    format = "html";
-    targetFile = requestedOutput ? requestedOutput.replace(/\.pdf$/i, ".html") : path5.join(baseDir, `${slugify2(projectName)}-optimizations-${stamp}.html`);
-    if (!isAllowedOutput(targetFile)) {
-      throw new Error("Forbidden: resolved export targetFile escaped allowed roots.");
-    }
-    assertNotSymlink(targetFile);
-    const tmpOut = `${targetFile}.${process.pid}.${crypto.randomBytes(8).toString("hex")}.tmp`;
-    try {
-      fs5.writeFileSync(tmpOut, html, { encoding: "utf8", flag: "wx", mode: 384 });
-      assertNotSymlink(targetFile);
-      fs5.renameSync(tmpOut, targetFile);
-    } catch (err) {
-      try {
-        fs5.rmSync(tmpOut, { force: true });
-      } catch {
-      }
-      throw err;
-    }
-  }
-  let opened = false;
-  const finalExt = path5.extname(targetFile).toLowerCase();
-  const canAutoOpen = openAfterExport && fs5.existsSync(targetFile) && (finalExt === ".pdf" || finalExt === ".html") && isAllowedOutput(targetFile);
-  if (canAutoOpen) {
-    try {
-      const child = process.platform === "win32" ? spawn("explorer.exe", [targetFile], { detached: true, stdio: "ignore", windowsHide: true }) : spawn(process.platform === "darwin" ? "open" : "xdg-open", [targetFile], {
-        detached: true,
-        stdio: "ignore"
-      });
-      child.unref();
-      opened = true;
-    } catch {
-      opened = false;
-    }
-  }
-  const stat = fs5.existsSync(targetFile) ? fs5.statSync(targetFile) : null;
-  return {
-    ok: Boolean(stat && stat.size > 0),
-    format,
-    filePath: targetFile,
-    fileName: path5.basename(targetFile),
-    bytes: stat ? stat.size : 0,
-    opened
-  };
-}
-
 // src/security-audit-runner.mjs
 import fs6 from "node:fs";
 import os2 from "node:os";
 import net from "node:net";
 import path6 from "node:path";
 import crypto2 from "node:crypto";
-import { execFileSync as execFileSync5 } from "node:child_process";
+import { execFileSync as execFileSync4 } from "node:child_process";
 var SEVERITY_ORDER = ["CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"];
 var SEVERITY_PENALTIES = {
   CRITICAL: 22,
@@ -42205,7 +42411,7 @@ function resolvePythonCommand() {
   ];
   for (const cand of candidates) {
     try {
-      execFileSync5(cand.bin, [...cand.prefix, "--version"], {
+      execFileSync4(cand.bin, [...cand.prefix, "--version"], {
         encoding: "utf8",
         shell: false,
         stdio: ["ignore", "pipe", "pipe"],
@@ -42930,7 +43136,7 @@ function runWebsiteSecurityAudit({
     }
   };
   try {
-    const stdout = execFileSync5(py.bin, argv, {
+    const stdout = execFileSync4(py.bin, argv, {
       encoding: "utf8",
       shell: false,
       timeout: RUNNER_TIMEOUT_MS,
@@ -43591,7 +43797,7 @@ function resolvePythonCommand2() {
   ];
   for (const cand of candidates) {
     try {
-      execFileSync6(cand.bin, [...cand.prefix, "--version"], {
+      execFileSync5(cand.bin, [...cand.prefix, "--version"], {
         encoding: "utf8",
         stdio: ["ignore", "pipe", "pipe"],
         timeout: 3e3
@@ -47154,7 +47360,7 @@ var BuilderSuiteManager = class {
     }
     return bestIso || stateObj?.updated_at || "";
   }
-  optExportPdf({ projectScope = null, campaignDir = "", outputPath = "", openAfterExport = true } = {}) {
+  async optExportPdf({ projectScope = null, campaignDir = "", outputPath = "", openAfterExport = true } = {}) {
     const payload = this.buildUnifiedPayload({
       projectScope,
       optOpts: { campaignDir: campaignDir || void 0 }
@@ -47169,7 +47375,7 @@ var BuilderSuiteManager = class {
       path7.join(this.dataDir, "projects", scopeKey),
       path7.join(this.dataDir, "optimizer", scopeKey)
     ] : [];
-    return exportOptimizerReportPdf({
+    return await exportOptimizerReportPdf({
       project: payload.project,
       workflow: payload.workflow,
       optimizer: payload.optimizer,
@@ -47968,7 +48174,7 @@ var BuilderSuiteManager = class {
     }
     try {
       const py = resolvePythonCommand2();
-      const out = execFileSync6(py.bin, [...py.prefix, this.optPmServerPy, "--campaign-dir", campaignDir, "--dump-state"], {
+      const out = execFileSync5(py.bin, [...py.prefix, this.optPmServerPy, "--campaign-dir", campaignDir, "--dump-state"], {
         encoding: "utf8",
         env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1" },
         maxBuffer: 8 * 1024 * 1024,
@@ -50042,7 +50248,7 @@ var BuilderSuiteManager = class {
     fs7.mkdirSync(path7.join(dummyRepo, "Sources", "Engine"), { recursive: true });
     writeTextAtomic(path7.join(dummyRepo, "Sources", "Engine", "RenderLoop.swift"), "// baseline\n");
     const py = resolvePythonCommand2();
-    const runDd = (args) => execFileSync6(py.bin, [...py.prefix, this.optDdCampaignPy, ...args], {
+    const runDd = (args) => execFileSync5(py.bin, [...py.prefix, this.optDdCampaignPy, ...args], {
       encoding: "utf8",
       env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1" }
     });
@@ -53361,7 +53567,7 @@ ${line}`;
       try {
         const attachedRoots = await listAttachedRoots(server);
         const projectScope = resolveEffectiveScope(extra, projectPath || "", attachedRoots);
-        const result = manager.optExportPdf({
+        const result = await manager.optExportPdf({
           projectScope,
           campaignDir: campaignDir || "",
           outputPath: outputPath || "",
@@ -53738,6 +53944,10 @@ ${line}`;
       }
     }
   );
+  try {
+    reapOrphanedBuilderSuiteChrome();
+  } catch {
+  }
   const transport = new StdioServerTransport();
   await server.connect(transport);
 }

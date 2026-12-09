@@ -11,10 +11,163 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { execFileSync, spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
 
 const MAX_SYMLINK_HOPS = 16;
+const ORPHAN_PROFILE_RE = /^(?:bs-pdf-chrome-|mqa-chrome-profile-|bs-[a-z0-9_-]*chrome-)/i;
+const activePdfChromeProcs = new Map();
+let pdfExitCleanupInstalled = false;
+
+function killProcessTreeSync(pid, sig = "SIGKILL") {
+  if (!Number.isInteger(pid) || pid <= 1) return;
+  if (process.platform === "win32") {
+    try {
+      spawnSync("taskkill", ["/PID", String(pid), "/T", "/F"], { stdio: "ignore", timeout: 3000 });
+      return;
+    } catch {
+      // fall through
+    }
+  } else {
+    try {
+      process.kill(-pid, sig);
+      return;
+    } catch {
+      // fallback to direct PID
+    }
+  }
+  try {
+    process.kill(pid, sig);
+  } catch {
+    // already exited
+  }
+}
+
+function cleanupActivePdfChromeSync() {
+  for (const [pid, meta] of Array.from(activePdfChromeProcs.entries())) {
+    killProcessTreeSync(pid, "SIGKILL");
+    if (meta?.profileDir) {
+      try {
+        fs.rmSync(meta.profileDir, { recursive: true, force: true });
+      } catch {
+        // best-effort
+      }
+    }
+    activePdfChromeProcs.delete(pid);
+  }
+}
+
+function installPdfExitCleanup() {
+  if (pdfExitCleanupInstalled) return;
+  pdfExitCleanupInstalled = true;
+  process.on("exit", () => cleanupActivePdfChromeSync());
+  for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"]) {
+    process.on(sig, () => {
+      cleanupActivePdfChromeSync();
+      if (process.listenerCount(sig) <= 1) {
+        process.exit(sig === "SIGINT" ? 130 : sig === "SIGHUP" ? 129 : 143);
+      }
+    });
+  }
+}
+
+/**
+ * Safely reap ONLY orphaned (`PPID === 1`) Builder Suite / MQA headless Chrome processes
+ * whose `--user-data-dir` resides inside `os.tmpdir()` with a known temp profile prefix.
+ * Never touches the user's real Chrome window or active child processes (`PPID !== 1`).
+ */
+export function reapOrphanedBuilderSuiteChrome() {
+  if (process.platform === "win32") return { reapedPids: [], removedDirs: [] };
+  const tmpRoots = new Set();
+  for (const raw of [os.tmpdir(), "/tmp"]) {
+    if (!raw) continue;
+    tmpRoots.add(path.resolve(raw));
+    try {
+      tmpRoots.add(fs.realpathSync(raw));
+    } catch {
+      // ignore
+    }
+  }
+  const isInsideTmp = (dirPath) => {
+    if (!dirPath) return false;
+    const resolved = path.resolve(dirPath);
+    for (const root of tmpRoots) {
+      const rel = path.relative(root, resolved);
+      if (rel && !rel.startsWith("..") && !path.isAbsolute(rel)) {
+        const topSeg = rel.split(path.sep)[0] || "";
+        if (ORPHAN_PROFILE_RE.test(topSeg)) return true;
+      }
+    }
+    return false;
+  };
+
+  let psOut = "";
+  try {
+    const r = spawnSync("ps", ["-axo", "pid=,ppid=,command="], { encoding: "utf8", timeout: 3000 });
+    if (r.status !== 0 || !r.stdout) return { reapedPids: [], removedDirs: [] };
+    psOut = r.stdout;
+  } catch {
+    return { reapedPids: [], removedDirs: [] };
+  }
+
+  const orphanRoots = new Set();
+  const orphanProfileDirs = new Set();
+  const rows = [];
+  for (const line of psOut.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const m = trimmed.match(/^(\d+)\s+(\d+)\s+(.*)$/);
+    if (!m) continue;
+    const pid = Number(m[1]);
+    const ppid = Number(m[2]);
+    const cmd = m[3];
+    rows.push({ pid, ppid, cmd });
+    if (ppid !== 1 || activePdfChromeProcs.has(pid)) continue;
+    if (!/(?:Chrome|Chromium|chrome-headless-shell)/i.test(cmd)) continue;
+    const udm = cmd.match(/--user-data-dir=([^\s]+)/);
+    if (!udm) continue;
+    if (isInsideTmp(udm[1]) && (cmd.includes("--headless") || cmd.includes("--type="))) {
+      orphanRoots.add(pid);
+      orphanProfileDirs.add(udm[1]);
+    }
+  }
+
+  if (orphanRoots.size === 0) return { reapedPids: [], removedDirs: [] };
+
+  const toKill = new Set(orphanRoots);
+  for (const row of rows) {
+    if (orphanRoots.has(row.ppid)) {
+      toKill.add(row.pid);
+    } else {
+      const udm = row.cmd.match(/--user-data-dir=([^\s]+)/);
+      if (udm && orphanProfileDirs.has(udm[1]) && !activePdfChromeProcs.has(row.pid)) {
+        toKill.add(row.pid);
+      }
+    }
+  }
+
+  const reapedPids = [];
+  for (const pid of toKill) {
+    try {
+      process.kill(pid, "SIGKILL");
+      reapedPids.push(pid);
+    } catch {
+      // ignore
+    }
+  }
+  const removedDirs = [];
+  for (const dir of orphanProfileDirs) {
+    try {
+      if (fs.existsSync(dir)) {
+        fs.rmSync(dir, { recursive: true, force: true });
+        removedDirs.push(dir);
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return { reapedPids, removedDirs };
+}
 
 function canonicalPath(p) {
   if (!p || typeof p !== "string") return "";
@@ -150,12 +303,51 @@ function formatReadableDate(iso) {
   });
 }
 
+function findPlaywrightHeadlessShell() {
+  const cacheRoots =
+    process.platform === "darwin"
+      ? [path.join(os.homedir(), "Library", "Caches", "ms-playwright")]
+      : process.platform === "linux"
+        ? [path.join(os.homedir(), ".cache", "ms-playwright")]
+        : [];
+  for (const root of cacheRoots) {
+    if (!fs.existsSync(root)) continue;
+    try {
+      const dirs = fs
+        .readdirSync(root)
+        .filter((d) => d.startsWith("chromium_headless_shell-"))
+        .sort()
+        .reverse();
+      for (const d of dirs) {
+        const base = path.join(root, d);
+        const subdirs =
+          process.platform === "darwin"
+            ? ["chrome-headless-shell-mac-arm64", "chrome-headless-shell-mac-x64", "chrome-mac"]
+            : ["chrome-linux", "chrome-headless-shell-linux64"];
+        for (const sub of subdirs) {
+          const bin = path.join(base, sub, "chrome-headless-shell");
+          if (fs.existsSync(bin) && fs.statSync(bin).isFile()) {
+            return { path: bin, isHeadlessShell: true };
+          }
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return null;
+}
+
 function findChromeBinary() {
+  const headlessShell = findPlaywrightHeadlessShell();
+  if (headlessShell) return headlessShell;
+
   const candidates =
     process.platform === "darwin"
       ? [
-          "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+          // Prefer Chromium over branded Google Chrome on macOS so LaunchServices never sees com.google.Chrome
           "/Applications/Chromium.app/Contents/MacOS/Chromium",
+          "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
           "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
           "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
         ]
@@ -167,17 +359,75 @@ function findChromeBinary() {
             path.join(process.env["PROGRAMFILES(X86)"] || "C:\\Program Files (x86)", "Microsoft", "Edge", "Application", "msedge.exe"),
           ]
         : [
-            "/usr/bin/google-chrome",
-            "/usr/bin/google-chrome-stable",
             "/usr/bin/chromium",
             "/usr/bin/chromium-browser",
             "/snap/bin/chromium",
+            "/usr/bin/google-chrome",
+            "/usr/bin/google-chrome-stable",
           ];
 
   for (const c of candidates) {
-    if (c && fs.existsSync(c)) return c;
+    if (c && fs.existsSync(c)) return { path: c, isHeadlessShell: false };
   }
   return null;
+}
+
+/** Run headless Chromium `--print-to-pdf` in an isolated process group with guaranteed zero-orphan teardown. */
+async function runHeadlessPdfExport(chromeInfo, { tmpHtml, tmpOut, profileDir, timeoutMs = 30000 }) {
+  installPdfExitCleanup();
+  const args = [
+    ...(chromeInfo.isHeadlessShell ? [] : ["--headless=new"]),
+    "--disable-gpu",
+    "--no-sandbox",
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--disable-extensions",
+    "--disable-sync",
+    "--disable-background-networking",
+    `--user-data-dir=${profileDir}`,
+    "--no-pdf-header-footer",
+    `--print-to-pdf=${tmpOut}`,
+    pathToFileURL(tmpHtml).href,
+  ];
+
+  const proc = spawn(chromeInfo.path, args, {
+    stdio: ["ignore", "pipe", "pipe"],
+    detached: process.platform !== "win32",
+  });
+  activePdfChromeProcs.set(proc.pid, { profileDir });
+
+  let stderrBuf = "";
+  proc.stderr?.on("data", (c) => {
+    stderrBuf += c.toString("utf8");
+    if (stderrBuf.length > 8192) stderrBuf = stderrBuf.slice(-4096);
+  });
+
+  let timedOut = false;
+  let timer = null;
+  try {
+    await new Promise((resolve, reject) => {
+      timer = setTimeout(() => {
+        timedOut = true;
+        killProcessTreeSync(proc.pid, "SIGTERM");
+        setTimeout(() => killProcessTreeSync(proc.pid, "SIGKILL"), 1200).unref();
+      }, timeoutMs);
+      proc.once("error", (err) => reject(err));
+      proc.once("exit", (code, signal) => {
+        if (timedOut) {
+          reject(new Error(`Headless PDF export timed out after ${timeoutMs}ms.`));
+        } else if (code !== 0) {
+          reject(new Error(`Headless PDF export failed (code=${code}, signal=${signal || "none"}): ${stderrBuf.trim()}`));
+        } else {
+          resolve();
+        }
+      });
+    });
+  } finally {
+    if (timer) clearTimeout(timer);
+    // Guarantee zero lingering helper/renderer processes in this process group before returning
+    killProcessTreeSync(proc.pid, "SIGKILL");
+    activePdfChromeProcs.delete(proc.pid);
+  }
 }
 
 function formatTradeoffPriorityLabel(priority) {
@@ -1090,7 +1340,7 @@ export function buildOptimizerReportHtml({ project, workflow, optimizer }) {
 </html>`;
 }
 
-export function exportOptimizerReportPdf({
+export async function exportOptimizerReportPdf({
   project,
   workflow,
   optimizer,
@@ -1170,22 +1420,18 @@ export function exportOptimizerReportPdf({
     }
     assertNotSymlink(targetFile);
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "bs-pdf-"));
+    const tmpProfile = fs.mkdtempSync(path.join(os.tmpdir(), "bs-pdf-chrome-"));
     const tmpHtml = path.join(tmpDir, "report.html");
     const tmpOut = `${targetFile}.${process.pid}.${crypto.randomBytes(8).toString("hex")}.tmp`;
     fs.writeFileSync(tmpHtml, html, { encoding: "utf8", flag: "wx", mode: 0o600 });
     try {
-      execFileSync(
-        chromeBin,
-        [
-          "--headless=new",
-          "--disable-gpu",
-          "--no-sandbox",
-          "--no-pdf-header-footer",
-          `--print-to-pdf=${tmpOut}`,
-          pathToFileURL(tmpHtml).href,
-        ],
-        { timeout: 30000, stdio: ["ignore", "pipe", "pipe"] }
-      );
+      reapOrphanedBuilderSuiteChrome();
+      await runHeadlessPdfExport(chromeBin, {
+        tmpHtml,
+        tmpOut,
+        profileDir: tmpProfile,
+        timeoutMs: 30000,
+      });
       assertNotSymlink(targetFile);
       if (!fs.existsSync(tmpOut)) {
         throw new Error("Headless browser did not produce temporary PDF output.");
@@ -1199,10 +1445,12 @@ export function exportOptimizerReportPdf({
       }
       throw err;
     } finally {
-      try {
-        fs.rmSync(tmpDir, { recursive: true, force: true });
-      } catch {
-        // ignore
+      for (const dir of [tmpProfile, tmpDir]) {
+        try {
+          fs.rmSync(dir, { recursive: true, force: true });
+        } catch {
+          // ignore
+        }
       }
     }
   } else {

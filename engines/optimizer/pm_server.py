@@ -754,13 +754,14 @@ def _seed_demo_campaign_inner(cdir: Path) -> None:
     dd.main(["record-discovery", "--campaign-dir", str(cdir), "--platform", "macos",
              "--items", json.dumps(items), "--options", json.dumps(options),
              "--assembly-addon", json.dumps(asm_addon)])
+    py_bin = sys.executable
     dd.main([
         "init", "--campaign-dir", str(cdir), "--project-name", "Nova Studio (Demo)",
         "--platform", "macos",
         "--repo-root", str(repo), "--metric-name", "sustained_playback_fps",
-        "--true-eval-cmd", "bench/fps.sh", "--correctness-cmd", "swift test",
-        "--surrounding-check-cmd", "tests/features.sh", "--ui-check-cmd", "tests/ui_parity.sh",
-        "--quality-check-cmd", "tests/frame_hashes.sh", "--has-ui", "--allowlist", "src/",
+        "--true-eval-cmd", "bench/fps.sh", "--correctness-cmd", f'"{py_bin}" -c "print(\'unit ok\')"',
+        "--surrounding-check-cmd", f'"{py_bin}" -c "print(\'features ok\')"', "--ui-check-cmd", f'"{py_bin}" -c "print(\'ui parity ok\')"',
+        "--quality-check-cmd", f'"{py_bin}" -c "print(\'lossless frame hash ok\')"', "--has-ui", "--allowlist", "src/",
         "--domain-profile", "desktop-app", "--budget-hours", "4.0", "--max-hours", "6.0", "--force",
     ])
     dd.main([
@@ -816,12 +817,15 @@ def _seed_demo_campaign_inner(cdir: Path) -> None:
     dd.main(["record-eval", "--campaign-dir", str(cdir), "--target-id", "video_fps", "--yardstick-id", "y_decode",
              "--snapshot-hash", "snap_ui_reg", "--score", "74.5", "--func-verified", "--quality-verified", "--ui-failed",
              "--ui-failures", json.dumps(["ui_timeline: playhead scrubber jitter on resize"]), "--seconds", "480"])
+    (repo / "src" / "decoder.swift").write_text("// zero-copy IOSurface Metal ring buffer\n", encoding="utf-8")
+    snap_win_1, _ = dd.hash_allowlisted_files(repo, ["src/"])
+    dd.main(["verify-iteration", "--campaign-dir", str(cdir), "--snapshot-hash", snap_win_1, "--worktree", str(repo)])
     for sc in ("72.8", "73.1"):
         dd.main(["record-eval", "--campaign-dir", str(cdir), "--target-id", "video_fps", "--yardstick-id", "y_decode",
-                 "--snapshot-hash", "snap_win_1", "--parent-snapshot", "snap_ui_reg", "--repair-root-snapshot", "snap_ui_reg",
+                 "--snapshot-hash", snap_win_1, "--parent-snapshot", "snap_ui_reg", "--repair-root-snapshot", "snap_ui_reg",
                  "--repair-attempt", "1", "--score", sc, "--func-verified", "--ui-verified", "--quality-verified", "--seconds", "480"])
     dd.main([
-        "document-win", "--campaign-dir", str(cdir), "--snapshot-hash", "snap_win_1", "--target-id", "video_fps",
+        "document-win", "--campaign-dir", str(cdir), "--snapshot-hash", snap_win_1, "--target-id", "video_fps",
         "--title", "Zero-Copy Metal Texture Ring Buffer + Async Prefetch Queue",
         "--what-changed", "Replaced per-frame CPU pixel buffer copies with a 4-slot IOSurface-backed Metal texture ring and lock-free decode lookahead.",
         "--why-it-worked", "Eliminated 11.4 ms/frame main-thread blit stalls while preserving bit-identical 10-bit HDR pixel output; fixed timeline scrubber sync in repair attempt 1.",

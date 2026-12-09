@@ -27,6 +27,7 @@ import {
 } from "@modelcontextprotocol/ext-apps/server";
 
 import { fileUriToPath, pickFolderNative } from "./project-detector.mjs";
+import { reapOrphanedBuilderSuiteChrome } from "./pdf-exporter.mjs";
 import {
   BuilderSuiteManager,
   REQUIRED_OPTIMIZER_MODEL,
@@ -2592,7 +2593,7 @@ async function main() {
       try {
         const attachedRoots = await listAttachedRoots(server);
         const projectScope = resolveEffectiveScope(extra, projectPath || "", attachedRoots);
-        const result = manager.optExportPdf({
+        const result = await manager.optExportPdf({
           projectScope,
           campaignDir: campaignDir || "",
           outputPath: outputPath || "",
@@ -3013,6 +3014,13 @@ async function main() {
       }
     }
   );
+
+  // Best-effort startup hygiene: sweep any previously orphaned (PPID=1) Builder Suite headless Chrome processes
+  try {
+    reapOrphanedBuilderSuiteChrome();
+  } catch {
+    // non-fatal
+  }
 
   const transport = new StdioServerTransport();
   await server.connect(transport);

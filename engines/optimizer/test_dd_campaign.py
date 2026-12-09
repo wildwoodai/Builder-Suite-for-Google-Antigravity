@@ -307,6 +307,13 @@ class TestEndToEndCLIAndRepairLoop(unittest.TestCase):
             capture_output=True, text=True, check=False,
         )
 
+    def _snap_and_verify(self, cdir: Path, repo: Path, label: str = "cand") -> str:
+        snap = json.loads(self._run_cli("snapshot", "--campaign-dir", str(cdir), "--worktree", str(repo), "--label", label).stdout)
+        sh = snap["snapshot_hash"]
+        rv = self._run_cli("verify-iteration", "--campaign-dir", str(cdir), "--snapshot-hash", sh, "--worktree", str(repo))
+        self.assertEqual(rv.returncode, 0, f"verify-iteration failed: {rv.stdout}\n{rv.stderr}")
+        return sh
+
     def _record_sample_research(self, cdir: Path, target_ids: list[str], platform: str = "core") -> None:
         survey = {
             "files_scanned_count": 42,
@@ -397,6 +404,7 @@ class TestEndToEndCLIAndRepairLoop(unittest.TestCase):
             )
 
             # 1. Init campaign with has_ui=True, lossless quality enforced (default), and max_true_evals cap
+            py_ok = f'"{sys.executable}" -c "print(\'ok\')"'
             r = self._run_cli(
                 "init",
                 "--campaign-dir", str(cdir),
@@ -404,10 +412,10 @@ class TestEndToEndCLIAndRepairLoop(unittest.TestCase):
                 "--repo-root", str(repo),
                 "--metric-name", "playback_fps_ratio",
                 "--true-eval-cmd", "python3 bench_fps.py",
-                "--correctness-cmd", "pytest",
-                "--surrounding-check-cmd", "pytest tests/e2e_features.py",
-                "--ui-check-cmd", "npx playwright test",
-                "--quality-check-cmd", "python3 check_frame_hashes.py",
+                "--correctness-cmd", py_ok,
+                "--surrounding-check-cmd", py_ok,
+                "--ui-check-cmd", py_ok,
+                "--quality-check-cmd", py_ok,
                 "--has-ui",
                 "--allowlist", "src/",
                 "--domain-profile", "desktop-app",
@@ -481,11 +489,13 @@ class TestEndToEndCLIAndRepairLoop(unittest.TestCase):
             self.assertEqual(len(rep_actions), 1)
             self.assertEqual(rep_actions[0]["latest_snapshot"], "cand_fast_broken_ui")
 
-            # 6. Repair Worker preserves 2.45x lossless speedup & restores UI parity (re-evaluated twice)
+            # 6. Repair Worker preserves 2.45x lossless speedup & restores UI parity (verified via verify-iteration, re-evaluated twice)
+            (repo / "src" / "player.py").write_text("def render(): return 'v1'\n", encoding="utf-8")
+            repaired_hash = self._snap_and_verify(cdir, repo, label="cand_fast_repaired")
             for sc in ("2.45", "2.44"):
                 self.assertEqual(self._run_cli(
                     "record-eval", "--campaign-dir", str(cdir),
-                    "--target-id", "t_decode", "--snapshot-hash", "cand_fast_repaired",
+                    "--target-id", "t_decode", "--snapshot-hash", repaired_hash,
                     "--parent-snapshot", "cand_fast_broken_ui",
                     "--repair-root-snapshot", "cand_fast_broken_ui",
                     "--repair-attempt", "1",
@@ -504,7 +514,8 @@ class TestEndToEndCLIAndRepairLoop(unittest.TestCase):
             self.assertEqual(rv_ok.returncode, 0, rv_ok.stdout)
             v_out = json.loads(rv_ok.stdout)
             self.assertEqual(v_out["verdict"], "CONFIRM")
-            self.assertEqual(v_out["selected_candidate"]["snapshot_hash"], "cand_fast_repaired")
+            self.assertTrue(v_out["iteration_receipt_valid"])
+            self.assertEqual(v_out["selected_candidate"]["snapshot_hash"], repaired_hash)
 
     def test_strategy_escalation_plateau_caps_and_tamper(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -513,22 +524,37 @@ class TestEndToEndCLIAndRepairLoop(unittest.TestCase):
             (repo / "src").mkdir(parents=True)
             (repo / "src" / "m.py").write_text("x=1\n", encoding="utf-8")
             cdir = root / ".duodiscover"
-            self._run_cli("init", "--campaign-dir", str(cdir), "--project-name", "captest",
-                          "--repo-root", str(repo), "--metric-name", "sp", "--true-eval-cmd", "echo 1",
-                          "--allowlist", "src/", "--max-true-evals", "7")
-            self._run_cli("record-baseline", "--campaign-dir", str(cdir), "--baseline-snapshot-hash", "b0",
-                          "--surrounding-features", json.dumps([{"id": "f1", "verified_on_baseline": True}]))
+            py_ok = f'"{sys.executable}" -c "print(\'ok\')"'
+            r_init = self._run_cli(
+                "init", "--campaign-dir", str(cdir), "--project-name", "captest",
+                "--repo-root", str(repo), "--metric-name", "sp", "--true-eval-cmd", "echo 1",
+                "--surrounding-check-cmd", py_ok,
+                "--allowlist", "src/", "--max-true-evals", "7",
+            )
+            self.assertEqual(r_init.returncode, 0, r_init.stderr)
+            r_base = self._run_cli(
+                "record-baseline", "--campaign-dir", str(cdir), "--baseline-snapshot-hash", "b0",
+                "--surrounding-features", json.dumps([{"id": "f1", "verified_on_baseline": True}]),
+                "--quality-checks", json.dumps([{"id": "q1", "verified_on_baseline": True}]),
+            )
+            self.assertEqual(r_base.returncode, 0, r_base.stderr)
             for _ in range(2):
                 self._run_cli("record-eval", "--campaign-dir", str(cdir), "--target-id", "baseline",
                               "--snapshot-hash", "b0", "--score", "1.0", "--func-verified", "--quality-verified")
             # 2 disjoint confirmed gains + 5 flat evals = 7 non-baseline true evals (hits cap AND plateau!)
+            (repo / "src" / "m.py").write_text("x=2\n", encoding="utf-8")
+            h_a1 = self._snap_and_verify(cdir, repo, "a1")
             self._run_cli("record-eval", "--campaign-dir", str(cdir), "--target-id", "t_a",
-                          "--snapshot-hash", "a1", "--score", "1.4", "--func-verified", "--quality-verified")
+                          "--snapshot-hash", h_a1, "--score", "1.4", "--func-verified", "--quality-verified")
+            (repo / "src" / "m.py").write_text("x=3\n", encoding="utf-8")
+            h_b1 = self._snap_and_verify(cdir, repo, "b1")
             self._run_cli("record-eval", "--campaign-dir", str(cdir), "--target-id", "t_b",
-                          "--snapshot-hash", "b1", "--score", "1.5", "--func-verified", "--quality-verified")
+                          "--snapshot-hash", h_b1, "--score", "1.5", "--func-verified", "--quality-verified")
             for k in range(5):
+                (repo / "src" / "m.py").write_text(f"x={10 + k}\n", encoding="utf-8")
+                h_flat = self._snap_and_verify(cdir, repo, f"flat_{k}")
                 self._run_cli("record-eval", "--campaign-dir", str(cdir), "--target-id", "t_misc",
-                              "--snapshot-hash", f"flat_{k}", "--score", "1.45", "--func-verified", "--quality-verified")
+                              "--snapshot-hash", h_flat, "--score", "1.45", "--func-verified", "--quality-verified")
 
             alloc = json.loads(self._run_cli("bandit-allocate", "--campaign-dir", str(cdir)).stdout)
             self.assertEqual(alloc["phase"], "EXPLOIT")
@@ -1243,12 +1269,15 @@ class TestEndToEndCLIAndRepairLoop(unittest.TestCase):
             self.assertEqual(bad_init.returncode, 2)
             self.assertIn("ANTI_GAMING_ALLOWLIST_OVERLAP", bad_init.stderr)
 
-            # 7. init succeeds when allowlist covers ONLY src/
+            # 7. init succeeds when allowlist covers ONLY src/ (web auto-enforces UI parity!)
+            py_ok = f'"{sys.executable}" -c "print(\'ok\')"'
             ok_init = self._run_cli(
                 "init", "--campaign-dir", str(cdir),
                 "--project-name", "Demo", "--platform", "web", "--repo-root", str(repo),
                 "--metric-name", "p95_ms", "--direction", "minimize",
                 "--true-eval-cmd", "node benchmarks/search.bench.mjs",
+                "--surrounding-check-cmd", py_ok,
+                "--ui-check-cmd", py_ok,
                 "--allowlist", "src/",
             )
             self.assertEqual(ok_init.returncode, 0, ok_init.stderr)
@@ -1373,12 +1402,15 @@ class TestEndToEndCLIAndRepairLoop(unittest.TestCase):
                 self.assertIn("ANTI_GAMING_ALLOWLIST_OVERLAP", r_bad.stderr)
 
             # 8. Post-init lock-benchmark also rejects allowlist overlap against existing contract.json
+            py_ok = f'"{sys.executable}" -c "print(\'ok\')"'
             cdir2 = root / "campaign_post_init"
             r_init2 = self._run_cli(
                 "init", "--campaign-dir", str(cdir2),
                 "--project-name", "PostInit", "--platform", "web", "--repo-root", str(repo),
                 "--metric-name", "p95_ms", "--direction", "minimize",
                 "--true-eval-cmd", "node benchmarks/search.bench.mjs",
+                "--surrounding-check-cmd", py_ok,
+                "--ui-check-cmd", py_ok,
                 "--allowlist", "src/", "benchmarks/",
             )
             self.assertEqual(r_init2.returncode, 0, r_init2.stderr)
@@ -1392,12 +1424,14 @@ class TestEndToEndCLIAndRepairLoop(unittest.TestCase):
             self.assertEqual(r_post_lock.returncode, 2)
             self.assertIn("ANTI_GAMING_ALLOWLIST_OVERLAP", r_post_lock.stderr)
 
-            # 9. Full init -> baseline -> evals -> victory-check passes when intact, rejects on tampering (even without --worktree!)
+            # 9. Full init -> baseline -> verify-iteration -> evals -> victory-check passes when intact, rejects on tampering (even without --worktree!)
             r_init = self._run_cli(
                 "init", "--campaign-dir", str(cdir),
                 "--project-name", "Demo", "--platform", "web", "--repo-root", str(repo),
                 "--metric-name", "p95_ms", "--direction", "maximize",
                 "--true-eval-cmd", "node benchmarks/search.bench.mjs",
+                "--surrounding-check-cmd", py_ok,
+                "--ui-check-cmd", py_ok,
                 "--allowlist", "src/",
             )
             self.assertEqual(r_init.returncode, 0, r_init.stderr)
@@ -1407,19 +1441,22 @@ class TestEndToEndCLIAndRepairLoop(unittest.TestCase):
                 "record-baseline", "--campaign-dir", str(cdir),
                 "--baseline-snapshot-hash", base_hash,
                 "--surrounding-features", json.dumps([{"id": "f1", "verified_on_baseline": True}]),
+                "--ui-checks", json.dumps([{"id": "u1", "view": "/", "verified_on_baseline": True}]),
                 "--quality-checks", json.dumps([{"id": "q1", "verified_on_baseline": True}]),
             ).returncode, 0)
             for sc in ("1.0", "1.01"):
                 self.assertEqual(self._run_cli(
                     "record-eval", "--campaign-dir", str(cdir),
                     "--target-id", "baseline", "--snapshot-hash", base_hash,
-                    "--score", sc, "--func-verified", "--quality-verified",
+                    "--score", sc, "--func-verified", "--ui-verified", "--quality-verified",
                 ).returncode, 0)
+            (repo / "src" / "search.js").write_text("export const v = 1;\n", encoding="utf-8")
+            cand_fast_hash = self._snap_and_verify(cdir, repo, "cand_fast")
             for sc in ("1.8", "1.81"):
                 self.assertEqual(self._run_cli(
                     "record-eval", "--campaign-dir", str(cdir),
-                    "--target-id", "t1", "--snapshot-hash", "cand_fast",
-                    "--score", sc, "--func-verified", "--quality-verified",
+                    "--target-id", "t1", "--snapshot-hash", cand_fast_hash,
+                    "--score", sc, "--func-verified", "--ui-verified", "--quality-verified",
                 ).returncode, 0)
 
             clean_diff = root / "clean.patch"
@@ -1508,12 +1545,14 @@ class TestEndToEndCLIAndRepairLoop(unittest.TestCase):
                 )
                 self.assertTrue(ok_st, f"Expected mode=existing status={st} to pass, got {errs_st}")
 
-            # End-to-end init -> baseline -> record-eval -> cleanroom-audit -> victory-check passes for mode="existing"
+            # End-to-end init -> baseline -> verify-iteration -> record-eval -> cleanroom-audit -> victory-check passes for mode="existing"
+            py_ok = f'"{sys.executable}" -c "print(\'ok\')"'
             r_init = self._run_cli(
                 "init", "--campaign-dir", str(cdir_exist),
                 "--project-name", "ExistingDemo", "--platform", "backend", "--repo-root", str(repo),
                 "--metric-name", "throughput", "--direction", "maximize",
                 "--true-eval-cmd", "python3 benchmarks/bench1.py",
+                "--surrounding-check-cmd", py_ok,
                 "--allowlist", "src/",
             )
             self.assertEqual(r_init.returncode, 0, r_init.stderr)
@@ -1532,10 +1571,12 @@ class TestEndToEndCLIAndRepairLoop(unittest.TestCase):
                     "--score", sc, "--func-verified", "--quality-verified",
                 )
                 self.assertEqual(r_be.returncode, 0, r_be.stderr)
+            (repo / "src" / "app.py").write_text("def work(): return 2\n", encoding="utf-8")
+            cand_exist_hash = self._snap_and_verify(cdir_exist, repo, "cand_exist_fast")
             for sc in ("18.0", "18.2"):
                 r_ce = self._run_cli(
                     "record-eval", "--campaign-dir", str(cdir_exist),
-                    "--target-id", "t1", "--snapshot-hash", "cand_exist_fast",
+                    "--target-id", "t1", "--snapshot-hash", cand_exist_hash,
                     "--score", sc, "--func-verified", "--quality-verified",
                 )
                 self.assertEqual(r_ce.returncode, 0, r_ce.stderr)
@@ -1626,6 +1667,177 @@ class TestEndToEndCLIAndRepairLoop(unittest.TestCase):
             self.assertEqual(relocked["custom_command"], "python3 benchmarks/bench2.py")
             self.assertIn("benchmarks/bench2.py", relocked["locked_files"])
             self.assertNotIn("benchmarks/bench1.py", relocked["locked_files"])
+
+    def test_mechanical_per_iteration_feature_ui_and_yardstick_gates(self) -> None:
+        """All 4 per-iteration safeguards fail closed mechanically (no honor-system bypass)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "gui_app"
+            (repo / "src").mkdir(parents=True)
+            (repo / "src" / "app.py").write_text("UI_OK = True\nFEATURE_OK = True\n", encoding="utf-8")
+            (repo / "check_features.py").write_text(
+                "import sys; sys.path.insert(0, 'src'); import app; sys.exit(0 if app.FEATURE_OK else 1)\n",
+                encoding="utf-8",
+            )
+            (repo / "check_ui.py").write_text(
+                "import sys; sys.path.insert(0, 'src'); import app; sys.exit(0 if app.UI_OK else 1)\n",
+                encoding="utf-8",
+            )
+            cdir = root / "camp"
+            py = sys.executable
+
+            # Safeguard 1 & 2: GUI platform (macos) auto-enables has_ui=True and rejects missing check cmds!
+            r_missing = self._run_cli(
+                "init", "--campaign-dir", str(cdir),
+                "--project-name", "GuiApp", "--platform", "macos", "--repo-root", str(repo),
+                "--metric-name", "open_ms", "--direction", "minimize",
+                "--true-eval-cmd", "echo 100", "--allowlist", "src/",
+            )
+            self.assertEqual(r_missing.returncode, 2)
+            self.assertIn("MISSING_SURROUNDING_CHECK_CMD", r_missing.stderr)
+            self.assertIn("MISSING_UI_CHECK_CMD", r_missing.stderr)
+
+            # Explicit --no-ui opt-out works ONLY for headless/CLI apps on GUI platforms
+            cdir_cli = root / "camp_cli"
+            r_cli = self._run_cli(
+                "init", "--campaign-dir", str(cdir_cli),
+                "--project-name", "HeadlessCli", "--platform", "macos", "--no-ui", "--repo-root", str(repo),
+                "--metric-name", "ms", "--direction", "minimize",
+                "--true-eval-cmd", "echo 10",
+                "--surrounding-check-cmd", f'"{py}" check_features.py',
+                "--allowlist", "src/",
+            )
+            self.assertEqual(r_cli.returncode, 0, r_cli.stderr)
+            self.assertFalse(json.loads(r_cli.stdout)["contract"]["has_ui"])
+
+            # Init real macOS GUI app WITHOUT passing --has-ui -> has_ui auto-enabled!
+            r_init = self._run_cli(
+                "init", "--campaign-dir", str(cdir),
+                "--project-name", "GuiApp", "--platform", "macos", "--repo-root", str(repo),
+                "--metric-name", "fps", "--direction", "maximize",
+                "--true-eval-cmd", "echo 60",
+                "--surrounding-check-cmd", f'"{py}" check_features.py',
+                "--ui-check-cmd", f'"{py}" check_ui.py',
+                "--allowlist", "src/",
+            )
+            self.assertEqual(r_init.returncode, 0, r_init.stderr)
+            self.assertTrue(json.loads(r_init.stdout)["contract"]["has_ui"])
+
+            snap0 = json.loads(self._run_cli("snapshot", "--campaign-dir", str(cdir), "--worktree", str(repo), "--label", "base").stdout)
+            base_hash = snap0["snapshot_hash"]
+
+            # Safeguard 2: record-baseline rejects empty surrounding/ui/quality checks
+            r_base_bad = self._run_cli("record-baseline", "--campaign-dir", str(cdir), "--baseline-snapshot-hash", base_hash)
+            self.assertEqual(r_base_bad.returncode, 2)
+            self.assertIn("MISSING_SURROUNDING_FEATURES_BASELINE", r_base_bad.stderr)
+            self.assertIn("MISSING_UI_CHECKS_BASELINE", r_base_bad.stderr)
+            self.assertIn("MISSING_QUALITY_CHECKS_BASELINE", r_base_bad.stderr)
+
+            r_base_ok = self._run_cli(
+                "record-baseline", "--campaign-dir", str(cdir), "--baseline-snapshot-hash", base_hash,
+                "--surrounding-features", json.dumps([{"id": "f1", "verified_on_baseline": True}]),
+                "--ui-checks", json.dumps([{"id": "u1", "view": "Main", "verified_on_baseline": True}]),
+                "--quality-checks", json.dumps([{"id": "q1", "tolerance": "exact", "verified_on_baseline": True}]),
+            )
+            self.assertEqual(r_base_ok.returncode, 0, r_base_ok.stderr)
+            for sc in ("60.0", "60.2"):
+                self.assertEqual(self._run_cli(
+                    "record-eval", "--campaign-dir", str(cdir), "--target-id", "baseline",
+                    "--snapshot-hash", base_hash, "--score", sc,
+                    "--func-verified", "--ui-verified", "--quality-verified",
+                ).returncode, 0)
+
+            # Safeguard 4: register-yardstick rejects missing regression smoke or quality guard
+            r_y_bad = self._run_cli(
+                "register-yardstick", "--campaign-dir", str(cdir),
+                "--yardstick-id", "y1", "--target-id", "t1", "--worker-id", "w1",
+                "--kind", "profiling-harness", "--w-t", "0.5", "--yardstick-sec", "5", "--true-eval-sec", "100",
+            )
+            self.assertEqual(r_y_bad.returncode, 2)
+            self.assertIn("YARDSTICK_REGRESSION_SMOKE_REQUIRED", r_y_bad.stderr)
+            self.assertIn("YARDSTICK_QUALITY_GUARD_REQUIRED", r_y_bad.stderr)
+
+            r_y_ok = self._run_cli(
+                "register-yardstick", "--campaign-dir", str(cdir),
+                "--yardstick-id", "y1", "--target-id", "t1", "--worker-id", "w1",
+                "--kind", "profiling-harness", "--w-t", "0.5", "--yardstick-sec", "5", "--true-eval-sec", "100",
+                "--includes-regression-smoke", "--includes-quality-guard",
+            )
+            self.assertEqual(r_y_ok.returncode, 0, r_y_ok.stderr)
+
+            # Safeguard 3a: Candidate breaks UI -> verify-iteration FAILS mechanically & blocks self-attested record-eval!
+            (repo / "src" / "app.py").write_text("UI_OK = False\nFEATURE_OK = True\n", encoding="utf-8")
+            broken_hash = json.loads(self._run_cli("snapshot", "--campaign-dir", str(cdir), "--worktree", str(repo)).stdout)["snapshot_hash"]
+
+            # Self-attested record-eval WITHOUT verify-iteration MUST FAIL!
+            r_no_rcpt = self._run_cli(
+                "record-eval", "--campaign-dir", str(cdir), "--target-id", "t1", "--snapshot-hash", broken_hash,
+                "--score", "120.0", "--func-verified", "--ui-verified", "--quality-verified",
+            )
+            self.assertEqual(r_no_rcpt.returncode, 2)
+            self.assertIn("ITERATION_VERIFICATION_RECEIPT_MISSING", r_no_rcpt.stderr)
+
+            # Run verify-iteration -> catches UI breakage (exit 2) and writes failing receipt
+            r_ver_fail = self._run_cli(
+                "verify-iteration", "--campaign-dir", str(cdir),
+                "--snapshot-hash", broken_hash, "--worktree", str(repo),
+            )
+            self.assertEqual(r_ver_fail.returncode, 2)
+            ver_fail_json = json.loads(r_ver_fail.stdout)
+            self.assertTrue(ver_fail_json["stages"]["surrounding_features"]["passed"])
+            self.assertFalse(ver_fail_json["stages"]["ui_parity"]["passed"])
+            self.assertFalse(ver_fail_json["overall_pass"])
+
+            # Trying to falsely log broken_hash as --ui-verified STILL BLOCKED!
+            r_fake_pass = self._run_cli(
+                "record-eval", "--campaign-dir", str(cdir), "--target-id", "t1", "--snapshot-hash", broken_hash,
+                "--score", "120.0", "--func-verified", "--ui-verified", "--quality-verified",
+            )
+            self.assertEqual(r_fake_pass.returncode, 2)
+            self.assertIn("ITERATION_VERIFICATION_STAGE_FAILED", r_fake_pass.stderr)
+
+            # Logging it honestly as --ui-failed SUCCEEDS so repair loop triggers!
+            r_honest_fail = self._run_cli(
+                "record-eval", "--campaign-dir", str(cdir), "--target-id", "t1", "--snapshot-hash", broken_hash,
+                "--score", "120.0", "--func-verified", "--ui-failed", "--quality-verified",
+                "--ui-failures", json.dumps(["check_ui.py exited 1"]),
+            )
+            self.assertEqual(r_honest_fail.returncode, 0, r_honest_fail.stderr)
+
+            # Safeguard 3b: Repair fixes UI -> verify-iteration PASSES -> record-eval & victory-check CONFIRM!
+            (repo / "src" / "app.py").write_text("UI_OK = True\nFEATURE_OK = True  # fast path\n", encoding="utf-8")
+            # Passing stale broken_hash against edited worktree fails with SNAPSHOT_HASH_MISMATCH
+            r_mismatch = self._run_cli(
+                "verify-iteration", "--campaign-dir", str(cdir),
+                "--snapshot-hash", broken_hash, "--worktree", str(repo),
+            )
+            self.assertEqual(r_mismatch.returncode, 2)
+            self.assertIn("SNAPSHOT_HASH_MISMATCH", r_mismatch.stderr)
+
+            good_hash = self._snap_and_verify(cdir, repo, "repaired")
+            for sc in ("112.0", "112.5"):
+                r_ok = self._run_cli(
+                    "record-eval", "--campaign-dir", str(cdir), "--target-id", "t1",
+                    "--snapshot-hash", good_hash, "--score", sc,
+                    "--func-verified", "--ui-verified", "--quality-verified",
+                )
+                self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
+                self.assertTrue(json.loads(r_ok.stdout)["recorded"]["verification_receipt_hash"])
+
+            good_diff = root / "good.diff"
+            good_diff.write_text("--- a/src/app.py\n+++ b/src/app.py\n@@ -1 +1 @@\n+FEATURE_OK = True\n", encoding="utf-8")
+            vc_ok = self._run_cli("victory-check", "--campaign-dir", str(cdir), "--diff-file", str(good_diff), "--min-reevals", "2")
+            self.assertEqual(vc_ok.returncode, 0, vc_ok.stdout)
+            self.assertEqual(json.loads(vc_ok.stdout)["verdict"], "CONFIRM")
+
+            # Tamper with verification receipt on disk -> victory-check MUST REJECT!
+            rcpt_path = cdir / "verification_receipts" / f"{good_hash}.json"
+            rcpt_data = json.loads(rcpt_path.read_text(encoding="utf-8"))
+            rcpt_data["stages"]["ui_parity"]["stdout_tail"] = "tampered"
+            rcpt_path.write_text(json.dumps(rcpt_data, indent=2), encoding="utf-8")
+            vc_tamper = self._run_cli("victory-check", "--campaign-dir", str(cdir), "--diff-file", str(good_diff), "--min-reevals", "2")
+            self.assertEqual(vc_tamper.returncode, 2)
+            self.assertFalse(json.loads(vc_tamper.stdout)["iteration_receipt_valid"])
 
 
 if __name__ == "__main__":
