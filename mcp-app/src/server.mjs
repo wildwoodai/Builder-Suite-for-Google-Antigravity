@@ -44,7 +44,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const APP_URI = "ui://builder-suite/app.html";
-const MAX_TRAJECTORY_BYTES = 860 * 1024; // Stay safely under Antigravity's 1 MiB CallToolResult cap
+const MAX_TRAJECTORY_BYTES = 700 * 1024; // Stay safely under Antigravity's 1 MiB CallToolResult cap (including JSON-RPC envelope)
 
 function parseCliArgs(argv) {
   let pluginRoot = process.env.BUILDER_SUITE_PLUGIN_ROOT || path.resolve(__dirname, "..", "..");
@@ -97,21 +97,92 @@ async function listAttachedRoots(mcpServer) {
   }
 }
 
+function truncateStr(val, maxLen) {
+  if (typeof val !== "string" || val.length <= maxLen) return val;
+  return val.slice(0, maxLen) + "…";
+}
+
+function compactEcLedgerEntry(entry) {
+  if (!entry || typeof entry !== "object") return entry;
+  return {
+    round: entry.round,
+    seq: entry.seq,
+    ts: entry.ts,
+    type: entry.type,
+    context: entry.context,
+    summary: truncateStr(entry.summary, 280),
+    hash: entry.hash ? String(entry.hash).slice(0, 16) : undefined,
+    hash_short: entry.hash_short,
+    prev_short: entry.prev_short,
+  };
+}
+
+function compactEcIssue(issue, { maxFindings = 10, maxDeviations = 16, maxText = 500 } = {}) {
+  if (!issue || typeof issue !== "object") return issue;
+  const copy = { ...issue };
+  if (Array.isArray(copy.findings)) {
+    copy.findings = copy.findings.slice(0, maxFindings).map((f) => {
+      if (!f || typeof f !== "object") return f;
+      const fc = {
+        fingerprint: f.fingerprint,
+        kind: f.kind,
+        ref: truncateStr(f.ref, 240),
+        detail: truncateStr(f.detail, maxText),
+        summary: truncateStr(f.summary, maxText),
+        expected: truncateStr(f.expected, 280),
+        actual: truncateStr(f.actual, 280),
+        contexts: Array.isArray(f.contexts) ? f.contexts.slice(0, 8) : undefined,
+      };
+      if (Array.isArray(f.ui_deviations)) {
+        fc.ui_deviations = f.ui_deviations.slice(0, maxDeviations).map((d) =>
+          d && typeof d === "object"
+            ? {
+                element: truncateStr(d.element, 160),
+                property: truncateStr(d.property, 80),
+                expected: truncateStr(d.expected, 160),
+                actual: truncateStr(d.actual, 160),
+                how: truncateStr(d.how, 80),
+              }
+            : d
+        );
+      }
+      return fc;
+    });
+  }
+  if (Array.isArray(copy.attempts) && copy.attempts.length > 6) {
+    copy.attempts = copy.attempts.slice(-6);
+  }
+  return copy;
+}
+
 /**
- * Ensure trajectory CallToolResult stays under 1 MiB by trimming oversized Error Checker ledger feeds if needed.
+ * Ensure trajectory CallToolResult ALWAYS stays safely under Antigravity's 1 MiB cap
+ * (otherwise mcp_tool.go drops structuredContent and fails to forward it to the app).
  */
 function boundPayloadForTrajectory(payload) {
-  const bytes = Buffer.byteLength(JSON.stringify(payload), "utf8");
-  if (bytes <= MAX_TRAJECTORY_BYTES) return payload;
+  const payloadBytes = (obj) => Buffer.byteLength(JSON.stringify(obj), "utf8");
+  if (payloadBytes(payload) <= MAX_TRAJECTORY_BYTES) return payload;
   const copy = structuredClone(payload);
-  if (copy.errorChecker?.state?.ledger_feed?.length > 40) {
-    copy.errorChecker.state.ledger_feed = copy.errorChecker.state.ledger_feed.slice(-40);
-    copy.errorChecker.truncated = true;
+
+  // Pass 1: Strip unused .raw blobs from Error Checker ledger_feed (often 1-2 MB) and keep the 80 most recent entries rendered by UI.
+  if (Array.isArray(copy.errorChecker?.state?.ledger_feed)) {
+    const origLen = copy.errorChecker.state.ledger_feed.length;
+    copy.errorChecker.state.ledger_feed = copy.errorChecker.state.ledger_feed.slice(-80).map(compactEcLedgerEntry);
+    if (origLen > 80) copy.errorChecker.truncated = true;
   }
   if (copy.optimizer?.memory_md && copy.optimizer.memory_md.length > 4000) {
     copy.optimizer.memory_md = copy.optimizer.memory_md.slice(0, 4000) + "\n…[truncated]";
   }
-  if (Buffer.byteLength(JSON.stringify(copy), "utf8") > MAX_TRAJECTORY_BYTES && copy.securityAudit?.report) {
+  if (payloadBytes(copy) <= MAX_TRAJECTORY_BYTES) return copy;
+
+  // Pass 2: Compact oversized Error Checker issues (especially giant ui_deviations arrays) while preserving all issue cards & evidence tokens.
+  if (Array.isArray(copy.errorChecker?.state?.issues)) {
+    copy.errorChecker.state.issues = copy.errorChecker.state.issues.map((iss) =>
+      compactEcIssue(iss, { maxFindings: 8, maxDeviations: 12, maxText: 400 })
+    );
+    copy.errorChecker.truncated = true;
+  }
+  if (copy.securityAudit?.report) {
     if (Array.isArray(copy.securityAudit.report.access_points) && copy.securityAudit.report.access_points.length > 120) {
       copy.securityAudit.report.access_points = copy.securityAudit.report.access_points.slice(0, 120);
       copy.securityAudit.truncated = true;
@@ -120,6 +191,43 @@ function boundPayloadForTrajectory(payload) {
       copy.securityAudit.report.findings = copy.securityAudit.report.findings.slice(0, 150);
       copy.securityAudit.truncated = true;
     }
+  }
+  if (payloadBytes(copy) <= MAX_TRAJECTORY_BYTES) return copy;
+
+  // Pass 3: Tighter bounds for very large sessions (baseline_matrix, ledger_feed, issues).
+  if (Array.isArray(copy.errorChecker?.state?.ledger_feed) && copy.errorChecker.state.ledger_feed.length > 30) {
+    copy.errorChecker.state.ledger_feed = copy.errorChecker.state.ledger_feed.slice(-30);
+    copy.errorChecker.truncated = true;
+  }
+  if (Array.isArray(copy.errorChecker?.state?.baseline_matrix?.rows) && copy.errorChecker.state.baseline_matrix.rows.length > 60) {
+    copy.errorChecker.state.baseline_matrix.rows = copy.errorChecker.state.baseline_matrix.rows.slice(0, 60);
+    copy.errorChecker.truncated = true;
+  }
+  if (Array.isArray(copy.errorChecker?.state?.issues)) {
+    copy.errorChecker.state.issues = copy.errorChecker.state.issues.map((iss) =>
+      compactEcIssue(iss, { maxFindings: 3, maxDeviations: 5, maxText: 220 })
+    );
+    copy.errorChecker.truncated = true;
+  }
+  if (payloadBytes(copy) <= MAX_TRAJECTORY_BYTES) return copy;
+
+  // Pass 4: Hard safety guarantee — trim heavy Error Checker sub-arrays until guaranteed <= MAX_TRAJECTORY_BYTES.
+  if (copy.errorChecker?.state) {
+    if (copy.errorChecker.state.baseline_matrix?.rows) {
+      copy.errorChecker.state.baseline_matrix.rows = copy.errorChecker.state.baseline_matrix.rows.slice(0, 20);
+    }
+    if (Array.isArray(copy.errorChecker.state.ledger_feed)) {
+      copy.errorChecker.state.ledger_feed = copy.errorChecker.state.ledger_feed.slice(-15);
+    }
+    if (Array.isArray(copy.errorChecker.state.issues)) {
+      while (copy.errorChecker.state.issues.length > 10 && payloadBytes(copy) > MAX_TRAJECTORY_BYTES) {
+        copy.errorChecker.state.issues = copy.errorChecker.state.issues.slice(
+          0,
+          Math.max(10, Math.floor(copy.errorChecker.state.issues.length * 0.7))
+        );
+      }
+    }
+    copy.errorChecker.truncated = true;
   }
   return copy;
 }

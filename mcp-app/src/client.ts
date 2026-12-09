@@ -2219,27 +2219,28 @@ function renderJourneyStrip(): string {
   const foundIdx = allSteps.findIndex((s) => s.screen === uiState.screen);
   const activeIdx = foundIdx >= 0 ? foundIdx : 0;
   const journeyCounterHtml = isNonWebSecScreen
-    ? `<span class="mf-status-pill mf-pill-warning mf-journey-counter">Web Apps Only</span>`
-    : `<span class="mf-status-pill mf-pill-royal mf-journey-counter">Step ${activeIdx + 1} of ${allSteps.length}</span>`;
+    ? `<span class="mf-status-pill mf-pill-warning mf-journey-pill-counter">Web Apps Only</span>`
+    : `<span class="mf-status-pill mf-pill-royal mf-journey-pill-counter">Step ${activeIdx + 1} of ${allSteps.length}</span>`;
 
   return `
-    <nav class="mf-journey-strip" aria-label="Builder Suite Workflow Progress">
-      <div class="mf-journey-steps">
+    <nav class="mf-journey-nav-wrap" aria-label="Builder Suite Workflow Progress">
+      <div class="mf-pill-track mf-journey-pill-track" data-soft-refract="true" data-radius="9999" data-blur="16" data-disp="6">
         ${allSteps
           .map((st, idx) => {
             const isActive = st.screen === uiState.screen;
             const state = isActive ? "active" : st.done ? "done" : "pending";
             return `
-              ${idx > 0 ? `<span class="mf-journey-arrow" aria-hidden="true">→</span>` : ""}
-              <button type="button" class="mf-journey-step" data-nav-screen="${st.screen}" data-state="${state}">
-                <span class="mf-journey-step-num">${st.done && !isActive ? "✓" : idx + 1}</span>
+              ${idx > 0 ? `<span class="mf-journey-pill-arrow" aria-hidden="true">→</span>` : ""}
+              <button type="button" class="mf-pill-item mf-journey-pill-item" data-nav-screen="${st.screen}" data-state="${state}" data-active="${isActive}">
+                <span class="mf-journey-pill-badge" aria-hidden="true">${st.done && !isActive ? "✓" : idx + 1}</span>
                 <span>${esc(st.label)}</span>
               </button>
             `;
           })
           .join("")}
+        <span class="mf-journey-pill-divider" aria-hidden="true"></span>
+        ${journeyCounterHtml}
       </div>
-      ${journeyCounterHtml}
     </nav>
   `;
 }
@@ -2574,24 +2575,11 @@ function render(): void {
             </div>
           </header>
 
-          <!-- Tablet / Narrow Side-Pane Top Pill Bar -->
-          <div class="mf-mobile-nav-wrap">
-            <div class="mf-pill-track" data-soft-refract="true" data-radius="9999" data-blur="16" data-disp="6">
-              <button type="button" class="mf-pill-item" data-nav-screen="setup-project" data-active="${uiState.screen === "setup-project" || uiState.screen === "setup-tools"}">Setup</button>
-              <button type="button" class="mf-pill-item" data-nav-screen="feature-builder" data-active="${uiState.screen === "feature-builder"}">1. Feature Builder</button>
-              <button type="button" class="mf-pill-item" data-nav-screen="optimizer" data-active="${uiState.screen === "optimizer"}">2. Optimizer</button>
-              <button type="button" class="mf-pill-item" data-nav-screen="error-checker" data-active="${uiState.screen === "error-checker"}">3. Error Checker</button>
-              ${
-                isWeb
-                  ? `<button type="button" class="mf-pill-item" data-nav-screen="security-audit" data-active="${uiState.screen === "security-audit"}">4. Security Audit</button>`
-                  : ""
-              }
-            </div>
-          </div>
+          <!-- Unified Frosted Workflow & Navigation Pill Bar -->
+          ${renderJourneyStrip()}
 
           <div class="mf-content-moat">
             <main class="mf-content-pane">
-              ${renderJourneyStrip()}
               ${renderActionFeedbackBanner()}
               ${renderActivityStrip()}
               ${mainContent}

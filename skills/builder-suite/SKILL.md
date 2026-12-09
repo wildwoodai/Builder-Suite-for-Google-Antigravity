@@ -38,7 +38,7 @@ Unified entrypoint for building, optimizing, QA-verifying, and security-auditing
    ```
    - **Omit `screen`** when opening/reopening so a new project lands on **Screen 1 · Detect & Confirm Project + Platform** while an already-confirmed project resumes its active screen. (Pass `"screen": "setup-project"` only if the user explicitly asks to switch projects or re-run setup.)
    - The MCP server reads attached workspace roots (`roots/list`) and manifests (`package.json`, `Package.swift`, `*.xcodeproj`, `Cargo.toml`, `*.csproj`, `.qa/master-qa-loop/profile.json`, git remote) — or GitHub metadata read-only — to detect **Project Name** and **Platform** (`macos`, `web`, `ios`, `windows`, `backend`).
-   - State the detected project, platform, and active screen in chat, plus this honest fallback note (Antigravity auto-opens the Side Pane on first launch in a thread, but will not force-reopen a tab the user closed): *"If the Side Pane didn't pop open automatically, click **`↗`** on `open_builder_suite` above or open **Plugins → Builder Suite** in the Side Pane."*
+   - State the detected project, platform, and active screen in chat, plus this honest fallback note (Antigravity's host auto-open policy may not steal focus when another side-panel tab such as Browser is active or if the user previously collapsed the Side Panel): *"If the Side Panel didn't pop open automatically, click **Open in side pane** on `open_builder_suite` above, or open **Overview → Plugins → Builder Suite** / **`+` → Builder Suite** / **`⋯` → Plugins → Builder Suite** (`Cmd+Shift+B` toggles the Side Panel)."*
 3. If project & platform are unconfirmed on Screen 1, pause for the user to confirm (advancing to Screen 2).
 
 ### Screen 2 · Choose Tools & Scope (1 → 2 → 3 → 4)

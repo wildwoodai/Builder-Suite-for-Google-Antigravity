@@ -50010,7 +50010,7 @@ var BuilderSuiteManager = class {
 var __filename = fileURLToPath(import.meta.url);
 var __dirname = path8.dirname(__filename);
 var APP_URI = "ui://builder-suite/app.html";
-var MAX_TRAJECTORY_BYTES = 860 * 1024;
+var MAX_TRAJECTORY_BYTES = 700 * 1024;
 function parseCliArgs(argv) {
   let pluginRoot = process.env.BUILDER_SUITE_PLUGIN_ROOT || path8.resolve(__dirname, "..", "..");
   let dataDir = process.env.BUILDER_SUITE_DATA_DIR || "";
@@ -50052,18 +50052,79 @@ async function listAttachedRoots(mcpServer) {
     return [];
   }
 }
+function truncateStr(val, maxLen) {
+  if (typeof val !== "string" || val.length <= maxLen) return val;
+  return val.slice(0, maxLen) + "\u2026";
+}
+function compactEcLedgerEntry(entry) {
+  if (!entry || typeof entry !== "object") return entry;
+  return {
+    round: entry.round,
+    seq: entry.seq,
+    ts: entry.ts,
+    type: entry.type,
+    context: entry.context,
+    summary: truncateStr(entry.summary, 280),
+    hash: entry.hash ? String(entry.hash).slice(0, 16) : void 0,
+    hash_short: entry.hash_short,
+    prev_short: entry.prev_short
+  };
+}
+function compactEcIssue(issue2, { maxFindings = 10, maxDeviations = 16, maxText = 500 } = {}) {
+  if (!issue2 || typeof issue2 !== "object") return issue2;
+  const copy = { ...issue2 };
+  if (Array.isArray(copy.findings)) {
+    copy.findings = copy.findings.slice(0, maxFindings).map((f2) => {
+      if (!f2 || typeof f2 !== "object") return f2;
+      const fc = {
+        fingerprint: f2.fingerprint,
+        kind: f2.kind,
+        ref: truncateStr(f2.ref, 240),
+        detail: truncateStr(f2.detail, maxText),
+        summary: truncateStr(f2.summary, maxText),
+        expected: truncateStr(f2.expected, 280),
+        actual: truncateStr(f2.actual, 280),
+        contexts: Array.isArray(f2.contexts) ? f2.contexts.slice(0, 8) : void 0
+      };
+      if (Array.isArray(f2.ui_deviations)) {
+        fc.ui_deviations = f2.ui_deviations.slice(0, maxDeviations).map(
+          (d2) => d2 && typeof d2 === "object" ? {
+            element: truncateStr(d2.element, 160),
+            property: truncateStr(d2.property, 80),
+            expected: truncateStr(d2.expected, 160),
+            actual: truncateStr(d2.actual, 160),
+            how: truncateStr(d2.how, 80)
+          } : d2
+        );
+      }
+      return fc;
+    });
+  }
+  if (Array.isArray(copy.attempts) && copy.attempts.length > 6) {
+    copy.attempts = copy.attempts.slice(-6);
+  }
+  return copy;
+}
 function boundPayloadForTrajectory(payload) {
-  const bytes = Buffer.byteLength(JSON.stringify(payload), "utf8");
-  if (bytes <= MAX_TRAJECTORY_BYTES) return payload;
+  const payloadBytes = (obj) => Buffer.byteLength(JSON.stringify(obj), "utf8");
+  if (payloadBytes(payload) <= MAX_TRAJECTORY_BYTES) return payload;
   const copy = structuredClone(payload);
-  if (copy.errorChecker?.state?.ledger_feed?.length > 40) {
-    copy.errorChecker.state.ledger_feed = copy.errorChecker.state.ledger_feed.slice(-40);
-    copy.errorChecker.truncated = true;
+  if (Array.isArray(copy.errorChecker?.state?.ledger_feed)) {
+    const origLen = copy.errorChecker.state.ledger_feed.length;
+    copy.errorChecker.state.ledger_feed = copy.errorChecker.state.ledger_feed.slice(-80).map(compactEcLedgerEntry);
+    if (origLen > 80) copy.errorChecker.truncated = true;
   }
   if (copy.optimizer?.memory_md && copy.optimizer.memory_md.length > 4e3) {
     copy.optimizer.memory_md = copy.optimizer.memory_md.slice(0, 4e3) + "\n\u2026[truncated]";
   }
-  if (Buffer.byteLength(JSON.stringify(copy), "utf8") > MAX_TRAJECTORY_BYTES && copy.securityAudit?.report) {
+  if (payloadBytes(copy) <= MAX_TRAJECTORY_BYTES) return copy;
+  if (Array.isArray(copy.errorChecker?.state?.issues)) {
+    copy.errorChecker.state.issues = copy.errorChecker.state.issues.map(
+      (iss) => compactEcIssue(iss, { maxFindings: 8, maxDeviations: 12, maxText: 400 })
+    );
+    copy.errorChecker.truncated = true;
+  }
+  if (copy.securityAudit?.report) {
     if (Array.isArray(copy.securityAudit.report.access_points) && copy.securityAudit.report.access_points.length > 120) {
       copy.securityAudit.report.access_points = copy.securityAudit.report.access_points.slice(0, 120);
       copy.securityAudit.truncated = true;
@@ -50072,6 +50133,39 @@ function boundPayloadForTrajectory(payload) {
       copy.securityAudit.report.findings = copy.securityAudit.report.findings.slice(0, 150);
       copy.securityAudit.truncated = true;
     }
+  }
+  if (payloadBytes(copy) <= MAX_TRAJECTORY_BYTES) return copy;
+  if (Array.isArray(copy.errorChecker?.state?.ledger_feed) && copy.errorChecker.state.ledger_feed.length > 30) {
+    copy.errorChecker.state.ledger_feed = copy.errorChecker.state.ledger_feed.slice(-30);
+    copy.errorChecker.truncated = true;
+  }
+  if (Array.isArray(copy.errorChecker?.state?.baseline_matrix?.rows) && copy.errorChecker.state.baseline_matrix.rows.length > 60) {
+    copy.errorChecker.state.baseline_matrix.rows = copy.errorChecker.state.baseline_matrix.rows.slice(0, 60);
+    copy.errorChecker.truncated = true;
+  }
+  if (Array.isArray(copy.errorChecker?.state?.issues)) {
+    copy.errorChecker.state.issues = copy.errorChecker.state.issues.map(
+      (iss) => compactEcIssue(iss, { maxFindings: 3, maxDeviations: 5, maxText: 220 })
+    );
+    copy.errorChecker.truncated = true;
+  }
+  if (payloadBytes(copy) <= MAX_TRAJECTORY_BYTES) return copy;
+  if (copy.errorChecker?.state) {
+    if (copy.errorChecker.state.baseline_matrix?.rows) {
+      copy.errorChecker.state.baseline_matrix.rows = copy.errorChecker.state.baseline_matrix.rows.slice(0, 20);
+    }
+    if (Array.isArray(copy.errorChecker.state.ledger_feed)) {
+      copy.errorChecker.state.ledger_feed = copy.errorChecker.state.ledger_feed.slice(-15);
+    }
+    if (Array.isArray(copy.errorChecker.state.issues)) {
+      while (copy.errorChecker.state.issues.length > 10 && payloadBytes(copy) > MAX_TRAJECTORY_BYTES) {
+        copy.errorChecker.state.issues = copy.errorChecker.state.issues.slice(
+          0,
+          Math.max(10, Math.floor(copy.errorChecker.state.issues.length * 0.7))
+        );
+      }
+    }
+    copy.errorChecker.truncated = true;
   }
   return copy;
 }
