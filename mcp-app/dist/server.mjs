@@ -44474,6 +44474,7 @@ function inferAppDomainAndUserWaits(localPath, projState, detectedBenchmarks = [
   const hasExport = /\b(?:export|render|transcode|encode|download\s*pdf|generate\s*report|compile|bundle)\b/.test(corpus);
   const hasSearch = /\b(?:search|filter|query|autocomplete|browse|grid|gallery|index)\b/.test(corpus);
   const hasCheckout = /\b(?:checkout|cart|stripe|billing|payment|order)\b/.test(corpus);
+  const hasLoadingScreens = /\b(?:splash|loading[_-]?screen|loading[_-]?view|skeleton|shimmer|preloader|progress[_-]?overlay|spinner|loading\.tsx|suspense|bootstrap|init[_-]?screen)\b/.test(corpus);
   let bestDomain = "general-app";
   let bestScore = 2;
   for (const [dom, sc] of Object.entries(scores)) {
@@ -44496,7 +44497,8 @@ function inferAppDomainAndUserWaits(localPath, projState, detectedBenchmarks = [
     appDomainLabel: labelMap[bestDomain] || "Software App",
     hasExport,
     hasSearch,
-    hasCheckout
+    hasCheckout,
+    hasLoadingScreens
   };
 }
 function synthesizeRecommendedBenchmarkConcept(projState, criteria, detectedBenchmarks = [], localPath = "") {
@@ -44715,6 +44717,16 @@ function synthesizeRecommendedBenchmarkConcept(projState, criteria, detectedBenc
     );
   }
   for (const h2 of detectedHints.slice(0, 2)) addMetric(h2);
+  if (domainInfo.hasLoadingScreens && (platform === "web" || platform === "macos" || platform === "windows" || platform === "ios") && !userWaitMoments.some((m2) => /loading screen/i.test(m2.moment))) {
+    addMetric("Loading Screen \u2192 Usable Content Wait");
+    addTrackWithWait(
+      "Loading Screen & View-Transition Wait",
+      "Times every non-trivial splash screen, loading overlay, or skeleton state from user trigger until the loading UI clears and real interactive content is painted.",
+      "Loading Screen to Usable Content",
+      "Trigger app startup, workspace load, or view transitions that show a loading screen",
+      "Loading/splash screen completely cleared and real interactive content visibly painted"
+    );
+  }
   if (goals.efficiency) {
     addMetric("Sustained Memory, CPU & Battery Efficiency");
     addTrackWithWait(
