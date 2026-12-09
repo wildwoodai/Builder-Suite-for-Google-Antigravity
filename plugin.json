@@ -2,7 +2,7 @@
   "name": "builder-suite",
   "displayName": "Builder Suite for Google Antigravity",
   "version": "1.0.0",
-  "description": "Unified native Antigravity MCP App plugin combining 1. Feature Builder (6-gate prompt adherence & live visual/runtime verification), 2. Optimizer (Gemini 4 Neon lossless DuoDiscover RL with Performance Gains ROI tables, Modest vs. Ambitious goal cards, and opt-in Lean 4 arm64 assembly proofs), 3. Error Checker (app-type-adaptive 4-pillar blind QA & guarded patch fix loop), and 4. Security Audit (Web Apps Only — strictly defensive 360-degree OWASP Top 10:2025, ASVS 5.0, access-point mapping, passive TLS/headers/DNS & phased P0-P3 hardening). Features collapsible auto-detected project/platform setup, a Screen 2 Git branch picker, native /swarm + /teamwork multi-agent execution by default, and Triple-Lock per-project isolation.",
+  "description": "Unified native Antigravity MCP App plugin combining 1. Feature Builder (Grill Me+ refinement, 6-gate adherence & live visual/runtime verification), 2. Optimizer (Gemini 4 Neon lossless DuoDiscover RL with Benchmark Architect user-wait audits, mix-and-match benchmarks, per-iteration SHA-256 receipts, Modest vs. Ambitious ROI cards & PDF export), 3. Error Checker (app-type-adaptive 4-pillar blind QA, zero-orphan headless browser lifecycle & bounded fix loop), and 4. Security Audit (Web Apps Only — strictly defensive 360-degree OWASP Top 10:2025 / ASVS 5.0 audit with mechanical zero-breakage remediation verification, live browser CSP smoke checks & phased P0-P3 hardening).",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "Open Builder Suite, detect my project and platform, and let me choose Feature Builder, Optimizer, Error Checker, and Security Audit (Web Apps)",
