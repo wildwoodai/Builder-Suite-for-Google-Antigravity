@@ -1113,6 +1113,19 @@ export function renderFeatureBuilderWorkspace(
 
   const ledger = fb.ledger;
   const ev = fb.evaluation;
+  const isDemoProj = payload.project.sourceType === "demo";
+  const wfStartTs = Date.parse(wf.confirmedAt || "");
+  const fbLedgerTs = Date.parse(ledger.updatedAt || ledger.createdAt || "");
+  const actForFb = payload.activity?.active && payload.activity.tool === "feature-builder" ? payload.activity : null;
+  const isPreviousFbContract = Boolean(
+    !isDemoProj &&
+      !actForFb &&
+      (!wf.confirmed ||
+        (wf.stageStatus?.["feature-builder"] !== "done" &&
+          !Number.isNaN(wfStartTs) &&
+          !Number.isNaN(fbLedgerTs) &&
+          fbLedgerTs < wfStartTs - 5000))
+  );
   const reqs: any[] = ledger.requirements || [];
   const filtered = reqs.filter((r) => {
     if (ui.priority !== "ALL" && r.priority !== ui.priority) return false;
@@ -1146,7 +1159,7 @@ export function renderFeatureBuilderWorkspace(
       )
     : null;
   const handoffBanner =
-    ev.passed && nextToolId && handoffBtn
+    ev.passed && !isPreviousFbContract && wf.confirmed && nextToolId && handoffBtn
       ? `
       <div class="mf-handoff-banner">
         <div>
@@ -1365,30 +1378,44 @@ export function renderFeatureBuilderWorkspace(
     `;
   }
 
-  const fbHeroTone = ev.passed
-    ? "success"
-    : ledger.alignment?.status === "pending-user"
-      ? "warning"
-      : "royal";
-  const fbHeroBadge = ev.passed
-    ? "Completed · All 6 Gates Passed ✓"
-    : ledger.alignment?.status === "pending-user"
-      ? "Waiting On Your Approval"
-      : `In Progress · ${ev.passedReqs} of ${ev.totalReqs} Verified`;
+  const fbHeroTone = isPreviousFbContract
+    ? "neutral"
+    : ev.passed
+      ? "success"
+      : ledger.alignment?.status === "pending-user"
+        ? "warning"
+        : "royal";
+  const fbHeroBadge = isPreviousFbContract
+    ? "Previous Contract · Reference Only"
+    : ev.passed
+      ? "Completed · All 6 Gates Passed ✓"
+      : ledger.alignment?.status === "pending-user"
+        ? "Waiting On Your Approval"
+        : `In Progress · ${ev.passedReqs} of ${ev.totalReqs} Verified`;
   const fbHeroBadgeCls =
-    fbHeroTone === "success" ? "mf-pill-success" : fbHeroTone === "warning" ? "mf-pill-warning" : "mf-pill-royal";
-  const fbHeroHeadline = ev.passed
-    ? `All ${ev.totalReqs} Task${ev.totalReqs === 1 ? "" : "s"} Built & Live-Verified`
-    : ledger.alignment?.status === "pending-user"
-      ? "Action Needed: Approve Scope & UI Alignment Below"
-      : `${ev.passedReqs} of ${ev.totalReqs} Tasks Verified · ${Math.max(0, ev.totalReqs - ev.passedReqs)} Remaining`;
-  const fbHeroSub = ev.passed
-    ? "Every task passed live runtime verification with zero UI/output drift or broken regressions. Proceed to your next tool or commit your changes in your terminal."
-    : ledger.alignment?.status === "pending-user"
-      ? "Review Gemini's alignment questions directly below and click 'Approve & Continue Thread' so implementation can begin."
-      : ev.blockers?.length
-        ? `Current focus: ${ev.blockers[0]}. Click any task below to inspect live Before/After proof or add a note.`
-        : "Gemini is implementing and live-verifying each task. Watch the green checks and live spinners update in 2. Tasks below.";
+    fbHeroTone === "success"
+      ? "mf-pill-success"
+      : fbHeroTone === "warning"
+        ? "mf-pill-warning"
+        : fbHeroTone === "royal"
+          ? "mf-pill-royal"
+          : "";
+  const fbHeroHeadline = isPreviousFbContract
+    ? `Previous Feature Contract: ${ledger.title}`
+    : ev.passed
+      ? `All ${ev.totalReqs} Task${ev.totalReqs === 1 ? "" : "s"} Built & Live-Verified`
+      : ledger.alignment?.status === "pending-user"
+        ? "Action Needed: Approve Scope & UI Alignment Below"
+        : `${ev.passedReqs} of ${ev.totalReqs} Tasks Verified · ${Math.max(0, ev.totalReqs - ev.passedReqs)} Remaining`;
+  const fbHeroSub = isPreviousFbContract
+    ? "This contract is from an earlier session on disk. Open 1. Refine or finish Setup to start a fresh feature build."
+    : ev.passed
+      ? "Every task passed live runtime verification with zero UI/output drift or broken regressions. Proceed to your next tool or commit your changes in your terminal."
+      : ledger.alignment?.status === "pending-user"
+        ? "Review Gemini's alignment questions directly below and click 'Approve & Continue Thread' so implementation can begin."
+        : ev.blockers?.length
+          ? `Current focus: ${ev.blockers[0]}. Click any task below to inspect live Before/After proof or add a note.`
+          : "Gemini is implementing and live-verifying each task. Watch the green checks and live spinners update in 2. Tasks below.";
 
   const nextToolLabel =
     nextToolId === "optimizer"
@@ -1396,31 +1423,59 @@ export function renderFeatureBuilderWorkspace(
       : nextToolId === "security-audit"
         ? "4. Security Audit"
         : "3. Error Checker";
-  const fbActionNowTitle = ev.passed
-    ? nextToolId
-      ? `All 6 gates passed — click "Proceed to ${nextToolLabel} →" below`
-      : "All 6 gates passed — ready to review & commit in your terminal"
-    : ledger.alignment?.status === "pending-user"
-      ? 'Review Gemini\'s alignment options below & click "Approve & Continue Thread →"'
-      : "Nothing required right now — or click any task below to inspect proof / send a note";
-  const fbActionNowText = ev.passed
-    ? nextToolId
-      ? "Every requirement is verified live with zero regressions. Click the green handoff button below to pass touched files straight into the next stage."
-      : "Every requirement is live-verified with zero UI/output drift. Inspect the 5. Sign-Off tab or commit your changes in your terminal when ready."
-    : ledger.alignment?.status === "pending-user"
-      ? "Gemini paused at Gate G2 to confirm UI and scope choices before editing files. Add any notes and click Approve so implementation starts immediately."
-      : `Gemini has verified ${ev.passedReqs} of ${ev.totalReqs} tasks (${Math.max(0, ev.totalReqs - ev.passedReqs)} remaining). Click any row in 2. Tasks to see live Before/After proof or ask Gemini to prioritize it.`;
+  const fbActionNowTitle = isPreviousFbContract
+    ? wf.confirmed
+      ? 'Open "1. Refine" below to start a new feature contract for this run'
+      : "Finish Setup (Project & Tools) to start a fresh Feature Builder run"
+    : ev.passed
+      ? nextToolId
+        ? `All 6 gates passed — click "Proceed to ${nextToolLabel} →" below`
+        : "All 6 gates passed — ready to review & commit in your terminal"
+      : ledger.alignment?.status === "pending-user"
+        ? 'Review Gemini\'s alignment options below & click "Approve & Continue Thread →"'
+        : "Nothing required right now — or click any task below to inspect proof / send a note";
+  const fbActionNowText = isPreviousFbContract
+    ? "Older verified tasks below are shown read-only for reference so you can review prior work without confusing it with a new build."
+    : ev.passed
+      ? nextToolId
+        ? "Every requirement is verified live with zero regressions. Click the green handoff button below to pass touched files straight into the next stage."
+        : "Every requirement is live-verified with zero UI/output drift. Inspect the 5. Sign-Off tab or commit your changes in your terminal when ready."
+      : ledger.alignment?.status === "pending-user"
+        ? "Gemini paused at Gate G2 to confirm UI and scope choices before editing files. Add any notes and click Approve so implementation starts immediately."
+        : `Gemini has verified ${ev.passedReqs} of ${ev.totalReqs} tasks (${Math.max(0, ev.totalReqs - ev.passedReqs)} remaining). Click any row in 2. Tasks to see live Before/After proof or ask Gemini to prioritize it.`;
 
   const hasBaseline = Boolean(ledger.baseline?.ui || ledger.baseline?.functionality);
   const alignDone = ledger.alignment?.status === "approved";
-  const refineDone = refStatus === "approved" || refStatus === "skipped";
-  const fbPhases = [
-    { label: "1. Refine", state: refineDone ? "done" : refStatus === "interviewing" || refStatus === "spec-ready" ? "active" : "done" },
-    { label: "2. Baseline", state: hasBaseline ? "done" : "active" },
-    { label: "3. Align Scope", state: alignDone ? "done" : hasBaseline ? "active" : "pending" },
-    { label: "4. Build & Verify", state: ev.passed ? "done" : alignDone ? "active" : "pending" },
-    { label: "5. 6-Gate Sign-Off", state: ev.passed ? "done" : "pending" },
-  ];
+  const refineDone = refStatus === "approved" || refStatus === "skipped" || Boolean(ledger.id);
+  const fbPhases = isPreviousFbContract
+    ? [
+        { label: "1. Refine", state: "pending" },
+        { label: "2. Baseline", state: "pending" },
+        { label: "3. Align Scope", state: "pending" },
+        { label: "4. Build & Verify", state: "pending" },
+        { label: "5. 6-Gate Sign-Off", state: "pending" },
+      ]
+    : (() => {
+        const s1 = refStatus === "interviewing" || refStatus === "spec-ready" ? "active" : refineDone ? "done" : "active";
+        const s2 = s1 !== "done" ? "pending" : hasBaseline ? "done" : "active";
+        const s3 = s2 !== "done" ? "pending" : alignDone ? "done" : "active";
+        const s4 = s3 !== "done" ? "pending" : ev.passed ? "done" : "active";
+        const s5 = s4 !== "done" ? "pending" : ev.passed ? "done" : "active";
+        return [
+          { label: "1. Refine", state: s1 },
+          { label: "2. Baseline", state: s2 },
+          { label: "3. Align Scope", state: s3 },
+          { label: "4. Build & Verify", state: s4 },
+          { label: "5. 6-Gate Sign-Off", state: s5 },
+        ];
+      })();
+  const fbBarFillCls = isPreviousFbContract
+    ? ""
+    : ev.passed
+      ? "mf-progress-fill-success"
+      : ev.completionPct >= 100
+        ? "mf-progress-fill--warning"
+        : "mf-progress-fill-success";
 
   return `
     <div class="mf-status-hero mf-status-hero--${fbHeroTone}">
@@ -1452,7 +1507,11 @@ export function renderFeatureBuilderWorkspace(
         <div class="mf-action-now-title">${esc(fbActionNowTitle)}</div>
         <div class="mf-action-now-text">${esc(fbActionNowText)}</div>
       </div>
-      <div class="mf-progress-track"><div class="mf-progress-fill mf-progress-fill-success" style="width:${ev.completionPct}%;"></div></div>
+      ${
+        isPreviousFbContract
+          ? ""
+          : `<div class="mf-progress-track"><div class="mf-progress-fill ${fbBarFillCls}" style="width:${ev.completionPct}%;"></div></div>`
+      }
     </div>
 
     ${handoffBanner}
@@ -1460,14 +1519,18 @@ export function renderFeatureBuilderWorkspace(
 
     <div class="mf-kpi-grid">
       <div class="mf-card">
-        <div class="mf-kpi-label">Active Contract</div>
+        <div class="mf-kpi-label">${isPreviousFbContract ? "Previous Contract" : "Active Contract"}</div>
         <div class="mf-kpi-value" style="font-size:16px;line-height:1.3;">${esc(ledger.title)}</div>
         <div class="mf-kpi-sub">${esc(ledger.target)}</div>
       </div>
       <div class="mf-card">
         <div class="mf-kpi-label">Tasks Verified</div>
         <div class="mf-kpi-value">${ev.passedReqs} / ${ev.totalReqs}</div>
-        <div class="mf-progress-track"><div class="mf-progress-fill mf-progress-fill-success" style="width:${ev.completionPct}%;"></div></div>
+        ${
+          isPreviousFbContract
+            ? `<div class="mf-kpi-sub">From earlier session (reference only)</div>`
+            : `<div class="mf-progress-track"><div class="mf-progress-fill ${fbBarFillCls}" style="width:${ev.completionPct}%;"></div></div>`
+        }
       </div>
       <div class="mf-card">
         <div class="mf-kpi-label">Verification Gates</div>

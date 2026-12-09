@@ -569,8 +569,40 @@ function renderFindingsTab(
     busyText: "Saving…",
     sentText: "Baseline Saved",
   });
+  const wf = payload.workflow;
+  const wfStartTs = Date.parse(wf.confirmedAt || "");
+  const repTs = Date.parse(report.timestamp_utc || "");
+  const actForSec = payload.activity?.active && payload.activity.tool === "security-audit";
+  const isPreviousSecReport = Boolean(
+    payload.project.sourceType !== "demo" &&
+      !actForSec &&
+      (!wf.confirmed ||
+        (wf.stageStatus?.["security-audit"] !== "done" &&
+          !Number.isNaN(wfStartTs) &&
+          !Number.isNaN(repTs) &&
+          repTs < wfStartTs - 5000))
+  );
+  const previousSecBanner = isPreviousSecReport
+    ? `
+      <div class="mf-stale-run-banner" id="sec-stale-report-banner" role="status">
+        <div style="min-width:0;flex:1;">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:2px;">
+            <span class="mf-status-pill mf-pill-warning">Previous Report · Reference Only</span>
+            ${report.timestamp_utc ? `<span class="mf-status-pill">${esc(fmtTime(report.timestamp_utc))}</span>` : ""}
+          </div>
+          <div style="font-size:12.5px;color:var(--mf-ink-primary);line-height:1.45;">
+            These security findings are from an earlier scan on disk — this fresh session has not run a new Security Audit yet.
+          </div>
+        </div>
+        <button type="button" class="mf-btn mf-btn-primary mf-btn-compact" data-sec-view="setup">
+          Run Fresh Scan on 1. Scope →
+        </button>
+      </div>
+    `
+    : "";
 
   return `
+    ${previousSecBanner}
     <!-- 4-Card KPI Strip -->
     <div class="mf-kpi-grid">
       <div class="mf-card">

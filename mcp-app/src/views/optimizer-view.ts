@@ -2240,6 +2240,18 @@ export function renderOptimizerWorkspace(
       ? "for defensive OWASP 2025 / ASVS 5.0 security review"
       : "for full 4-pillar QA sign-off";
 
+  const isPreviousAssessment = Boolean(opt.is_previous_assessment);
+  const freshAssessmentRunning = Boolean(opt.fresh_assessment_running);
+  const baselinesRunning = Boolean(
+    opt.baseline_progress && (opt.baseline_progress.status === "starting" || opt.baseline_progress.status === "running")
+  );
+  const optActivityActive = Boolean(payload.activity?.active && payload.activity.tool === "optimizer");
+  const isUnconfirmedFreshSetup = Boolean(payload.project.sourceType !== "demo" && !wf.confirmed);
+  const isStaleOrOldOpt = isPreviousAssessment || isUnconfirmedFreshSetup;
+  const hasVerifiedWins =
+    wins.length > 0 && !baselinesRunning && !optActivityActive && !freshAssessmentRunning && !isStaleOrOldOpt;
+  const recordedTimeLabel = opt.assessment_recorded_at ? fmtTime(opt.assessment_recorded_at) : "an earlier run";
+
   const handoffBtn = nextToolId
     ? guardedBtn(`handoff:${nextToolId}`, guard, `Proceed to ${nextToolLabel} →`, {
         busyText: "Handing off…",
@@ -2248,7 +2260,7 @@ export function renderOptimizerWorkspace(
       })
     : null;
   const handoffBanner =
-    wins.length > 0 && nextToolId && handoffBtn
+    hasVerifiedWins && wf.confirmed && nextToolId && handoffBtn
       ? `
       <div class="mf-handoff-banner">
         <div>
@@ -2264,16 +2276,6 @@ export function renderOptimizerWorkspace(
     `
       : "";
 
-  const isPreviousAssessment = Boolean(opt.is_previous_assessment);
-  const freshAssessmentRunning = Boolean(opt.fresh_assessment_running);
-  const baselinesRunning = Boolean(
-    opt.baseline_progress && (opt.baseline_progress.status === "starting" || opt.baseline_progress.status === "running")
-  );
-  const optActivityActive = Boolean(payload.activity?.active && payload.activity.tool === "optimizer");
-  const hasVerifiedWins =
-    wins.length > 0 && !baselinesRunning && !optActivityActive && !freshAssessmentRunning && !isPreviousAssessment;
-  const recordedTimeLabel = opt.assessment_recorded_at ? fmtTime(opt.assessment_recorded_at) : "an earlier run";
-
   const useOldBtn = guardedBtn("opt-use-previous", guard, "Use These Older Optimizations", {
     busyText: "Switching…",
     sentText: "Using Previous ✓",
@@ -2284,7 +2286,7 @@ export function renderOptimizerWorkspace(
     sendsPrompt: freshAssessmentRunning,
   });
 
-  const staleAssessmentBanner = isPreviousAssessment
+  const staleAssessmentBanner = isStaleOrOldOpt
     ? `
       <div class="mf-stale-opt-banner" id="opt-stale-assessment-banner" role="alert">
         <div class="mf-section-head" style="align-items:flex-start;">
@@ -3107,68 +3109,107 @@ export function renderOptimizerWorkspace(
     `;
   }
 
-  const optStageTone =
-    wins.length > 0 ? "success" : baselinesRunning ? "royal" : opt.goals ? "warning" : items.length > 0 ? "warning" : "royal";
-  const optStageBadge =
-    wins.length > 0
-      ? `Verified Wins Ready · ${wins.length} Win${wins.length === 1 ? "" : "s"} ✓`
-      : baselinesRunning
-        ? "Benchmarking Untouched Baselines…"
-        : opt.goals
-          ? "Step 2 of 3 · Your Budget Approval Needed"
-          : "Step 1 of 3 · Pick Targets to Benchmark";
-  const optStageBadgeCls =
-    optStageTone === "success" ? "mf-pill-success" : optStageTone === "warning" ? "mf-pill-warning" : "mf-pill-royal";
-  const optStageHeadline =
-    wins.length > 0
-      ? `${wins.length} Lossless Optimization${wins.length === 1 ? "" : "s"} Verified & Ready`
-      : baselinesRunning
-        ? "Measuring Untouched App Baselines (Zero Budget Spent Yet)"
-        : opt.goals
-          ? "Untouched Baselines & ROI Ready — Pick Your Goal Below"
-          : `Codebase Studied & Researched — ${items.length} Benchmarkable ${items.length === 1 ? "Opportunity" : "Opportunities"} Found`;
-  const optStageSub =
-    wins.length > 0
-      ? nextToolId
-        ? `Review the verified lossless speedups in 'Wins' below, or proceed to ${nextToolLabel} for final sign-off.`
-        : "Review the verified lossless speedups in 'Wins' below and commit in your terminal when ready."
-      : baselinesRunning
-        ? "Gemini is measuring untouched baseline metrics before computing honest Modest vs. Ambitious ROI."
-        : opt.goals
-          ? "Check which high-ROI targets to keep, pick Modest or Ambitious, and click 'Confirm Budget & Launch Optimizer →'."
-          : "Review the Deep Research Dossier below, check the targets you want measured untouched first, and click 'Run Baselines & Forecast ROI →' (zero budget spent yet).";
-
-  const optActionNowTitle =
-    hasVerifiedWins && ui.scopeDirtyForRerun
-      ? ui.view === "targets"
-        ? nextToolId
-          ? `Updated target scope — click "Run Baselines & Forecast ROI →" or proceed to ${nextToolLabel}`
-          : 'Updated target scope — click "Run Baselines & Forecast ROI →" to re-measure'
-        : 'Updated goal/budget — click "Confirm Budget & Launch Optimizer →" to run another pass'
-      : wins.length > 0
-        ? nextToolId
-          ? `Review verified wins below or click "Proceed to ${nextToolLabel} →"`
-          : "Review your verified lossless wins below & commit in your terminal when ready"
+  const optStageTone = freshAssessmentRunning
+    ? "royal"
+    : isStaleOrOldOpt
+      ? "neutral"
+      : hasVerifiedWins
+        ? "success"
         : baselinesRunning
-          ? "Nothing needed right now — Gemini is running untouched baseline benchmarks"
+          ? "royal"
           : opt.goals
-            ? 'Select your kept targets & Modest/Ambitious goal, then click "Confirm Budget & Launch Optimizer →"'
-            : 'Check your target opportunities below & click "Run Baselines & Forecast ROI →"';
-  const optActionNowText =
-    wins.length > 0
-      ? "Every documented win passed 5-stage clean-room verification with bit-exact / lossless parity and zero UI regressions."
-      : baselinesRunning
-        ? "No weekly RL budget is being spent during baseline measurements. Modest vs. Ambitious forecasts will appear here automatically."
-        : opt.goals
-          ? "Use 'Keep Recommended Only' to skip low-ROI targets and save weekly quota. You can fine-tune hours/workers or launch directly."
-          : "Nothing is edited and no weekly quota is committed yet — Stage 1 only benchmarks your untouched code so you see real ROI first.";
+            ? "warning"
+            : items.length > 0
+              ? "warning"
+              : "royal";
+  const optStageBadge = freshAssessmentRunning
+    ? "Fresh Assessment Running…"
+    : isStaleOrOldOpt
+      ? "Previous Assessment · Reference Only"
+      : hasVerifiedWins
+        ? `Verified Wins Ready · ${wins.length} Win${wins.length === 1 ? "" : "s"} ✓`
+        : baselinesRunning
+          ? "Benchmarking Untouched Baselines…"
+          : opt.goals
+            ? "Step 2 of 3 · Your Budget Approval Needed"
+            : "Step 1 of 3 · Pick Targets to Benchmark";
+  const optStageBadgeCls =
+    optStageTone === "success"
+      ? "mf-pill-success"
+      : optStageTone === "warning"
+        ? "mf-pill-warning"
+        : optStageTone === "royal"
+          ? "mf-pill-royal"
+          : "";
+  const optStageHeadline = freshAssessmentRunning
+    ? "Running Fresh Codebase Study & SOTA Research…"
+    : isStaleOrOldOpt
+      ? `Previous Optimizer Run (${wins.length > 0 ? `${wins.length} Past Win${wins.length === 1 ? "" : "s"}` : `${items.length} Past Target${items.length === 1 ? "" : "s"}`})`
+      : hasVerifiedWins
+        ? `${wins.length} Lossless Optimization${wins.length === 1 ? "" : "s"} Verified & Ready`
+        : baselinesRunning
+          ? "Measuring Untouched App Baselines (Zero Budget Spent Yet)"
+          : opt.goals
+            ? "Untouched Baselines & ROI Ready — Pick Your Goal Below"
+            : `Codebase Studied & Researched — ${items.length} Benchmarkable ${items.length === 1 ? "Opportunity" : "Opportunities"} Found`;
+  const optStageSub = freshAssessmentRunning
+    ? "Your fresh assessment is running in your chat thread right now. Older results below are shown only for reference until the new run lands."
+    : isStaleOrOldOpt
+      ? "These results are from an earlier run on disk — finish Setup or start a fresh assessment above before running a new pass."
+      : hasVerifiedWins
+        ? nextToolId
+          ? `Review the verified lossless speedups in 'Wins' below, or proceed to ${nextToolLabel} for final sign-off.`
+          : "Review the verified lossless speedups in 'Wins' below and commit in your terminal when ready."
+        : baselinesRunning
+          ? "Gemini is measuring untouched baseline metrics before computing honest Modest vs. Ambitious ROI."
+          : opt.goals
+            ? "Check which high-ROI targets to keep, pick Modest or Ambitious, and click 'Confirm Budget & Launch Optimizer →'."
+            : "Review the Deep Research Dossier below, check the targets you want measured untouched first, and click 'Run Baselines & Forecast ROI →' (zero budget spent yet).";
 
-  const optPhases = [
-    { label: "1. Research & Targets", state: items.length > 0 ? "done" : "active" },
-    { label: "2. Untouched Baselines", state: opt.goals ? "done" : baselinesRunning ? "active" : items.length > 0 ? "active" : "pending" },
-    { label: "3. Budget & Optimize", state: wins.length > 0 ? "done" : opt.goals ? "active" : "pending" },
-    { label: "4. Verified Wins", state: wins.length > 0 ? "done" : "pending" },
-  ];
+  const optActionNowTitle = freshAssessmentRunning
+    ? "Nothing needed right now — fresh assessment is running"
+    : isStaleOrOldOpt
+      ? 'Choose "Start Fresh Assessment →" or "Use These Older Optimizations" above'
+      : hasVerifiedWins && ui.scopeDirtyForRerun
+        ? ui.view === "targets"
+          ? nextToolId
+            ? `Updated target scope — click "Run Baselines & Forecast ROI →" or proceed to ${nextToolLabel}`
+            : 'Updated target scope — click "Run Baselines & Forecast ROI →" to re-measure'
+          : 'Updated goal/budget — click "Confirm Budget & Launch Optimizer →" to run another pass'
+        : hasVerifiedWins
+          ? nextToolId
+            ? `Review verified wins below or click "Proceed to ${nextToolLabel} →"`
+            : "Review your verified lossless wins below & commit in your terminal when ready"
+          : baselinesRunning
+            ? "Nothing needed right now — Gemini is running untouched baseline benchmarks"
+            : opt.goals
+              ? 'Select your kept targets & Modest/Ambitious goal, then click "Confirm Budget & Launch Optimizer →"'
+              : 'Check your target opportunities below & click "Run Baselines & Forecast ROI →"';
+  const optActionNowText = freshAssessmentRunning
+    ? "New targets tailored to your current code and goals will stream into this screen automatically once research completes."
+    : isStaleOrOldOpt
+      ? "These cached targets and wins come from a previous run and are shown for reference only until you start a fresh assessment or explicitly reuse them."
+      : hasVerifiedWins
+        ? "Every documented win passed 5-stage clean-room verification with bit-exact / lossless parity and zero UI regressions."
+        : baselinesRunning
+          ? "No weekly RL budget is being spent during baseline measurements. Modest vs. Ambitious forecasts will appear here automatically."
+          : opt.goals
+            ? "Use 'Keep Recommended Only' to skip low-ROI targets and save weekly quota. You can fine-tune hours/workers or launch directly."
+            : "Nothing is edited and no weekly quota is committed yet — Stage 1 only benchmarks your untouched code so you see real ROI first.";
+
+  const optPhases = isStaleOrOldOpt || freshAssessmentRunning
+    ? [
+        { label: "1. Research & Targets", state: freshAssessmentRunning ? "active" : "pending" },
+        { label: "2. Untouched Baselines", state: "pending" },
+        { label: "3. Budget & Optimize", state: "pending" },
+        { label: "4. Verified Wins", state: "pending" },
+      ]
+    : [
+        { label: "1. Research & Targets", state: items.length > 0 ? "done" : "active" },
+        { label: "2. Untouched Baselines", state: opt.goals ? "done" : baselinesRunning ? "active" : items.length > 0 ? "active" : "pending" },
+        { label: "3. Budget & Optimize", state: hasVerifiedWins ? "done" : opt.goals ? "active" : "pending" },
+        { label: "4. Verified Wins", state: hasVerifiedWins ? "done" : "pending" },
+      ];
 
   return `
     ${staleAssessmentBanner}

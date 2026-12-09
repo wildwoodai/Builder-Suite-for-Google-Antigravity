@@ -222,15 +222,38 @@ export function renderErrorCheckerWorkspace(
 
   const actForEc = payload.activity?.active && payload.activity.tool === "error-checker" ? payload.activity : null;
   const isRunningState = Boolean(actForEc) || ts.state === "running";
+  const agentNote = payload.agentNote?.tool === "error-checker" || !payload.agentNote?.tool ? payload.agentNote : null;
+  const lastCompleted = payload.lastCompletedActivity?.tool === "error-checker" ? payload.lastCompletedActivity : null;
+
+  // Detect when on-disk Error Checker results belong to an OLDER run before this fresh setup/confirmation
+  const isDemoProj = payload.project.sourceType === "demo";
+  const wfStartTs = Date.parse(wf.confirmedAt || "");
+  const ecRunTs = Date.parse(
+    hs?.loopExit?.ts ||
+      (lastCompleted ? lastCompleted.completedAt || lastCompleted.updatedAt || "" : "") ||
+      s.status?.updated_at ||
+      ""
+  );
+  const isPreviousEcRun = Boolean(
+    !isDemoProj &&
+      !isRunningState &&
+      (!wf.confirmed ||
+        (wf.stageStatus?.["error-checker"] !== "done" &&
+          !Number.isNaN(wfStartTs) &&
+          (Number.isNaN(ecRunTs) || ecRunTs < wfStartTs - 5000)))
+  );
+
   const heroTone = isRunningState
     ? "royal"
-    : ts.tone === "success"
-      ? "success"
-      : ts.tone === "warning"
-        ? "warning"
-        : ts.tone === "royal"
-          ? "royal"
-          : "neutral";
+    : isPreviousEcRun
+      ? "neutral"
+      : ts.tone === "success"
+        ? "success"
+        : ts.tone === "warning"
+          ? "warning"
+          : ts.tone === "royal"
+            ? "royal"
+            : "neutral";
   const badgeCls =
     heroTone === "success"
       ? "mf-pill-success"
@@ -239,14 +262,24 @@ export function renderErrorCheckerWorkspace(
         : heroTone === "royal"
           ? "mf-pill-royal"
           : "";
-  const heroBadgeText = actForEc && ts.state !== "running" ? "Running Live" : ts.badgeText;
-
-  const agentNote = payload.agentNote?.tool === "error-checker" || !payload.agentNote?.tool ? payload.agentNote : null;
-  const lastCompleted = payload.lastCompletedActivity?.tool === "error-checker" ? payload.lastCompletedActivity : null;
+  const heroBadgeText =
+    actForEc && ts.state !== "running"
+      ? "Running Live"
+      : isPreviousEcRun
+        ? "Previous Run · Reference Only"
+        : ts.badgeText;
 
   const useLiveActivityHero = Boolean(actForEc && actForEc.title && actForEc.title.trim() !== "");
-  const heroHeadline = useLiveActivityHero ? actForEc!.title! : ts.headline;
-  const heroSubtext = useLiveActivityHero ? "" : ts.subtext;
+  const heroHeadline = useLiveActivityHero
+    ? actForEc!.title!
+    : isPreviousEcRun
+      ? `Previous Error Checker Run (Round ${hs?.latestRound ?? s.status.round ?? 0})`
+      : ts.headline;
+  const heroSubtext = useLiveActivityHero
+    ? ""
+    : isPreviousEcRun
+      ? "These results are from an earlier session on disk — this fresh run has not executed Error Checker yet."
+      : ts.subtext;
   const livePercent =
     typeof actForEc?.percent === "number" && Number.isFinite(actForEc.percent)
       ? actForEc.percent
@@ -254,7 +287,7 @@ export function renderErrorCheckerWorkspace(
         ? ts.percentDisplay
         : null;
   const scanFinishedComplete = Boolean(
-    !suppressCompleteBar && !isRunningState && (ts.isDone || ts.scanComplete || openRealIssues.length > 0)
+    !suppressCompleteBar && !isRunningState && !isPreviousEcRun && (ts.isDone || ts.scanComplete || openRealIssues.length > 0)
   );
   const decisionChoices = ui.decisionSelections || {};
   const normalizedDecisions = decisionsNeeded.map((dec: any) => {
@@ -317,19 +350,30 @@ export function renderErrorCheckerWorkspace(
   const effectiveActionTitle =
     actForEc && ts.state !== "running"
       ? "Nothing needed from you right now — Gemini is running this check"
-      : !isRunningState && hasUnansweredDecisions
-        ? `Pick your choices on ${unansweredDecisionCount} remaining decision${unansweredDecisionCount === 1 ? "" : "s"} below first`
-        : !isRunningState && allDecisionsChosen
-          ? `All ${normalizedDecisions.length} decision${normalizedDecisions.length === 1 ? "" : "s"} selected — click "${unifiedFixLabel}"`
-          : ts.userActionTitle || "";
+      : isPreviousEcRun
+        ? wf.confirmed
+          ? 'Ready for a fresh check — click "Start Fresh Error Checker →" above'
+          : "Finish Setup (Project & Tools) to start a fresh Error Checker run"
+        : !isRunningState && hasUnansweredDecisions
+          ? `Pick your choices on ${unansweredDecisionCount} remaining decision${unansweredDecisionCount === 1 ? "" : "s"} below first`
+          : !isRunningState && allDecisionsChosen
+            ? `All ${normalizedDecisions.length} decision${normalizedDecisions.length === 1 ? "" : "s"} selected — click "${unifiedFixLabel}"`
+            : ts.userActionTitle || "";
   const effectiveActionText =
     actForEc && ts.state !== "running"
       ? "Live progress is streaming above. Updated findings, fix plans, and verification results will appear here automatically."
-      : !isRunningState && hasUnansweredDecisions
-        ? `Gemini locks test & spec files so fixes can't weaken your tests without approval. Pick an option on each card below — or click "Use Recommended for All" — to unlock "${unifiedFixLabel}".`
-        : !isRunningState && allDecisionsChosen
-          ? `Your ${normalizedDecisions.length} decision${normalizedDecisions.length === 1 ? "" : "s"}${openRealIssues.length > 0 ? ` and all ${openRealIssues.length} bug fix${openRealIssues.length === 1 ? "" : "es"}` : ""} will be sent together in one prompt so Gemini applies everything cleanly.`
-          : ts.userActionText || "";
+      : isPreviousEcRun
+        ? "Previous findings and fixes below are kept read-only for reference until a new Error Checker run starts for this session."
+        : !isRunningState && hasUnansweredDecisions
+          ? `Gemini locks test & spec files so fixes can't weaken your tests without approval. Pick an option on each card below — or click "Use Recommended for All" — to unlock "${unifiedFixLabel}".`
+          : !isRunningState && allDecisionsChosen
+            ? `Your ${normalizedDecisions.length} decision${normalizedDecisions.length === 1 ? "" : "s"}${openRealIssues.length > 0 ? ` and all ${openRealIssues.length} bug fix${openRealIssues.length === 1 ? "" : "es"}` : ""} will be sent together in one prompt so Gemini applies everything cleanly.`
+            : ts.userActionText || "";
+  const startFreshEcBtn = guardedBtn("btn-ec-start-qa", guard, "Start Fresh Error Checker →", {
+    busyText: "Starting…",
+    sentText: "Started",
+    sendsPrompt: true,
+  });
   const fixAllBtn = guardedBtn("ec-fix-all", guard, unifiedFixLabel, {
     busyText: hasDecisions ? "Sending Decisions & Fixes…" : "Starting Fixes…",
     sentText: hasDecisions ? "Sent to Gemini" : "Sent Fix Request",
@@ -346,36 +390,50 @@ export function renderErrorCheckerWorkspace(
     ? ""
     : isRunningState
       ? ""
-      : hasUnansweredDecisions
-        ? `<button type="button" class="mf-btn mf-btn-warning-gate" id="btn-ec-jump-decisions" data-ec-jump-decisions="true">Choose ${unansweredDecisionCount} Decision${unansweredDecisionCount === 1 ? "" : "s"} Below First ↓</button>`
-        : openRealIssues.length > 0 || allDecisionsChosen
-          ? `<button type="button" class="mf-btn mf-btn-primary mf-btn-ready-cta ${fixAllBtn.extraCls}" id="btn-ec-fix-all" ${fixAllBtn.attrs}>${fixAllBtn.html}</button>`
-          : `<button type="button" class="mf-btn ${ts.isDone ? "mf-btn-frosted" : "mf-btn-primary"} ${continueBtn.extraCls}" id="btn-ec-ask-continue" ${continueBtn.attrs}>${continueBtn.html}</button>`;
+      : isPreviousEcRun
+        ? wf.confirmed
+          ? `<button type="button" class="mf-btn mf-btn-primary ${startFreshEcBtn.extraCls}" id="btn-ec-start-qa" ${startFreshEcBtn.attrs}>${startFreshEcBtn.html}</button>`
+          : `<button type="button" class="mf-btn mf-btn-primary" data-nav-screen="setup-project">Return to Setup →</button>`
+        : hasUnansweredDecisions
+          ? `<button type="button" class="mf-btn mf-btn-warning-gate" id="btn-ec-jump-decisions" data-ec-jump-decisions="true">Choose ${unansweredDecisionCount} Decision${unansweredDecisionCount === 1 ? "" : "s"} Below First ↓</button>`
+          : openRealIssues.length > 0 || allDecisionsChosen
+            ? `<button type="button" class="mf-btn mf-btn-primary mf-btn-ready-cta ${fixAllBtn.extraCls}" id="btn-ec-fix-all" ${fixAllBtn.attrs}>${fixAllBtn.html}</button>`
+            : `<button type="button" class="mf-btn ${ts.isDone ? "mf-btn-frosted" : "mf-btn-primary"} ${continueBtn.extraCls}" id="btn-ec-ask-continue" ${continueBtn.attrs}>${continueBtn.html}</button>`;
 
+  const round0StillRunning = isRunningState && (hs?.latestRound ?? s.status.round ?? 0) === 0;
   const plansReady =
-    ts.state === "completed_clean" ||
-    fixedClusters.length > 0 ||
-    (openRealIssues.length > 0 && openRealIssues.every((b: any) => (b.planSteps?.length || 0) > 0 || Boolean(b.rootCause)));
+    !round0StillRunning &&
+    (ts.state === "completed_clean" ||
+      fixedClusters.length > 0 ||
+      (openRealIssues.length > 0 && openRealIssues.every((b: any) => (b.planSteps?.length || 0) > 0 || Boolean(b.rootCause))));
   const patchStageDone =
-    ts.state === "completed_clean" ||
-    (openRealIssues.length === 0 && fixedClusters.length > 0 && !isRunningState);
-  const ecPhases = [
-    { label: "1. Run Checks", state: "done" },
-    { label: "2. Plan Fixes", state: plansReady ? "done" : "active" },
-    {
-      label: "3. Patch & Live-Verify",
-      state: patchStageDone ? "done" : plansReady ? "active" : "pending",
-    },
-    {
-      label: "4. Blind Sign-Off",
-      state:
-        ts.state === "completed_clean"
-          ? "done"
-          : patchStageDone
-            ? "active"
-            : "pending",
-    },
-  ];
+    !round0StillRunning &&
+    (ts.state === "completed_clean" ||
+      (openRealIssues.length === 0 && decisionsNeeded.length === 0 && fixedClusters.length > 0 && !isRunningState));
+  const ecPhases = isPreviousEcRun
+    ? [
+        { label: "1. Run Checks", state: "pending" },
+        { label: "2. Plan Fixes", state: "pending" },
+        { label: "3. Patch & Live-Verify", state: "pending" },
+        { label: "4. Blind Sign-Off", state: "pending" },
+      ]
+    : [
+        { label: "1. Run Checks", state: round0StillRunning ? "active" : "done" },
+        { label: "2. Plan Fixes", state: round0StillRunning ? "pending" : plansReady ? "done" : "active" },
+        {
+          label: "3. Patch & Live-Verify",
+          state: round0StillRunning ? "pending" : patchStageDone ? "done" : plansReady ? "active" : "pending",
+        },
+        {
+          label: "4. Blind Sign-Off",
+          state:
+            ts.state === "completed_clean"
+              ? "done"
+              : patchStageDone
+                ? "active"
+                : "pending",
+        },
+      ];
 
   const rawGeminiSummary = (() => {
     const isLaunchMsg = (s: unknown) =>
@@ -1055,6 +1113,8 @@ export function renderErrorCheckerWorkspace(
 
   const showSecHandoff =
     !isRunningState &&
+    !isPreviousEcRun &&
+    wf.confirmed &&
     payload.project.platform === "web" &&
     Array.isArray(wf.order) &&
     wf.order.includes("security-audit");
@@ -1077,7 +1137,7 @@ export function renderErrorCheckerWorkspace(
       <div class="mf-handoff-banner">
         <div>
           <strong style="font-size:13.5px;color:var(--mf-success);">${
-            ts.state === "completed_clean" || openRealIssues.length === 0
+            ts.state === "completed_clean"
               ? "QA Sign-Off Complete · Ready for 4. Security Audit"
               : "Next Pipeline Stage · 4. Security Audit"
           }</strong>

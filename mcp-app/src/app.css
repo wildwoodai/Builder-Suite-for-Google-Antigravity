@@ -2996,6 +2996,19 @@ button, input, select, textarea {
   line-height: 1.45;
 }
 
+.mf-stale-run-banner {
+  background: var(--mf-warning-soft);
+  border: 1px solid rgba(217, 119, 6, 0.35);
+  border-left: 3.5px solid var(--mf-warning);
+  border-radius: var(--mf-r-control);
+  padding: 12px 16px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
 @media (max-width: 600px) {
   .mf-resume-actions {
     grid-template-columns: minmax(0, 1fr);

@@ -2392,7 +2392,7 @@ function isShowingDedicatedLaunchCard(): boolean {
 
 function renderJourneyStrip(): string {
   const p = uiState.payload;
-  if (!p) return "";
+  if (!p || uiState.activeResumePrompt) return "";
   const wf = p.workflow;
   const isWeb = p.project.platform === "web";
 
@@ -2503,6 +2503,15 @@ function renderActionFeedbackBanner(): string {
   reconcileFeedbackBannerWithPayload(uiState.payload);
   const fb = uiState.feedbackBanner;
   if (!fb) return "";
+  // Avoid stacking two pulsing progress bars when the richer live activity strip (or Error Checker live hero) is already active
+  const liveAct = uiState.payload?.activity;
+  if (
+    fb.working &&
+    liveAct?.active &&
+    (!liveAct.tool || liveAct.tool === "suite" || liveAct.tool === fb.tool || liveAct.tool === uiState.screen)
+  ) {
+    return "";
+  }
   const isCompleteBar = !fb.working && fb.completedPercent === 100;
   const barCls = isCompleteBar
     ? "mf-action-feedback-bar--complete"
@@ -2522,10 +2531,9 @@ function renderActionFeedbackBanner(): string {
         : fb.tone === "error"
           ? "mf-pill-danger"
           : "mf-pill-success";
-  const liveAct = uiState.payload?.activity;
   const livePct =
     fb.working && liveAct?.active && typeof liveAct.percent === "number" && Number.isFinite(liveAct.percent)
-      ? Math.max(4, Math.min(100, Math.round(liveAct.percent)))
+      ? Math.max(4, Math.min(100, Math.round(liveAct.percent!)))
       : null;
   return `
     <div class="mf-action-feedback-bar ${barCls}" role="status" aria-live="polite"${fb.working ? ' aria-busy="true"' : ""}>
@@ -2558,7 +2566,7 @@ function renderActionFeedbackBanner(): string {
 }
 
 function renderActivityStrip(): string {
-  if (isShowingDedicatedLaunchCard()) return "";
+  if (uiState.activeResumePrompt || isShowingDedicatedLaunchCard()) return "";
   const act = uiState.payload?.activity;
   if (!act || !act.active) return "";
   // Avoid duplicating status when Error Checker's own hero is already showing the live running state
