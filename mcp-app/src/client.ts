@@ -795,10 +795,94 @@ function parseSecExtraUrls(raw: string): string[] {
     .slice(0, 5);
 }
 
+let lastRenderedPageKey = "";
+let pendingScrollToTop = false;
+let scrollTopRaf1: number | null = null;
+let scrollTopRaf2: number | null = null;
+
+function getActivePageKey(): string {
+  const s = uiState.screen;
+  if (s === "feature-builder") {
+    if (uiState.fb.view === "refine") {
+      const ref = uiState.payload?.featureBuilder?.refinement;
+      const refStatus = ref?.status || "idle";
+      const histLen = Array.isArray(ref?.history) ? ref.history.length : 0;
+      const pendingKey = ref?.pendingQuestion?.id || (ref?.awaitingAgent ? "awaiting" : "none");
+      return `fb:refine:${refStatus}:${histLen}:${pendingKey}`;
+    }
+    return `fb:${uiState.fb.view}`;
+  }
+  if (s === "optimizer") {
+    if (uiState.opt.view === "benchmark-setup") {
+      const benchStatus = uiState.payload?.optimizer?.customBenchmark?.status || "idle";
+      return `opt:benchmark-setup:${benchStatus}:${uiState.opt.benchEditMode ? "edit" : "view"}`;
+    }
+    return `opt:${uiState.opt.view}`;
+  }
+  if (s === "error-checker") return `ec:${uiState.ec.view}`;
+  if (s === "security-audit") return `sec:${uiState.sec.view}`;
+  return s;
+}
+
+function cancelScheduledScrollToTop(): void {
+  if (scrollTopRaf1 !== null) {
+    window.cancelAnimationFrame(scrollTopRaf1);
+    scrollTopRaf1 = null;
+  }
+  if (scrollTopRaf2 !== null) {
+    window.cancelAnimationFrame(scrollTopRaf2);
+    scrollTopRaf2 = null;
+  }
+}
+
+function scrollViewportToTop(): void {
+  window.scrollTo({ top: 0, left: 0, behavior: "auto" });
+  if (document.documentElement) {
+    document.documentElement.scrollTop = 0;
+    document.documentElement.scrollLeft = 0;
+  }
+  if (document.body) {
+    document.body.scrollTop = 0;
+    document.body.scrollLeft = 0;
+  }
+  const scrollingEl = document.scrollingElement;
+  if (scrollingEl) {
+    scrollingEl.scrollTop = 0;
+    scrollingEl.scrollLeft = 0;
+  }
+  document
+    .querySelectorAll<HTMLElement>(".mf-stage, .mf-shell, .mf-workspace-col, .mf-content-moat, .mf-content-pane")
+    .forEach((el) => {
+      if (el.scrollTop > 0) el.scrollTop = 0;
+    });
+  // Also bring the top-of-document sentinel into view so an auto-resized MCP App iframe
+  // inside a scrollable host Side Pane container resets the outer pane scroll to the top too.
+  try {
+    const topAnchor = document.getElementById("bs-scroll-top-anchor") || document.getElementById("app");
+    topAnchor?.scrollIntoView({ behavior: "auto", block: "start", inline: "nearest" });
+  } catch {
+    // ignore in restricted environments
+  }
+}
+
+function scheduleScrollViewportToTop(): void {
+  cancelScheduledScrollToTop();
+  scrollViewportToTop();
+  scrollTopRaf1 = window.requestAnimationFrame(() => {
+    scrollTopRaf1 = null;
+    scrollViewportToTop();
+    scrollTopRaf2 = window.requestAnimationFrame(() => {
+      scrollTopRaf2 = null;
+      scrollViewportToTop();
+    });
+  });
+}
+
 function navigateToScreen(nextScreen: TopScreen): void {
   const prevScreen = uiState.screen;
   uiState.screen = nextScreen;
   if (nextScreen !== prevScreen) {
+    pendingScrollToTop = true;
     if (nextScreen !== "feature-builder") uiState.fb.drawerReqId = null;
     if (nextScreen !== "error-checker") uiState.ec.drawerCauseId = null;
     if (nextScreen !== "security-audit") uiState.sec.drawerFingerprint = null;
@@ -2412,6 +2496,11 @@ function render(): void {
   }
 
   const p = uiState.payload;
+  const nextPageKey = getActivePageKey();
+  const pageChanged = Boolean(lastRenderedPageKey && nextPageKey !== lastRenderedPageKey);
+  const shouldScrollTop = pageChanged || pendingScrollToTop;
+  lastRenderedPageKey = nextPageKey;
+  pendingScrollToTop = false;
   const isWeb = p.project.platform === "web";
   const guard = getActionGuardState();
   const topRefreshBtn = guardedBtn("refresh-top", guard, `${ICONS.refresh} Refresh`, { busyText: "Refreshing…" });
@@ -2434,6 +2523,7 @@ function render(): void {
 
   root.innerHTML = `
     <div class="mf-stage mf-stage--app" data-chrome="${uiState.chrome}">
+      <div id="bs-scroll-top-anchor" class="mf-scroll-top-anchor" aria-hidden="true"></div>
       <div class="mf-ambient-stage" aria-hidden="true">
         <div class="mf-ambient-orb mf-orb-1" aria-hidden="true"></div>
         <div class="mf-ambient-orb mf-orb-2" aria-hidden="true"></div>
@@ -2568,7 +2658,10 @@ function render(): void {
     strip.scrollLeft = Math.max(0, targetLeft);
   });
 
-  if (prevScrollY > 0 || prevScrollX > 0) {
+  if (shouldScrollTop) {
+    scheduleScrollViewportToTop();
+  } else if (prevScrollY > 0 || prevScrollX > 0) {
+    cancelScheduledScrollToTop();
     window.scrollTo(prevScrollX, prevScrollY);
   }
 
@@ -2601,6 +2694,7 @@ async function handleConfirmProject(): Promise<void> {
           platform: uiState.setup.platform,
         });
         if (res) syncDraftsFromPayload(res, true, true);
+        pendingScrollToTop = true;
         setFeedbackBanner(
           "success",
           "Step 1 Complete ✓",
@@ -2701,6 +2795,7 @@ async function handleConfirmWorkflow(): Promise<void> {
           }
         }
         if (res) syncDraftsFromPayload(res, true, true);
+        pendingScrollToTop = true;
 
         const p = uiState.payload!.project;
         const wf = uiState.payload!.workflow;

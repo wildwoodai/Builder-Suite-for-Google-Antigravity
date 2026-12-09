@@ -125,6 +125,15 @@ button, input, select, textarea {
   overflow-x: clip;
 }
 
+.mf-scroll-top-anchor {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 1px;
+  height: 1px;
+  pointer-events: none;
+}
+
 .mf-ambient-stage {
   position: fixed;
   inset: 0;
