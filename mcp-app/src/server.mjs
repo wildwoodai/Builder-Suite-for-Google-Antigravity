@@ -3021,11 +3021,86 @@ async function main() {
   );
 
   server.registerTool(
+    "sec_verify_remediation",
+    {
+      title: "Security Audit: Run Mechanical Zero-Breakage Remediation Verification",
+      description:
+        "Mechanically verifies that defensive security hardening fixes did NOT break builds, tests, APIs, assets, or live web UIs (checking 0 CSP violations, 0 console/page errors, 0 broken images, 0 unexpected 4xx/5xx responses, and 0 new security findings). Writes a tamper-evident SHA-256 remediation receipt bound to the current repo state — required before the agent can mark findings 'fixed' via sec_update_finding.",
+      inputSchema: {
+        projectPath: z.string().optional().describe("Optional local Web App project folder path or scope."),
+        buildCmd: z.string().optional().describe("Build or typecheck command (executed with shell=False; no shell operators)."),
+        testCmd: z.string().optional().describe("Automated test suite command (executed with shell=False; no shell operators)."),
+        smokeCmd: z.string().optional().describe("Optional functional/auth/API smoke command (executed with shell=False)."),
+        url: z
+          .string()
+          .optional()
+          .describe("Live or local dev/preview URL for zero-orphan headless browser CSP/console/network/UI smoke check."),
+        routes: z
+          .array(z.string())
+          .max(8)
+          .optional()
+          .describe("Up to 8 same-origin routes to sweep in the live browser smoke check (default: ['/'])."),
+        allowLocalDev: z
+          .boolean()
+          .optional()
+          .describe("Allow http://localhost / http://127.0.0.1 target URLs for local dev/preview verification."),
+        allowStatuses: z
+          .array(z.string())
+          .max(16)
+          .optional()
+          .describe("Optional intentionally expected HTTP status codes or path:status pairs (e.g. '/api/admin:401')."),
+        skipSecurityRescan: z
+          .boolean()
+          .optional()
+          .describe("Optional flag to skip automatic audit_website.py zero-new-findings rescan (default false)."),
+        timeoutSec: z.number().int().min(15).max(600).optional().describe("Per-command timeout in seconds (default 180)."),
+      },
+      _meta: { ui: { visibility: ["model", "app"] } },
+    },
+    async (args = {}, extra) => {
+      try {
+        const attachedRoots = await listAttachedRoots(server);
+        const projectScope = resolveEffectiveScope(extra, args?.projectPath || "", attachedRoots);
+        const verified = manager.secVerifyRemediation(args, projectScope);
+        const payload = boundPayloadForTrajectory(
+          manager.buildUnifiedPayload({
+            attachedRoots,
+            projectScope,
+            focusScreen: "security-audit",
+            focusSubview: "findings",
+          })
+        );
+        const stages = verified.receipt?.stages || {};
+        const summary = Object.entries(stages)
+          .map(([k, v]) => `${k}: ${v?.passed ? "PASS" : "FAIL"}`)
+          .join(" · ");
+        return {
+          isError: !verified.passed,
+          content: [
+            {
+              type: "text",
+              text: verified.passed
+                ? `Zero-breakage remediation verification PASSED (${summary}). SHA-256 receipt saved — you may now mark fixed findings via sec_update_finding(status="fixed").`
+                : `Zero-breakage remediation verification FAILED (${summary}). Fix the regression and re-run sec_verify_remediation before marking any finding fixed.`,
+            },
+          ],
+          structuredContent: {
+            ...payload,
+            verificationReceipt: verified.receipt,
+          },
+        };
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+
+  server.registerTool(
     "sec_update_finding",
     {
       title: "Security Audit: Update Finding Verification Status",
       description:
-        "Marks a Security Audit finding as open, confirmed, false-positive, or fixed (with optional note), preserving original automated details while recomputing live posture score and grade.",
+        "Marks a Security Audit finding as open, confirmed, false-positive, or fixed (with optional note), preserving original automated details while recomputing live posture score and grade. Marking a finding 'fixed' mechanically requires a fresh passing SHA-256 receipt from sec_verify_remediation on the current repo state.",
       inputSchema: {
         projectPath: z.string().optional().describe("Optional local project folder path or scope."),
         fingerprint: z.string().min(4).max(64).describe("16-character finding fingerprint."),
@@ -3038,7 +3113,7 @@ async function main() {
       try {
         const attachedRoots = await listAttachedRoots(server);
         const projectScope = resolveEffectiveScope(extra, args?.projectPath || "", attachedRoots);
-        const updated = manager.secUpdateFinding(args, projectScope);
+        const updated = manager.secUpdateFinding({ ...args, fromUi: false }, projectScope);
         const payload = boundPayloadForTrajectory(
           manager.buildUnifiedPayload({
             attachedRoots,
@@ -3052,6 +3127,48 @@ async function main() {
             {
               type: "text",
               text: `Updated Security Audit finding ${updated.fingerprint} -> "${updated.status}" (Score: ${updated.state.report?.overall_score ?? "n/a"}/100 · Grade ${updated.state.report?.overall_grade || "n/a"}).`,
+            },
+          ],
+          structuredContent: payload,
+        };
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+
+  server.registerTool(
+    "sec_ui_update_finding",
+    {
+      title: "Security Audit (UI): Update Finding Status",
+      description:
+        "UI-only finding status toggle invoked directly by explicit user clicks in the Builder Suite Side Pane.",
+      inputSchema: {
+        projectPath: z.string().optional().describe("Optional local project folder path or scope."),
+        fingerprint: z.string().min(4).max(64).describe("16-character finding fingerprint."),
+        status: z.enum(["open", "confirmed", "false-positive", "fixed"]),
+        note: z.string().optional().describe("Optional user note."),
+      },
+      _meta: { ui: { visibility: ["app"] } },
+    },
+    async (args, extra) => {
+      try {
+        const attachedRoots = await listAttachedRoots(server);
+        const projectScope = resolveEffectiveScope(extra, args?.projectPath || "", attachedRoots);
+        const updated = manager.secUpdateFinding({ ...args, fromUi: true }, projectScope);
+        const payload = boundPayloadForTrajectory(
+          manager.buildUnifiedPayload({
+            attachedRoots,
+            projectScope,
+            focusScreen: "security-audit",
+            focusSubview: "findings",
+          })
+        );
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Updated Security Audit finding ${updated.fingerprint} -> "${updated.status}".`,
             },
           ],
           structuredContent: payload,

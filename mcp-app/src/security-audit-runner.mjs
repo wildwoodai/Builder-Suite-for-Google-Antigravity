@@ -18,7 +18,7 @@ import os from "node:os";
 import net from "node:net";
 import path from "node:path";
 import crypto from "node:crypto";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 
 export const SEVERITY_ORDER = ["CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"];
 
@@ -1143,5 +1143,193 @@ export function runWebsiteSecurityAudit({
     const stderrText = err && typeof err === "object" && err.stderr ? String(err.stderr) : "";
     const detail = redactSecurityEvidence(stderrText || (err instanceof Error ? err.message : String(err)), 500);
     throw new Error(`Security audit execution failed: ${detail}`);
+  }
+}
+
+export function resolveVerifyRemediationScript(pluginRoot = "") {
+  const candidates = [];
+  if (pluginRoot) {
+    candidates.push(path.join(pluginRoot, "engines", "security-audit", "verify_remediation.py"));
+  }
+  candidates.push(
+    path.join(os.homedir(), ".gemini", "config", "skills", "security-audit", "scripts", "verify_remediation.py")
+  );
+  for (const cand of candidates) {
+    try {
+      if (cand && fs.existsSync(cand) && fs.statSync(cand).isFile()) {
+        return fs.realpathSync(cand);
+      }
+    } catch {
+      // keep searching
+    }
+  }
+  return "";
+}
+
+/**
+ * Execute mechanical zero-breakage remediation verification (build/test/smoke commands with shell=False,
+ * optional live zero-orphan headless browser CSP/console/network/asset smoke check, and security rescan),
+ * writing a tamper-evident SHA-256 receipt strictly inside `outDir`.
+ */
+export function runSecurityRemediationVerification({
+  pluginRoot,
+  repoPath,
+  outDir,
+  buildCmd = "",
+  testCmd = "",
+  smokeCmd = "",
+  url = "",
+  routes = [],
+  allowLocalDev = false,
+  allowStatuses = [],
+  baselinePath = "",
+  skipSecurityRescan = false,
+  timeoutSec = 180,
+} = {}) {
+  const scriptPath = resolveVerifyRemediationScript(pluginRoot);
+  if (!scriptPath) {
+    throw new Error(
+      "Security Audit remediation verifier (verify_remediation.py) was not found in pluginRoot/engines/security-audit."
+    );
+  }
+  if (!repoPath || !String(repoPath).trim()) {
+    throw new Error("A local Web App repository folder is required for remediation verification.");
+  }
+  const resolvedRepo = canonicalPathLocal(String(repoPath).trim());
+  if (!resolvedRepo || !fs.existsSync(resolvedRepo) || !fs.statSync(resolvedRepo).isDirectory()) {
+    throw new Error(`Repository folder does not exist or is not a directory: ${repoPath}`);
+  }
+  if (!outDir || typeof outDir !== "string" || outDir.includes("\0")) {
+    throw new Error("A valid outDir is required for remediation verification receipts.");
+  }
+  fs.mkdirSync(path.resolve(outDir), { recursive: true });
+  const resolvedOutDir = canonicalPathLocal(outDir);
+  const receiptPath = path.join(resolvedOutDir, "remediation-receipt.json");
+  if (!isInsideDir(receiptPath, resolvedOutDir)) {
+    throw new Error("Forbidden: receiptPath escapes project security-audit directory.");
+  }
+
+  let validatedUrl = "";
+  if (url && String(url).trim()) {
+    validatedUrl = validateAuditUrl(String(url).trim(), { allowLocalDev: Boolean(allowLocalDev) });
+  }
+
+  let resolvedBaseline = "";
+  if (baselinePath && String(baselinePath).trim()) {
+    const canonBase = canonicalPathLocal(String(baselinePath).trim());
+    if (canonBase && isInsideDir(canonBase, resolvedOutDir) && fs.existsSync(canonBase) && fs.statSync(canonBase).isFile()) {
+      resolvedBaseline = canonBase;
+    }
+  }
+
+  const py = resolvePythonCommand();
+  const argv = [...py.prefix, scriptPath, "--repo", resolvedRepo, "--receipt", receiptPath];
+  if (buildCmd && String(buildCmd).trim()) argv.push("--build-cmd", String(buildCmd).trim());
+  if (testCmd && String(testCmd).trim()) argv.push("--test-cmd", String(testCmd).trim());
+  if (smokeCmd && String(smokeCmd).trim()) argv.push("--smoke-cmd", String(smokeCmd).trim());
+  if (validatedUrl) {
+    argv.push("--url", validatedUrl);
+    const cleanRoutes = Array.isArray(routes)
+      ? routes.map((r) => String(r || "").trim()).filter(Boolean).slice(0, 8)
+      : [];
+    if (cleanRoutes.length > 0) argv.push("--routes", cleanRoutes.join(","));
+    if (allowLocalDev) argv.push("--allow-local-dev");
+    const cleanStatuses = Array.isArray(allowStatuses)
+      ? allowStatuses.map((s) => String(s || "").trim()).filter(Boolean).slice(0, 16)
+      : [];
+    if (cleanStatuses.length > 0) argv.push("--allow-statuses", cleanStatuses.join(","));
+  }
+  if (resolvedBaseline) argv.push("--baseline", resolvedBaseline);
+  if (skipSecurityRescan) argv.push("--skip-security-rescan");
+  const clampedTimeout = Number.isFinite(Number(timeoutSec))
+    ? Math.max(15, Math.min(600, Math.round(Number(timeoutSec))))
+    : 180;
+  argv.push("--timeout", String(clampedTimeout));
+
+  const res = spawnSync(py.bin, argv, {
+    encoding: "utf8",
+    shell: false,
+    timeout: (clampedTimeout + 60) * 1000,
+    maxBuffer: RUNNER_MAX_BUFFER,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+
+  if (res.error) {
+    throw new Error(`Remediation verifier failed to spawn: ${res.error.message}`);
+  }
+  const rawOut = String(res.stdout || "").trim();
+  const rawErr = String(res.stderr || "").trim();
+  let parsed = null;
+  try {
+    parsed = rawOut ? JSON.parse(rawOut) : rawErr ? JSON.parse(rawErr) : null;
+  } catch {
+    parsed = null;
+  }
+  if (!parsed || typeof parsed !== "object") {
+    throw new Error(
+      `Remediation verification failed (exit ${res.status}): ${redactSecurityEvidence(rawErr || rawOut || "unknown error", 500)}`
+    );
+  }
+  if (parsed.code === "NO_VERIFICATION_STAGE_SPECIFIED") {
+    throw new Error(parsed.error || "At least one verification stage (buildCmd, testCmd, smokeCmd, or url) is required.");
+  }
+  return {
+    passed: res.status === 0 && Boolean(parsed.overall_pass),
+    receiptPath,
+    receipt: parsed,
+  };
+}
+
+/**
+ * Validate an existing SHA-256 remediation verification receipt against the current repo state.
+ */
+export function checkSecurityRemediationReceipt({
+  pluginRoot,
+  repoPath,
+  receiptPath,
+  requireBrowser = false,
+} = {}) {
+  const scriptPath = resolveVerifyRemediationScript(pluginRoot);
+  if (!scriptPath) {
+    return {
+      valid: false,
+      code: "VERIFIER_UNAVAILABLE",
+      reason: "verify_remediation.py was not found.",
+    };
+  }
+  if (!receiptPath || !fs.existsSync(receiptPath)) {
+    return {
+      valid: false,
+      code: "REMEDIATION_VERIFICATION_REQUIRED",
+      reason:
+        "No zero-breakage verification receipt exists yet. Run sec_verify_remediation (with buildCmd/testCmd and/or live url browser check) before marking findings fixed.",
+    };
+  }
+  const py = resolvePythonCommand();
+  const argv = [...py.prefix, scriptPath, "--repo", repoPath, "--receipt", receiptPath, "--check-receipt"];
+  if (requireBrowser) argv.push("--require-browser");
+  const res = spawnSync(py.bin, argv, {
+    encoding: "utf8",
+    shell: false,
+    timeout: 30_000,
+    maxBuffer: RUNNER_MAX_BUFFER,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  try {
+    const parsed = JSON.parse(String(res.stdout || "{}"));
+    return {
+      valid: res.status === 0 && Boolean(parsed.valid),
+      code: String(parsed.code || (res.status === 0 ? "OK" : "REMEDIATION_VERIFICATION_FAILED")),
+      reason: String(parsed.reason || ""),
+      executedStages: Array.isArray(parsed.executed_stages) ? parsed.executed_stages : [],
+      failedStages: Array.isArray(parsed.failed_stages) ? parsed.failed_stages : [],
+      receipt: parsed.receipt || null,
+    };
+  } catch {
+    return {
+      valid: false,
+      code: "REMEDIATION_RECEIPT_CHECK_ERROR",
+      reason: redactSecurityEvidence(String(res.stderr || res.stdout || "Receipt check error"), 400),
+    };
   }
 }

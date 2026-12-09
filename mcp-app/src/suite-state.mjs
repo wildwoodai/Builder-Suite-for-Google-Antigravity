@@ -38,9 +38,11 @@ import { exportOptimizerReportPdf } from "./pdf-exporter.mjs";
 import {
   DOMAIN_LABELS as SEC_DOMAIN_LABELS,
   SEVERITY_ORDER as SEC_SEVERITY_ORDER,
+  checkSecurityRemediationReceipt,
   computeFindingFingerprint,
   recomputeSecurityAuditScores,
   redactSecurityEvidence,
+  runSecurityRemediationVerification,
   runWebsiteSecurityAudit,
   sortSecurityFindings,
   validateAuditUrl,
@@ -7905,6 +7907,13 @@ export class BuilderSuiteManager {
     const hasBaseline = Boolean(baselineData && typeof baselineData === "object" && Array.isArray(baselineData.findings));
     const baselineTimestamp = hasBaseline ? baselineData.timestamp_utc || null : null;
     const reportPath = isFile(reportMdPath) ? reportMdPath : null;
+    const localRepoDir =
+      projState.localPath && isDir(projState.localPath)
+        ? projState.localPath
+        : isDir(effScope)
+          ? effScope
+          : "";
+    const remediationVerification = this._secReadRemediationVerification(dir, localRepoDir);
 
     const hasRawReport = Boolean(rawReport && typeof rawReport === "object");
     const hasAgentic = notes.agenticFindings.length > 0;
@@ -7917,6 +7926,7 @@ export class BuilderSuiteManager {
         baselineTimestamp,
         reportPath,
         report: null,
+        remediationVerification,
       };
     }
 
@@ -8030,6 +8040,102 @@ export class BuilderSuiteManager {
       baselineTimestamp,
       reportPath,
       report,
+      remediationVerification,
+    };
+  }
+
+  _secReadRemediationVerification(secDir, localRepoDir = "") {
+    const receiptPath = path.join(secDir, "remediation-receipt.json");
+    if (!isFile(receiptPath)) {
+      return {
+        hasReceipt: false,
+        valid: false,
+        code: "REMEDIATION_VERIFICATION_REQUIRED",
+        reason: "Not verified yet — run sec_verify_remediation after security fixes to prove zero breakage.",
+        verifiedAt: null,
+        overallPass: false,
+        executedStages: [],
+        failedStages: [],
+        browserTotals: null,
+      };
+    }
+    const raw = readJson(receiptPath, null);
+    const check = localRepoDir
+      ? checkSecurityRemediationReceipt({
+          pluginRoot: this.pluginRoot,
+          repoPath: localRepoDir,
+          receiptPath,
+        })
+      : {
+          valid: Boolean(raw?.overall_pass),
+          code: raw?.overall_pass ? "OK" : "REMEDIATION_VERIFICATION_FAILED",
+          reason: raw?.overall_pass ? "Verified clean." : "Last verification run failed.",
+          executedStages: Object.keys(raw?.stages || {}).filter((k) => raw?.stages?.[k]?.executed),
+          failedStages: Object.keys(raw?.stages || {}).filter((k) => raw?.stages?.[k] && !raw?.stages?.[k]?.passed),
+          receipt: raw,
+        };
+    const rcpt = check.receipt || raw || {};
+    const stages = rcpt.stages && typeof rcpt.stages === "object" ? rcpt.stages : {};
+    const executedStages =
+      check.executedStages && check.executedStages.length > 0
+        ? check.executedStages
+        : Object.keys(stages).filter((k) => stages[k]?.executed);
+    const failedStages =
+      check.failedStages && check.failedStages.length > 0
+        ? check.failedStages
+        : Object.keys(stages).filter((k) => stages[k] && !stages[k]?.passed);
+    const bs = stages.browser_smoke && typeof stages.browser_smoke === "object" ? stages.browser_smoke : null;
+    const browserTotals = bs?.executed
+      ? {
+          routes_checked: Number(bs.routes_checked || 0),
+          ...(bs.totals && typeof bs.totals === "object" ? bs.totals : {}),
+        }
+      : null;
+    return {
+      hasReceipt: true,
+      valid: Boolean(check.valid),
+      code: String(check.code || ""),
+      reason: String(check.reason || ""),
+      verifiedAt: rcpt.verified_at_utc || null,
+      overallPass: Boolean(rcpt.overall_pass),
+      executedStages,
+      failedStages,
+      browserTotals,
+    };
+  }
+
+  secVerifyRemediation(opts = {}, projectScope = null) {
+    const { effScope, projState, dir } = this._secRequireWebProject(projectScope);
+    const localRepoDir =
+      projState.localPath && isDir(projState.localPath)
+        ? projState.localPath
+        : isDir(effScope)
+          ? effScope
+          : "";
+    if (!localRepoDir) {
+      throw new Error("A local Web App repository folder is required to run sec_verify_remediation.");
+    }
+    const baselinePath = path.join(dir, "baseline.json");
+    const result = runSecurityRemediationVerification({
+      pluginRoot: this.pluginRoot,
+      repoPath: localRepoDir,
+      outDir: dir,
+      buildCmd: opts.buildCmd || "",
+      testCmd: opts.testCmd || "",
+      smokeCmd: opts.smokeCmd || "",
+      url: opts.url || "",
+      routes: Array.isArray(opts.routes) ? opts.routes : [],
+      allowLocalDev: Boolean(opts.allowLocalDev),
+      allowStatuses: Array.isArray(opts.allowStatuses) ? opts.allowStatuses : [],
+      baselinePath: isFile(baselinePath) ? baselinePath : "",
+      skipSecurityRescan: Boolean(opts.skipSecurityRescan),
+      timeoutSec: opts.timeoutSec,
+    });
+    return {
+      passed: result.passed,
+      receiptPath: result.receiptPath,
+      receipt: result.receipt,
+      state: this.secReadState(effScope),
     };
   }
 
@@ -8271,8 +8377,8 @@ export class BuilderSuiteManager {
     };
   }
 
-  secUpdateFinding({ fingerprint, status, note } = {}, projectScope = null) {
-    const { effScope } = this._secRequireWebProject(projectScope);
+  secUpdateFinding({ fingerprint, status, note, fromUi = false } = {}, projectScope = null) {
+    const { effScope, projState, dir } = this._secRequireWebProject(projectScope);
 
     const fp = String(fingerprint || "").trim();
     if (!fp || !/^[A-Za-z0-9_-]{4,64}$/.test(fp)) {
@@ -8287,6 +8393,29 @@ export class BuilderSuiteManager {
     const exists = Boolean(currentState.report?.findings?.some((f) => f.fingerprint === fp));
     if (!exists) {
       throw new Error(`Security Audit finding with fingerprint "${fp}" was not found in this project's report.`);
+    }
+
+    // Mechanical zero-breakage gate: agents cannot mark findings "fixed" without a fresh passing SHA-256 remediation receipt!
+    if (cleanStatus === "fixed" && !fromUi) {
+      const localRepoDir =
+        projState.localPath && isDir(projState.localPath)
+          ? projState.localPath
+          : isDir(effScope)
+            ? effScope
+            : "";
+      if (localRepoDir) {
+        const receiptPath = path.join(dir, "remediation-receipt.json");
+        const check = checkSecurityRemediationReceipt({
+          pluginRoot: this.pluginRoot,
+          repoPath: localRepoDir,
+          receiptPath,
+        });
+        if (!check.valid) {
+          throw new Error(
+            `${check.code}: Cannot mark Security Audit finding "${fp}" as "fixed" — ${check.reason}`
+          );
+        }
+      }
     }
 
     const cleanNote = note !== undefined ? redactSecurityEvidence(note, 600) : undefined;

@@ -42341,7 +42341,7 @@ import os2 from "node:os";
 import net from "node:net";
 import path6 from "node:path";
 import crypto2 from "node:crypto";
-import { execFileSync as execFileSync4 } from "node:child_process";
+import { execFileSync as execFileSync4, spawnSync as spawnSync2 } from "node:child_process";
 var SEVERITY_ORDER = ["CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"];
 var SEVERITY_PENALTIES = {
   CRITICAL: 22,
@@ -43238,6 +43238,170 @@ function runWebsiteSecurityAudit({
     const stderrText = err && typeof err === "object" && err.stderr ? String(err.stderr) : "";
     const detail = redactSecurityEvidence(stderrText || (err instanceof Error ? err.message : String(err)), 500);
     throw new Error(`Security audit execution failed: ${detail}`);
+  }
+}
+function resolveVerifyRemediationScript(pluginRoot = "") {
+  const candidates = [];
+  if (pluginRoot) {
+    candidates.push(path6.join(pluginRoot, "engines", "security-audit", "verify_remediation.py"));
+  }
+  candidates.push(
+    path6.join(os2.homedir(), ".gemini", "config", "skills", "security-audit", "scripts", "verify_remediation.py")
+  );
+  for (const cand of candidates) {
+    try {
+      if (cand && fs6.existsSync(cand) && fs6.statSync(cand).isFile()) {
+        return fs6.realpathSync(cand);
+      }
+    } catch {
+    }
+  }
+  return "";
+}
+function runSecurityRemediationVerification({
+  pluginRoot,
+  repoPath,
+  outDir,
+  buildCmd = "",
+  testCmd = "",
+  smokeCmd = "",
+  url: url2 = "",
+  routes = [],
+  allowLocalDev = false,
+  allowStatuses = [],
+  baselinePath = "",
+  skipSecurityRescan = false,
+  timeoutSec = 180
+} = {}) {
+  const scriptPath = resolveVerifyRemediationScript(pluginRoot);
+  if (!scriptPath) {
+    throw new Error(
+      "Security Audit remediation verifier (verify_remediation.py) was not found in pluginRoot/engines/security-audit."
+    );
+  }
+  if (!repoPath || !String(repoPath).trim()) {
+    throw new Error("A local Web App repository folder is required for remediation verification.");
+  }
+  const resolvedRepo = canonicalPathLocal(String(repoPath).trim());
+  if (!resolvedRepo || !fs6.existsSync(resolvedRepo) || !fs6.statSync(resolvedRepo).isDirectory()) {
+    throw new Error(`Repository folder does not exist or is not a directory: ${repoPath}`);
+  }
+  if (!outDir || typeof outDir !== "string" || outDir.includes("\0")) {
+    throw new Error("A valid outDir is required for remediation verification receipts.");
+  }
+  fs6.mkdirSync(path6.resolve(outDir), { recursive: true });
+  const resolvedOutDir = canonicalPathLocal(outDir);
+  const receiptPath = path6.join(resolvedOutDir, "remediation-receipt.json");
+  if (!isInsideDir(receiptPath, resolvedOutDir)) {
+    throw new Error("Forbidden: receiptPath escapes project security-audit directory.");
+  }
+  let validatedUrl = "";
+  if (url2 && String(url2).trim()) {
+    validatedUrl = validateAuditUrl(String(url2).trim(), { allowLocalDev: Boolean(allowLocalDev) });
+  }
+  let resolvedBaseline = "";
+  if (baselinePath && String(baselinePath).trim()) {
+    const canonBase = canonicalPathLocal(String(baselinePath).trim());
+    if (canonBase && isInsideDir(canonBase, resolvedOutDir) && fs6.existsSync(canonBase) && fs6.statSync(canonBase).isFile()) {
+      resolvedBaseline = canonBase;
+    }
+  }
+  const py = resolvePythonCommand();
+  const argv = [...py.prefix, scriptPath, "--repo", resolvedRepo, "--receipt", receiptPath];
+  if (buildCmd && String(buildCmd).trim()) argv.push("--build-cmd", String(buildCmd).trim());
+  if (testCmd && String(testCmd).trim()) argv.push("--test-cmd", String(testCmd).trim());
+  if (smokeCmd && String(smokeCmd).trim()) argv.push("--smoke-cmd", String(smokeCmd).trim());
+  if (validatedUrl) {
+    argv.push("--url", validatedUrl);
+    const cleanRoutes = Array.isArray(routes) ? routes.map((r2) => String(r2 || "").trim()).filter(Boolean).slice(0, 8) : [];
+    if (cleanRoutes.length > 0) argv.push("--routes", cleanRoutes.join(","));
+    if (allowLocalDev) argv.push("--allow-local-dev");
+    const cleanStatuses = Array.isArray(allowStatuses) ? allowStatuses.map((s) => String(s || "").trim()).filter(Boolean).slice(0, 16) : [];
+    if (cleanStatuses.length > 0) argv.push("--allow-statuses", cleanStatuses.join(","));
+  }
+  if (resolvedBaseline) argv.push("--baseline", resolvedBaseline);
+  if (skipSecurityRescan) argv.push("--skip-security-rescan");
+  const clampedTimeout = Number.isFinite(Number(timeoutSec)) ? Math.max(15, Math.min(600, Math.round(Number(timeoutSec)))) : 180;
+  argv.push("--timeout", String(clampedTimeout));
+  const res = spawnSync2(py.bin, argv, {
+    encoding: "utf8",
+    shell: false,
+    timeout: (clampedTimeout + 60) * 1e3,
+    maxBuffer: RUNNER_MAX_BUFFER,
+    stdio: ["ignore", "pipe", "pipe"]
+  });
+  if (res.error) {
+    throw new Error(`Remediation verifier failed to spawn: ${res.error.message}`);
+  }
+  const rawOut = String(res.stdout || "").trim();
+  const rawErr = String(res.stderr || "").trim();
+  let parsed = null;
+  try {
+    parsed = rawOut ? JSON.parse(rawOut) : rawErr ? JSON.parse(rawErr) : null;
+  } catch {
+    parsed = null;
+  }
+  if (!parsed || typeof parsed !== "object") {
+    throw new Error(
+      `Remediation verification failed (exit ${res.status}): ${redactSecurityEvidence(rawErr || rawOut || "unknown error", 500)}`
+    );
+  }
+  if (parsed.code === "NO_VERIFICATION_STAGE_SPECIFIED") {
+    throw new Error(parsed.error || "At least one verification stage (buildCmd, testCmd, smokeCmd, or url) is required.");
+  }
+  return {
+    passed: res.status === 0 && Boolean(parsed.overall_pass),
+    receiptPath,
+    receipt: parsed
+  };
+}
+function checkSecurityRemediationReceipt({
+  pluginRoot,
+  repoPath,
+  receiptPath,
+  requireBrowser = false
+} = {}) {
+  const scriptPath = resolveVerifyRemediationScript(pluginRoot);
+  if (!scriptPath) {
+    return {
+      valid: false,
+      code: "VERIFIER_UNAVAILABLE",
+      reason: "verify_remediation.py was not found."
+    };
+  }
+  if (!receiptPath || !fs6.existsSync(receiptPath)) {
+    return {
+      valid: false,
+      code: "REMEDIATION_VERIFICATION_REQUIRED",
+      reason: "No zero-breakage verification receipt exists yet. Run sec_verify_remediation (with buildCmd/testCmd and/or live url browser check) before marking findings fixed."
+    };
+  }
+  const py = resolvePythonCommand();
+  const argv = [...py.prefix, scriptPath, "--repo", repoPath, "--receipt", receiptPath, "--check-receipt"];
+  if (requireBrowser) argv.push("--require-browser");
+  const res = spawnSync2(py.bin, argv, {
+    encoding: "utf8",
+    shell: false,
+    timeout: 3e4,
+    maxBuffer: RUNNER_MAX_BUFFER,
+    stdio: ["ignore", "pipe", "pipe"]
+  });
+  try {
+    const parsed = JSON.parse(String(res.stdout || "{}"));
+    return {
+      valid: res.status === 0 && Boolean(parsed.valid),
+      code: String(parsed.code || (res.status === 0 ? "OK" : "REMEDIATION_VERIFICATION_FAILED")),
+      reason: String(parsed.reason || ""),
+      executedStages: Array.isArray(parsed.executed_stages) ? parsed.executed_stages : [],
+      failedStages: Array.isArray(parsed.failed_stages) ? parsed.failed_stages : [],
+      receipt: parsed.receipt || null
+    };
+  } catch {
+    return {
+      valid: false,
+      code: "REMEDIATION_RECEIPT_CHECK_ERROR",
+      reason: redactSecurityEvidence(String(res.stderr || res.stdout || "Receipt check error"), 400)
+    };
   }
 }
 
@@ -49799,6 +49963,8 @@ var BuilderSuiteManager = class {
     const hasBaseline = Boolean(baselineData && typeof baselineData === "object" && Array.isArray(baselineData.findings));
     const baselineTimestamp = hasBaseline ? baselineData.timestamp_utc || null : null;
     const reportPath = isFile(reportMdPath) ? reportMdPath : null;
+    const localRepoDir = projState.localPath && isDir(projState.localPath) ? projState.localPath : isDir(effScope) ? effScope : "";
+    const remediationVerification = this._secReadRemediationVerification(dir, localRepoDir);
     const hasRawReport = Boolean(rawReport && typeof rawReport === "object");
     const hasAgentic = notes.agenticFindings.length > 0;
     if (!hasRawReport && !hasAgentic) {
@@ -49809,7 +49975,8 @@ var BuilderSuiteManager = class {
         hasBaseline,
         baselineTimestamp,
         reportPath,
-        report: null
+        report: null,
+        remediationVerification
       };
     }
     const byFp = /* @__PURE__ */ new Map();
@@ -49901,7 +50068,86 @@ var BuilderSuiteManager = class {
       hasBaseline,
       baselineTimestamp,
       reportPath,
-      report
+      report,
+      remediationVerification
+    };
+  }
+  _secReadRemediationVerification(secDir, localRepoDir = "") {
+    const receiptPath = path7.join(secDir, "remediation-receipt.json");
+    if (!isFile(receiptPath)) {
+      return {
+        hasReceipt: false,
+        valid: false,
+        code: "REMEDIATION_VERIFICATION_REQUIRED",
+        reason: "Not verified yet \u2014 run sec_verify_remediation after security fixes to prove zero breakage.",
+        verifiedAt: null,
+        overallPass: false,
+        executedStages: [],
+        failedStages: [],
+        browserTotals: null
+      };
+    }
+    const raw = readJson(receiptPath, null);
+    const check2 = localRepoDir ? checkSecurityRemediationReceipt({
+      pluginRoot: this.pluginRoot,
+      repoPath: localRepoDir,
+      receiptPath
+    }) : {
+      valid: Boolean(raw?.overall_pass),
+      code: raw?.overall_pass ? "OK" : "REMEDIATION_VERIFICATION_FAILED",
+      reason: raw?.overall_pass ? "Verified clean." : "Last verification run failed.",
+      executedStages: Object.keys(raw?.stages || {}).filter((k2) => raw?.stages?.[k2]?.executed),
+      failedStages: Object.keys(raw?.stages || {}).filter((k2) => raw?.stages?.[k2] && !raw?.stages?.[k2]?.passed),
+      receipt: raw
+    };
+    const rcpt = check2.receipt || raw || {};
+    const stages = rcpt.stages && typeof rcpt.stages === "object" ? rcpt.stages : {};
+    const executedStages = check2.executedStages && check2.executedStages.length > 0 ? check2.executedStages : Object.keys(stages).filter((k2) => stages[k2]?.executed);
+    const failedStages = check2.failedStages && check2.failedStages.length > 0 ? check2.failedStages : Object.keys(stages).filter((k2) => stages[k2] && !stages[k2]?.passed);
+    const bs = stages.browser_smoke && typeof stages.browser_smoke === "object" ? stages.browser_smoke : null;
+    const browserTotals = bs?.executed ? {
+      routes_checked: Number(bs.routes_checked || 0),
+      ...bs.totals && typeof bs.totals === "object" ? bs.totals : {}
+    } : null;
+    return {
+      hasReceipt: true,
+      valid: Boolean(check2.valid),
+      code: String(check2.code || ""),
+      reason: String(check2.reason || ""),
+      verifiedAt: rcpt.verified_at_utc || null,
+      overallPass: Boolean(rcpt.overall_pass),
+      executedStages,
+      failedStages,
+      browserTotals
+    };
+  }
+  secVerifyRemediation(opts = {}, projectScope = null) {
+    const { effScope, projState, dir } = this._secRequireWebProject(projectScope);
+    const localRepoDir = projState.localPath && isDir(projState.localPath) ? projState.localPath : isDir(effScope) ? effScope : "";
+    if (!localRepoDir) {
+      throw new Error("A local Web App repository folder is required to run sec_verify_remediation.");
+    }
+    const baselinePath = path7.join(dir, "baseline.json");
+    const result = runSecurityRemediationVerification({
+      pluginRoot: this.pluginRoot,
+      repoPath: localRepoDir,
+      outDir: dir,
+      buildCmd: opts.buildCmd || "",
+      testCmd: opts.testCmd || "",
+      smokeCmd: opts.smokeCmd || "",
+      url: opts.url || "",
+      routes: Array.isArray(opts.routes) ? opts.routes : [],
+      allowLocalDev: Boolean(opts.allowLocalDev),
+      allowStatuses: Array.isArray(opts.allowStatuses) ? opts.allowStatuses : [],
+      baselinePath: isFile(baselinePath) ? baselinePath : "",
+      skipSecurityRescan: Boolean(opts.skipSecurityRescan),
+      timeoutSec: opts.timeoutSec
+    });
+    return {
+      passed: result.passed,
+      receiptPath: result.receiptPath,
+      receipt: result.receipt,
+      state: this.secReadState(effScope)
     };
   }
   secRunAudit(opts = {}, projectScope = null) {
@@ -50104,8 +50350,8 @@ var BuilderSuiteManager = class {
       state: this.secReadState(effScope)
     };
   }
-  secUpdateFinding({ fingerprint, status, note } = {}, projectScope = null) {
-    const { effScope } = this._secRequireWebProject(projectScope);
+  secUpdateFinding({ fingerprint, status, note, fromUi = false } = {}, projectScope = null) {
+    const { effScope, projState, dir } = this._secRequireWebProject(projectScope);
     const fp = String(fingerprint || "").trim();
     if (!fp || !/^[A-Za-z0-9_-]{4,64}$/.test(fp)) {
       throw new Error("Invalid finding fingerprint.");
@@ -50118,6 +50364,22 @@ var BuilderSuiteManager = class {
     const exists = Boolean(currentState.report?.findings?.some((f2) => f2.fingerprint === fp));
     if (!exists) {
       throw new Error(`Security Audit finding with fingerprint "${fp}" was not found in this project's report.`);
+    }
+    if (cleanStatus === "fixed" && !fromUi) {
+      const localRepoDir = projState.localPath && isDir(projState.localPath) ? projState.localPath : isDir(effScope) ? effScope : "";
+      if (localRepoDir) {
+        const receiptPath = path7.join(dir, "remediation-receipt.json");
+        const check2 = checkSecurityRemediationReceipt({
+          pluginRoot: this.pluginRoot,
+          repoPath: localRepoDir,
+          receiptPath
+        });
+        if (!check2.valid) {
+          throw new Error(
+            `${check2.code}: Cannot mark Security Audit finding "${fp}" as "fixed" \u2014 ${check2.reason}`
+          );
+        }
+      }
     }
     const cleanNote = note !== void 0 ? redactSecurityEvidence(note, 600) : void 0;
     const notes = this._secReadVerifiedNotes(effScope);
@@ -54010,10 +54272,62 @@ ${line}`;
     }
   );
   server.registerTool(
+    "sec_verify_remediation",
+    {
+      title: "Security Audit: Run Mechanical Zero-Breakage Remediation Verification",
+      description: "Mechanically verifies that defensive security hardening fixes did NOT break builds, tests, APIs, assets, or live web UIs (checking 0 CSP violations, 0 console/page errors, 0 broken images, 0 unexpected 4xx/5xx responses, and 0 new security findings). Writes a tamper-evident SHA-256 remediation receipt bound to the current repo state \u2014 required before the agent can mark findings 'fixed' via sec_update_finding.",
+      inputSchema: {
+        projectPath: external_exports.string().optional().describe("Optional local Web App project folder path or scope."),
+        buildCmd: external_exports.string().optional().describe("Build or typecheck command (executed with shell=False; no shell operators)."),
+        testCmd: external_exports.string().optional().describe("Automated test suite command (executed with shell=False; no shell operators)."),
+        smokeCmd: external_exports.string().optional().describe("Optional functional/auth/API smoke command (executed with shell=False)."),
+        url: external_exports.string().optional().describe("Live or local dev/preview URL for zero-orphan headless browser CSP/console/network/UI smoke check."),
+        routes: external_exports.array(external_exports.string()).max(8).optional().describe("Up to 8 same-origin routes to sweep in the live browser smoke check (default: ['/'])."),
+        allowLocalDev: external_exports.boolean().optional().describe("Allow http://localhost / http://127.0.0.1 target URLs for local dev/preview verification."),
+        allowStatuses: external_exports.array(external_exports.string()).max(16).optional().describe("Optional intentionally expected HTTP status codes or path:status pairs (e.g. '/api/admin:401')."),
+        skipSecurityRescan: external_exports.boolean().optional().describe("Optional flag to skip automatic audit_website.py zero-new-findings rescan (default false)."),
+        timeoutSec: external_exports.number().int().min(15).max(600).optional().describe("Per-command timeout in seconds (default 180).")
+      },
+      _meta: { ui: { visibility: ["model", "app"] } }
+    },
+    async (args = {}, extra) => {
+      try {
+        const attachedRoots = await listAttachedRoots(server);
+        const projectScope = resolveEffectiveScope(extra, args?.projectPath || "", attachedRoots);
+        const verified = manager.secVerifyRemediation(args, projectScope);
+        const payload = boundPayloadForTrajectory(
+          manager.buildUnifiedPayload({
+            attachedRoots,
+            projectScope,
+            focusScreen: "security-audit",
+            focusSubview: "findings"
+          })
+        );
+        const stages = verified.receipt?.stages || {};
+        const summary = Object.entries(stages).map(([k2, v2]) => `${k2}: ${v2?.passed ? "PASS" : "FAIL"}`).join(" \xB7 ");
+        return {
+          isError: !verified.passed,
+          content: [
+            {
+              type: "text",
+              text: verified.passed ? `Zero-breakage remediation verification PASSED (${summary}). SHA-256 receipt saved \u2014 you may now mark fixed findings via sec_update_finding(status="fixed").` : `Zero-breakage remediation verification FAILED (${summary}). Fix the regression and re-run sec_verify_remediation before marking any finding fixed.`
+            }
+          ],
+          structuredContent: {
+            ...payload,
+            verificationReceipt: verified.receipt
+          }
+        };
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+  server.registerTool(
     "sec_update_finding",
     {
       title: "Security Audit: Update Finding Verification Status",
-      description: "Marks a Security Audit finding as open, confirmed, false-positive, or fixed (with optional note), preserving original automated details while recomputing live posture score and grade.",
+      description: "Marks a Security Audit finding as open, confirmed, false-positive, or fixed (with optional note), preserving original automated details while recomputing live posture score and grade. Marking a finding 'fixed' mechanically requires a fresh passing SHA-256 receipt from sec_verify_remediation on the current repo state.",
       inputSchema: {
         projectPath: external_exports.string().optional().describe("Optional local project folder path or scope."),
         fingerprint: external_exports.string().min(4).max(64).describe("16-character finding fingerprint."),
@@ -54026,7 +54340,7 @@ ${line}`;
       try {
         const attachedRoots = await listAttachedRoots(server);
         const projectScope = resolveEffectiveScope(extra, args?.projectPath || "", attachedRoots);
-        const updated = manager.secUpdateFinding(args, projectScope);
+        const updated = manager.secUpdateFinding({ ...args, fromUi: false }, projectScope);
         const payload = boundPayloadForTrajectory(
           manager.buildUnifiedPayload({
             attachedRoots,
@@ -54040,6 +54354,46 @@ ${line}`;
             {
               type: "text",
               text: `Updated Security Audit finding ${updated.fingerprint} -> "${updated.status}" (Score: ${updated.state.report?.overall_score ?? "n/a"}/100 \xB7 Grade ${updated.state.report?.overall_grade || "n/a"}).`
+            }
+          ],
+          structuredContent: payload
+        };
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+  server.registerTool(
+    "sec_ui_update_finding",
+    {
+      title: "Security Audit (UI): Update Finding Status",
+      description: "UI-only finding status toggle invoked directly by explicit user clicks in the Builder Suite Side Pane.",
+      inputSchema: {
+        projectPath: external_exports.string().optional().describe("Optional local project folder path or scope."),
+        fingerprint: external_exports.string().min(4).max(64).describe("16-character finding fingerprint."),
+        status: external_exports.enum(["open", "confirmed", "false-positive", "fixed"]),
+        note: external_exports.string().optional().describe("Optional user note.")
+      },
+      _meta: { ui: { visibility: ["app"] } }
+    },
+    async (args, extra) => {
+      try {
+        const attachedRoots = await listAttachedRoots(server);
+        const projectScope = resolveEffectiveScope(extra, args?.projectPath || "", attachedRoots);
+        const updated = manager.secUpdateFinding({ ...args, fromUi: true }, projectScope);
+        const payload = boundPayloadForTrajectory(
+          manager.buildUnifiedPayload({
+            attachedRoots,
+            projectScope,
+            focusScreen: "security-audit",
+            focusSubview: "findings"
+          })
+        );
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Updated Security Audit finding ${updated.fingerprint} -> "${updated.status}".`
             }
           ],
           structuredContent: payload

@@ -511,7 +511,7 @@ function renderNoReportPlaceholder(
 function renderFindingsTab(
   payload: SuitePayload,
   ui: SecUiState,
-  _canMessage: boolean,
+  canMessage: boolean,
   guard: ActionGuardState
 ): string {
   const sec = payload.securityAudit;
@@ -693,6 +693,59 @@ function renderFindingsTab(
         : ""
     }
 
+    ${(() => {
+      const rv = sec.remediationVerification;
+      const fixedCount = findings.filter((f) => f.status === "fixed").length;
+      if (!rv || (!rv.hasReceipt && fixedCount === 0)) return "";
+      const stageLabel = (s: string) =>
+        s === "build"
+          ? "Build"
+          : s === "tests"
+            ? "Tests"
+            : s === "smoke"
+              ? "Smoke"
+              : s === "browser_smoke"
+                ? "Browser / CSP"
+                : s === "security_rescan"
+                  ? "Security Re-Scan"
+                  : s;
+      const pillCls = rv.valid ? "mf-pill-success" : rv.code === "REMEDIATION_RECEIPT_STALE" ? "mf-pill-warning" : "mf-pill-danger";
+      const pillText = rv.valid
+        ? "Zero-Breakage Verified ✓"
+        : rv.code === "REMEDIATION_RECEIPT_STALE"
+          ? "Code Changed — Re-Verify"
+          : rv.hasReceipt
+            ? "Verification Failed"
+            : "Unverified Fixes";
+      const bt = rv.browserTotals;
+      const browserDetail = bt
+        ? `Live Browser (${bt.routes_checked ?? 0} route${bt.routes_checked === 1 ? "" : "s"}): ${bt.csp_violations ?? 0} CSP · ${bt.console_errors ?? 0} console · ${bt.http_errors ?? 0} HTTP · ${bt.broken_images ?? 0} broken img`
+        : "";
+      return `
+        <div class="mf-card-subtle" data-sec-remediation-gate="${rv.valid ? "pass" : "warn"}" style="gap:6px;">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+              <span class="mf-status-pill ${pillCls}">${esc(pillText)}</span>
+              ${(rv.executedStages || [])
+                .map((st) => {
+                  const failed = (rv.failedStages || []).includes(st);
+                  return `<span class="mf-chip ${failed ? "mf-pill-danger" : ""}">${esc(stageLabel(st))} ${failed ? "✕" : "✓"}</span>`;
+                })
+                .join("")}
+            </div>
+            ${
+              rv.verifiedAt
+                ? `<span class="mf-mono" style="font-size:11px;color:var(--mf-ink-muted);">${esc(rv.verifiedAt)}</span>`
+                : ""
+            }
+          </div>
+          <div style="font-size:12px;color:var(--mf-ink-secondary);line-height:1.45;">
+            ${esc(browserDetail || rv.reason)}
+          </div>
+        </div>
+      `;
+    })()}
+
     <!-- Filter & Actions Bar (Primary Fix CTA lives in sticky bottom dock to avoid duplicate buttons) -->
     <div class="mf-card-subtle">
       <div class="mf-section-head">
@@ -708,6 +761,11 @@ function renderFindingsTab(
           ${
             sec.reportPath
               ? `<button type="button" class="mf-btn mf-btn-frosted" data-open-file="${esc(sec.reportPath)}">Report .md ↗</button>`
+              : ""
+          }
+          ${
+            canMessage && !incomplete
+              ? `<button type="button" class="mf-btn mf-btn-frosted" id="btn-sec-verify-in-ec">Verify in Error Checker →</button>`
               : ""
           }
           ${

@@ -252,6 +252,27 @@ export interface SecurityAuditReport {
   baseline_diff: SecurityBaselineDiff | null;
 }
 
+export interface SecurityRemediationVerification {
+  hasReceipt: boolean;
+  valid: boolean;
+  code: string;
+  reason: string;
+  verifiedAt: string | null;
+  overallPass: boolean;
+  executedStages: string[];
+  failedStages: string[];
+  browserTotals?: {
+    routes_checked?: number;
+    csp_violations?: number;
+    console_errors?: number;
+    page_errors?: number;
+    http_errors?: number;
+    failed_requests?: number;
+    broken_images?: number;
+    blank_pages?: number;
+  } | null;
+}
+
 export interface SecurityAuditState {
   supported: boolean;
   hasReport: boolean;
@@ -260,6 +281,7 @@ export interface SecurityAuditState {
   baselineTimestamp: string | null;
   reportPath: string | null;
   report: SecurityAuditReport | null;
+  remediationVerification?: SecurityRemediationVerification | null;
 }
 
 export interface TargetTradeoffOption {

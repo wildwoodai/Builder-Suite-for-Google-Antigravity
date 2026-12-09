@@ -387,7 +387,9 @@ const PROJECT_SCOPED_TOOLS = new Set([
   "ec_get_media",
   "sec_run_audit",
   "sec_record_finding",
+  "sec_verify_remediation",
   "sec_update_finding",
+  "sec_ui_update_finding",
   "sec_save_baseline",
 ]);
 
@@ -7918,7 +7920,7 @@ function bindEvents(): void {
           mode === "phase-0"
             ? `Implement **Phase 0** defensive security fixes (${targets.length} item${targets.length === 1 ? "" : "s"})`
             : `Remediate all **${targets.length} open Critical/High** security finding${targets.length === 1 ? "" : "s"}`;
-        const prompt = `${heading} in **4. Security Audit** on **${p.project.projectName}**:\n${summaryLines}\n\nApply minimal, defensive fixes (strictly preserving functionality and zero regressions), mark resolved items via \`sec_update_finding(status="fixed")\`, and re-run \`sec_run_audit\` to verify score improvement.`;
+        const prompt = `${heading} in **4. Security Audit** on **${p.project.projectName}**:\n${summaryLines}\n\nApply minimal, defensive fixes (strictly preserving functionality, UI, auth/login, cookies, CORS, and zero CSP violations). Before marking ANY item fixed, run \`sec_verify_remediation\` (with the project's build/test commands and live local preview URL/routes via \`allowLocalDev: true\` when available to prove 0 CSP/console/network/asset breakage and 0 new security findings), then mark verified items via \`sec_update_finding(status="fixed")\` and re-run \`sec_run_audit\`.`;
         const outcome = await sendThreadMessage(prompt);
         if (outcome === "sent") {
           setFeedbackBanner(
@@ -7939,6 +7941,41 @@ function bindEvents(): void {
   document.getElementById("dock-sec-fix-p0")?.addEventListener("click", () => sendSecFixGroup("sec-fix-p0", "crit-high"));
   document.getElementById("btn-sec-fix-p0-plan")?.addEventListener("click", () => sendSecFixGroup("sec-fix-p0-plan", "phase-0"));
 
+  document.getElementById("btn-sec-verify-in-ec")?.addEventListener("click", () => {
+    const p = uiState.payload;
+    if (!p) return;
+    return runGuardedAction(
+      "btn-sec-verify-in-ec",
+      async () => {
+        const fixedItems = (p.securityAudit?.report?.findings || []).filter((f) => f.status === "fixed");
+        const touched = Array.from(
+          new Set(
+            fixedItems
+              .map((f) => String(f.location || "").split(":")[0].trim())
+              .filter((loc) => loc && !/^https?:\/\//i.test(loc))
+          )
+        ).slice(0, 12);
+        const focusLine = touched.length > 0 ? `\n- Recently hardened files: ${touched.map((t) => `\`${t}\``).join(", ")}` : "";
+        const prompt =
+          `Run a targeted **3. Error Checker** zero-breakage verification pass on **${p.project.projectName}** after Security Audit hardening:` +
+          `${focusLine}\n- Verify all key web routes, auth/login/cookie flows, API requests, strict CSP compliance (0 CSP violations, 0 console/page errors, 0 broken images/assets, 0 unexpected 4xx/5xx), and UI visual adherence.\n- Open results in Builder Suite (\`open_builder_suite(screen="error-checker")\`).`;
+        const outcome = await sendThreadMessage(prompt);
+        if (outcome === "sent") {
+          setFeedbackBanner(
+            "success",
+            "Error Checker Verification Sent ✓",
+            `Requested full live zero-breakage QA on ${p.project.projectName}`,
+            "Gemini is verifying CSP, auth/cookies, API flows, and UI adherence in 3. Error Checker.",
+            true
+          );
+          showToast("Sent zero-breakage verification to Error Checker ✓", "success");
+        }
+        return outcome === "sent" || outcome === "deduped";
+      },
+      { cooldownMs: 12_000, sendsPrompt: true }
+    );
+  });
+
   document.querySelectorAll<HTMLElement>("[data-sec-fix-one]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const fp = btn.dataset.secFixOne || "";
@@ -7958,7 +7995,7 @@ function bindEvents(): void {
             `- Location: \`${finding.location}\``,
             standards ? `- Standards: ${standards}` : null,
             `- Recommended Defensive Fix: ${finding.remediation}`,
-            `Implement the defensive fix cleanly, verify no functional regression, mark it fixed with \`sec_update_finding(fingerprint="${finding.fingerprint}", status="fixed")\`, and re-run \`sec_run_audit\`.`,
+            `Implement the defensive fix cleanly, run \`sec_verify_remediation\` (with build/test commands and live preview URL/routes when available to prove 0 CSP/console/network/UI breakage and 0 new security findings), mark it fixed with \`sec_update_finding(fingerprint="${finding.fingerprint}", status="fixed")\`, and re-run \`sec_run_audit\`.`,
           ]
             .filter(Boolean)
             .join("\n");
@@ -7996,7 +8033,7 @@ function bindEvents(): void {
             return true;
           }
           try {
-            const res = await callServer("sec_update_finding", {
+            const res = await callServer("sec_ui_update_finding", {
               fingerprint: fp,
               status,
             });
