@@ -55,6 +55,7 @@ import {
   type OptUiState,
 } from "./views/optimizer-view";
 import {
+  normalizeEcDecisionOptions,
   renderEcEvidenceDrawer,
   renderErrorCheckerWorkspace,
   type EcUiState,
@@ -243,6 +244,10 @@ const uiState = {
     title: string;
     detail: string;
     working?: boolean;
+    completedPercent?: number;
+    createdAt?: number;
+    tool?: TopScreen;
+    sawActiveRun?: boolean;
   },
   mobileDrawerOpen: false,
   modal: null as SuiteModal,
@@ -314,6 +319,7 @@ const uiState = {
     drawerTabIndex: 0,
     compareSplit: 50,
     pixelZoom: false,
+    decisionSelections: {} as Record<string, string>,
   } as EcUiState,
 
   sec: {
@@ -879,6 +885,22 @@ function scheduleScrollViewportToTop(): void {
 }
 
 function navigateToScreen(nextScreen: TopScreen): void {
+  if (projectChanged) {
+    uiState.ec.decisionSelections = {};
+  } else if (payload.errorChecker?.hasSession) {
+    const activeDecs: any[] = payload.errorChecker?.humanSummary?.decisionsNeeded || [];
+    const nextSel: Record<string, string> = {};
+    for (const dec of activeDecs) {
+      const picked = uiState.ec.decisionSelections[dec.id];
+      if (!picked) continue;
+      const opts = normalizeEcDecisionOptions(dec);
+      if (opts.some((o) => o.id === picked)) {
+        nextSel[dec.id] = picked;
+      }
+    }
+    uiState.ec.decisionSelections = nextSel;
+  }
+
   const prevScreen = uiState.screen;
   uiState.screen = nextScreen;
   if (nextScreen !== prevScreen) {
@@ -1210,6 +1232,22 @@ function syncDraftsFromPayload(payload: SuitePayload, forceScreen = false, pinPr
     uiState.sec.useBaseline = sec.config.useBaseline !== false;
   }
 
+  if (projectChanged) {
+    uiState.ec.decisionSelections = {};
+  } else if (payload.errorChecker?.hasSession) {
+    const activeDecs: any[] = payload.errorChecker?.humanSummary?.decisionsNeeded || [];
+    const nextSel: Record<string, string> = {};
+    for (const dec of activeDecs) {
+      const picked = uiState.ec.decisionSelections[dec.id];
+      if (!picked) continue;
+      const opts = normalizeEcDecisionOptions(dec);
+      if (opts.some((o) => o.id === picked)) {
+        nextSel[dec.id] = picked;
+      }
+    }
+    uiState.ec.decisionSelections = nextSel;
+  }
+
   const prevScreen = uiState.screen;
   const explicitFocusScreen =
     typeof payload.focusScreen === "string" && VALID_TOP_SCREENS.has(payload.focusScreen as TopScreen)
@@ -1271,6 +1309,144 @@ function syncDraftsFromPayload(payload: SuitePayload, forceScreen = false, pinPr
     if (uiState.screen === "error-checker") uiState.ec.drawerCauseId = payload.focusId;
     if (uiState.screen === "security-audit") uiState.sec.drawerFingerprint = payload.focusId;
   }
+  reconcileFeedbackBannerWithPayload(payload);
+}
+
+function reconcileFeedbackBannerWithPayload(payload: SuitePayload | null): void {
+  const fb = uiState.feedbackBanner;
+  if (!fb || !fb.working || !payload) return;
+
+  const act = payload.activity;
+  const targetTool = fb.tool || uiState.screen;
+  const createdAt = fb.createdAt || 0;
+
+  // If the server reports active work for this tool, record that we observed the live run and update live status
+  if (act?.active) {
+    if (!act.tool || act.tool === "suite" || act.tool === targetTool || act.tool === uiState.screen) {
+      fb.sawActiveRun = true;
+      if (typeof act.percent === "number" && Number.isFinite(act.percent) && act.percent > 0 && act.percent < 100) {
+        fb.title = act.title || fb.title;
+        fb.detail = act.step || act.detail || fb.detail;
+      }
+    }
+    return;
+  }
+
+  // Activity is NOT active right now — determine whether the run that this banner launched has finished
+  const lastDone = payload.lastCompletedActivity;
+  const lastDoneMatchesTool = Boolean(
+    lastDone?.done &&
+      (!lastDone.tool || lastDone.tool === "suite" || lastDone.tool === targetTool || lastDone.tool === uiState.screen)
+  );
+  const lastDoneMs = lastDoneMatchesTool
+    ? Math.max(Date.parse(lastDone?.completedAt || "") || 0, Date.parse(lastDone?.updatedAt || "") || 0)
+    : 0;
+
+  if (targetTool === "error-checker" || uiState.screen === "error-checker") {
+    const ec = payload.errorChecker;
+    const hs = ec?.humanSummary;
+    const ts = hs?.truthfulStatus;
+    const openCount = Array.isArray(hs?.openRealIssues) ? hs.openRealIssues.length : 0;
+    const fixedCount = Array.isArray(hs?.fixedClusters) ? hs.fixedClusters.length : 0;
+    const decCount = Array.isArray(hs?.decisionsNeeded) ? hs.decisionsNeeded.length : 0;
+    const loopExitMs = Date.parse(hs?.loopExit?.ts || "") || 0;
+    const noteMs = payload.agentNote?.tool === "error-checker" ? Date.parse(payload.agentNote.updatedAt || "") || 0 : 0;
+    const ecCompletionMs = Math.max(lastDoneMs, loopExitMs, noteMs);
+    const ecIsAtRest = Boolean(
+      ec?.hasSession &&
+        ts &&
+        ts.state !== "running" &&
+        (ts.isDone || ts.scanComplete || openCount > 0 || decCount > 0 || lastDoneMatchesTool)
+    );
+    const finishedSinceBanner = Boolean(
+      fb.sawActiveRun || (ecCompletionMs > 0 && ecCompletionMs >= createdAt)
+    );
+    if (ecIsAtRest && finishedSinceBanner) {
+      const decs: any[] = Array.isArray(hs?.decisionsNeeded) ? hs.decisionsNeeded : [];
+      const unanswered = decs.filter((d: any) => {
+        const picked = uiState.ec.decisionSelections[d.id];
+        return !(picked && normalizeEcDecisionOptions(d).some((o) => o.id === picked));
+      }).length;
+      if (openCount > 0 || decCount > 0) {
+        const bugPhrase = `${openCount} Bug${openCount === 1 ? "" : "s"}`;
+        const decPhrase = `${decCount} Decision${decCount === 1 ? "" : "s"}`;
+        const unifiedCta =
+          decCount > 0 && openCount > 0
+            ? `Apply ${decPhrase} & Fix All ${bugPhrase} →`
+            : decCount > 0
+              ? `Send All ${decPhrase} →`
+              : `Fix All ${bugPhrase} Now →`;
+        if (unanswered > 0) {
+          uiState.feedbackBanner = {
+            tone: "success",
+            badge: "100% Complete · Choices Needed ✓",
+            title:
+              openCount > 0
+                ? `All ${bugPhrase} Identified — Pick ${unanswered} Decision${unanswered === 1 ? "" : "s"} Below, Then Click Fix`
+                : `Error Check Complete — Pick ${unanswered} Decision${unanswered === 1 ? "" : "s"} Below to Send`,
+            detail: `Error identification is 100% complete.${fixedCount > 0 ? ` ${fixedCount} fix${fixedCount === 1 ? "" : "es"} already verified.` : ""} Pick an option for each locked-test decision below (or click "Use Recommended for All") to unlock "${unifiedCta}".`,
+            working: false,
+            completedPercent: 100,
+            createdAt,
+            tool: "error-checker",
+            sawActiveRun: true,
+          };
+        } else {
+          uiState.feedbackBanner = {
+            tone: "success",
+            badge: "100% Complete · Action Ready ✓",
+            title:
+              decCount > 0
+                ? `All ${decPhrase} Picked — Click "${unifiedCta}" Below`
+                : `All ${bugPhrase} Identified — Click "${unifiedCta}" Below`,
+            detail: `Error identification is 100% complete.${fixedCount > 0 ? ` ${fixedCount} fix${fixedCount === 1 ? "" : "es"} already verified.` : ""} Click "${unifiedCta}" below to send everything to Gemini in one step.`,
+            working: false,
+            completedPercent: 100,
+            createdAt,
+            tool: "error-checker",
+            sawActiveRun: true,
+          };
+        }
+      } else {
+        uiState.feedbackBanner = {
+          tone: "success",
+          badge: "100% Complete ✓",
+          title:
+            fixedCount > 0
+              ? `Error Checker Complete — ${fixedCount} Fix${fixedCount === 1 ? "" : "es"} Independently Verified ✓`
+              : "Error Checker Complete — Zero Open Bugs Found ✓",
+          detail: "All checks and independent blind verification passed cleanly. Review your results below.",
+          working: false,
+          completedPercent: 100,
+          createdAt,
+          tool: "error-checker",
+          sawActiveRun: true,
+        };
+      }
+      return;
+    }
+  }
+
+  // Generic completion reconciliation across Feature Builder, Optimizer, and Security Audit
+  const genericFinished = Boolean(
+    fb.sawActiveRun || (lastDoneMatchesTool && lastDoneMs > 0 && lastDoneMs >= createdAt)
+  );
+  if (genericFinished && lastDoneMatchesTool) {
+    uiState.feedbackBanner = {
+      tone: "success",
+      badge: "100% Complete ✓",
+      title: lastDone?.title || "Stage Complete — Ready for Your Review ✓",
+      detail:
+        (Array.isArray(lastDone?.nextSteps) && lastDone.nextSteps[0]) ||
+        lastDone?.detail ||
+        "All checks for this step are complete. Review the results and next action below.",
+      working: false,
+      completedPercent: 100,
+      createdAt,
+      tool: targetTool,
+      sawActiveRun: true,
+    };
+  }
 }
 
 async function callServer(name: string, args: Record<string, any> = {}): Promise<any> {
@@ -1303,9 +1479,20 @@ function setFeedbackBanner(
   badge: string,
   title: string,
   detail: string,
-  working = false
+  working = false,
+  opts: { completedPercent?: number; tool?: TopScreen } = {}
 ): void {
-  uiState.feedbackBanner = { tone, badge, title, detail, working };
+  uiState.feedbackBanner = {
+    tone,
+    badge,
+    title,
+    detail,
+    working,
+    completedPercent: opts.completedPercent,
+    createdAt: Date.now(),
+    tool: opts.tool || uiState.screen,
+    sawActiveRun: false,
+  };
 }
 
 async function sendThreadMessage(text: string, groupKey?: string): Promise<SendOutcome> {
@@ -1435,7 +1622,9 @@ function syncLivePolling(): void {
           !p.securityAudit?.hasReport &&
           doneTool !== "security-audit"))
   );
-  const shouldPoll = uiState.canServerTools && (actActive || wfLaunching || fbAwaitingRefine || optBenchDesigning);
+  const awaitingBannerWork = Boolean(uiState.feedbackBanner?.working);
+  const shouldPoll =
+    uiState.canServerTools && (actActive || wfLaunching || fbAwaitingRefine || optBenchDesigning || awaitingBannerWork);
 
   if (shouldPoll && pollTimer === null) {
     pollTimer = window.setInterval(async () => {
@@ -2246,24 +2435,33 @@ function renderJourneyStrip(): string {
 }
 
 function renderActionFeedbackBanner(): string {
+  reconcileFeedbackBannerWithPayload(uiState.payload);
   const fb = uiState.feedbackBanner;
   if (!fb) return "";
-  const barCls =
-    fb.tone === "royal"
+  const isCompleteBar = !fb.working && fb.completedPercent === 100;
+  const barCls = isCompleteBar
+    ? "mf-action-feedback-bar--complete"
+    : fb.tone === "royal"
       ? "mf-action-feedback-bar--royal"
       : fb.tone === "warning"
         ? "mf-action-feedback-bar--warning"
         : fb.tone === "error"
           ? "mf-action-feedback-bar--error"
           : "";
-  const pillCls =
-    fb.tone === "royal"
+  const pillCls = isCompleteBar
+    ? "mf-pill-success"
+    : fb.tone === "royal"
       ? "mf-pill-royal"
       : fb.tone === "warning"
         ? "mf-pill-warning"
         : fb.tone === "error"
           ? "mf-pill-danger"
           : "mf-pill-success";
+  const liveAct = uiState.payload?.activity;
+  const livePct =
+    fb.working && liveAct?.active && typeof liveAct.percent === "number" && Number.isFinite(liveAct.percent)
+      ? Math.max(4, Math.min(100, Math.round(liveAct.percent)))
+      : null;
   return `
     <div class="mf-action-feedback-bar ${barCls}" role="status" aria-live="polite"${fb.working ? ' aria-busy="true"' : ""}>
       <div class="mf-action-feedback-body">
@@ -2274,11 +2472,19 @@ function renderActionFeedbackBanner(): string {
         </div>
         <div class="mf-action-feedback-detail">${esc(fb.detail)}</div>
         ${
-          fb.working
-            ? `<div class="mf-progress-track mf-progress-track--live" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-busy="true" aria-label="${esc(fb.title)}" style="margin-top:6px;">
-                <div class="mf-progress-fill mf-progress-fill--indeterminate"></div>
+          isCompleteBar
+            ? `<div class="mf-progress-track mf-progress-track--complete" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="100" aria-label="${esc(fb.title)}" style="margin-top:6px;">
+                <div class="mf-progress-fill mf-progress-fill--complete" style="width:100%;"></div>
               </div>`
-            : ""
+            : fb.working
+              ? `<div class="mf-progress-track mf-progress-track--live" role="progressbar" aria-valuemin="0" aria-valuemax="100"${livePct !== null ? ` aria-valuenow="${livePct}"` : ""} aria-busy="true" aria-label="${esc(fb.title)}" style="margin-top:6px;">
+                  ${
+                    livePct !== null
+                      ? `<div class="mf-progress-fill mf-progress-fill--animated" style="width:${livePct}%;"></div>`
+                      : `<div class="mf-progress-fill mf-progress-fill--indeterminate"></div>`
+                  }
+                </div>`
+              : ""
         }
       </div>
       <button type="button" class="mf-icon-btn" id="btn-dismiss-feedback" aria-label="Dismiss status notice">✕</button>
@@ -2497,6 +2703,10 @@ function render(): void {
   }
 
   const p = uiState.payload;
+  reconcileFeedbackBannerWithPayload(p);
+  const hasCompleteFeedbackBanner = Boolean(
+    uiState.feedbackBanner && !uiState.feedbackBanner.working && uiState.feedbackBanner.completedPercent === 100
+  );
   const nextPageKey = getActivePageKey();
   const pageChanged = Boolean(lastRenderedPageKey && nextPageKey !== lastRenderedPageKey);
   const shouldScrollTop = pageChanged || pendingScrollToTop;
@@ -2519,7 +2729,14 @@ function render(): void {
   } else if (uiState.screen === "security-audit") {
     mainContent = renderSecurityAuditWorkspace(p, uiState.sec, uiState.canMessage, guard, uiState.lastSentNote);
   } else {
-    mainContent = renderErrorCheckerWorkspace(p, uiState.ec, uiState.canMessage, guard, uiState.lastSentNote);
+    mainContent = renderErrorCheckerWorkspace(
+      p,
+      uiState.ec,
+      uiState.canMessage,
+      guard,
+      uiState.lastSentNote,
+      hasCompleteFeedbackBanner
+    );
   }
 
   root.innerHTML = `
@@ -4454,6 +4671,7 @@ function bindEvents(): void {
         uiState.fb.initializedRefineScopeKey = "";
         resetLocalFbRefinementDrafts();
         uiState.ec.drawerCauseId = null;
+        uiState.ec.decisionSelections = {};
         uiState.sec.drawerFingerprint = null;
         uiState.sec.configDirty = false;
         uiState.sec.errorMessage = "";
@@ -6524,27 +6742,172 @@ function bindEvents(): void {
     });
   });
 
+  const jumpToFirstUnansweredDecision = () => {
+    const firstUnanswered =
+      document.querySelector<HTMLElement>(".mf-decision-card:not(.mf-decision-card--answered)") ||
+      document.getElementById("ec-decisions-section");
+    if (!firstUnanswered) return;
+    firstUnanswered.scrollIntoView({ behavior: "smooth", block: "center" });
+    if (firstUnanswered.classList.contains("mf-decision-card")) {
+      firstUnanswered.classList.remove("mf-decision-card--attention");
+      void firstUnanswered.offsetWidth;
+      firstUnanswered.classList.add("mf-decision-card--attention");
+      window.setTimeout(() => firstUnanswered.classList.remove("mf-decision-card--attention"), 1600);
+    }
+  };
+
+  const syncEcCompletionBannerForChoices = () => {
+    const fb = uiState.feedbackBanner;
+    const p = uiState.payload;
+    if (!fb || fb.working || fb.tool !== "error-checker" || !p) return;
+    const hs = p.errorChecker?.humanSummary;
+    const openCount = Array.isArray(hs?.openRealIssues) ? hs.openRealIssues.length : 0;
+    const decs: any[] = Array.isArray(hs?.decisionsNeeded) ? hs.decisionsNeeded : [];
+    const fixedCount = Array.isArray(hs?.fixedClusters) ? hs.fixedClusters.length : 0;
+    if (decs.length === 0) return;
+    const unanswered = decs.filter((d: any) => {
+      const picked = uiState.ec.decisionSelections[d.id];
+      return !(picked && normalizeEcDecisionOptions(d).some((o) => o.id === picked));
+    }).length;
+    const bugPhrase = `${openCount} Bug${openCount === 1 ? "" : "s"}`;
+    const decPhrase = `${decs.length} Decision${decs.length === 1 ? "" : "s"}`;
+    const unifiedCta =
+      openCount > 0 ? `Apply ${decPhrase} & Fix All ${bugPhrase} →` : `Send All ${decPhrase} →`;
+    if (unanswered === 0) {
+      uiState.feedbackBanner = {
+        ...fb,
+        badge: "100% Complete · Action Ready ✓",
+        title: `All ${decPhrase} Picked — Click "${unifiedCta}" Below`,
+        detail: `Error identification is 100% complete.${fixedCount > 0 ? ` ${fixedCount} fix${fixedCount === 1 ? "" : "es"} already verified.` : ""} Click "${unifiedCta}" below to send everything to Gemini in one step.`,
+      };
+    } else {
+      uiState.feedbackBanner = {
+        ...fb,
+        badge: "100% Complete · Choices Needed ✓",
+        title:
+          openCount > 0
+            ? `All ${bugPhrase} Identified — Pick ${unanswered} Decision${unanswered === 1 ? "" : "s"} Below, Then Click Fix`
+            : `Error Check Complete — Pick ${unanswered} Decision${unanswered === 1 ? "" : "s"} Below to Send`,
+        detail: `Error identification is 100% complete.${fixedCount > 0 ? ` ${fixedCount} fix${fixedCount === 1 ? "" : "es"} already verified.` : ""} Pick an option for each locked-test decision below (or click "Use Recommended for All") to unlock "${unifiedCta}".`,
+      };
+    }
+  };
+
+  document.querySelectorAll<HTMLElement>("[data-ec-pick-decision]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const decId = btn.dataset.ecPickDecision || "";
+      const optId = btn.dataset.ecPickOption || "";
+      if (!decId || !optId) return;
+      uiState.ec.decisionSelections = {
+        ...uiState.ec.decisionSelections,
+        [decId]: optId,
+      };
+      syncEcCompletionBannerForChoices();
+      render();
+    });
+  });
+
+  document.getElementById("btn-ec-select-all-rec")?.addEventListener("click", () => {
+    const p = uiState.payload;
+    const decs: any[] = p?.errorChecker?.humanSummary?.decisionsNeeded || [];
+    if (decs.length === 0) return;
+    const nextSel: Record<string, string> = { ...uiState.ec.decisionSelections };
+    for (const dec of decs) {
+      const opts = normalizeEcDecisionOptions(dec);
+      const rec = opts.find((o) => o.recommended) || opts[0];
+      if (rec) nextSel[dec.id] = rec.id;
+    }
+    uiState.ec.decisionSelections = nextSel;
+    syncEcCompletionBannerForChoices();
+    render();
+    showToast(`Selected Gemini's recommended option for all ${decs.length} decision${decs.length === 1 ? "" : "s"} ✓`, "success");
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-ec-jump-decisions]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      jumpToFirstUnansweredDecision();
+    });
+  });
+
   const handleEcFixAll = () =>
     runGuardedAction(
       "ec-fix-all",
       async () => {
         const p = uiState.payload!;
-        const openBugs: any[] = p.errorChecker?.humanSummary?.openRealIssues || [];
-        const listText = openBugs
-          .map((b, i) => `${i + 1}. ${b.cause} — ${b.title}`)
-          .join("\n");
+        const hs = p.errorChecker?.humanSummary;
+        const openBugs: any[] = hs?.openRealIssues || [];
+        const decisions: any[] = hs?.decisionsNeeded || [];
+        const resolvedDecisions: Array<{ dec: any; opt: ReturnType<typeof normalizeEcDecisionOptions>[number] }> = [];
+        let unansweredCount = 0;
+        for (const dec of decisions) {
+          const opts = normalizeEcDecisionOptions(dec);
+          const pickedId = uiState.ec.decisionSelections[dec.id];
+          const opt = opts.find((o) => o.id === pickedId);
+          if (!opt) {
+            unansweredCount += 1;
+          } else {
+            resolvedDecisions.push({ dec, opt });
+          }
+        }
+        if (unansweredCount > 0) {
+          jumpToFirstUnansweredDecision();
+          showToast(
+            `Choose an option for ${unansweredCount} remaining decision${unansweredCount === 1 ? "" : "s"} first (or click "Use Recommended for All").`,
+            "error"
+          );
+          return false;
+        }
         const ecMaxRounds = p.workflow.errorCheckerMaxRounds ?? uiState.setup.errorCheckerMaxRounds ?? 3;
-        const prompt = `Proceed with fixing all ${openBugs.length} open bug(s) in **3. Error Checker** on **${p.project.projectName}** (${p.project.platformLabel}) following the planned fix steps:\n${listText}\nMax fix rounds cap: ${ecMaxRounds} round${ecMaxRounds === 1 ? "" : "s"} (stop and ask user before exceeding). Verify each fix live, run blind independent verification, and update Builder Suite live with plain-English status.`;
+        const parts: string[] = [];
+        if (resolvedDecisions.length > 0 && openBugs.length > 0) {
+          parts.push(
+            `Apply all **${resolvedDecisions.length} owner-approved locked-test/spec decision(s)** AND fix all **${openBugs.length} open bug(s)** in **3. Error Checker** on **${p.project.projectName}** (${p.project.platformLabel}):`
+          );
+        } else if (resolvedDecisions.length > 0) {
+          parts.push(
+            `Apply all **${resolvedDecisions.length} owner-approved locked-test/spec decision(s)** in **3. Error Checker** on **${p.project.projectName}** (${p.project.platformLabel}):`
+          );
+        } else {
+          parts.push(
+            `Proceed with fixing all **${openBugs.length} open bug(s)** in **3. Error Checker** on **${p.project.projectName}** (${p.project.platformLabel}) following the planned fix steps:`
+          );
+        }
+        if (resolvedDecisions.length > 0) {
+          const decLines = resolvedDecisions
+            .map(({ dec, opt }, i) => {
+              const paths = Array.isArray(dec.lockedPaths) && dec.lockedPaths.length > 0 ? ` [\`${dec.lockedPaths.join(", ")}\`]` : "";
+              const ruling = opt.rulingText && opt.rulingText !== opt.label ? ` — ${opt.rulingText}` : "";
+              return `${i + 1}. **${dec.cause}** (${dec.title}${paths}): **${opt.label}**${ruling}`;
+            })
+            .join("\n");
+          parts.push(`\n**Locked Test & Spec Decisions (Owner Approved):**\n${decLines}`);
+        }
+        if (openBugs.length > 0) {
+          const listText = openBugs
+            .map((b, i) => `${i + 1}. ${b.cause} — ${b.title}`)
+            .join("\n");
+          parts.push(`\n**Open Bugs to Fix & Verify (${openBugs.length}):**\n${listText}`);
+        }
+        parts.push(
+          `\nMax fix rounds cap: ${ecMaxRounds} round${ecMaxRounds === 1 ? "" : "s"} (stop and ask user before exceeding). Verify each change live, run blind independent verification, and update Builder Suite live with plain-English status.`
+        );
+        const prompt = parts.join("\n");
         const outcome = await sendThreadMessage(prompt);
         if (outcome === "sent") {
+          const bannerTitle =
+            resolvedDecisions.length > 0 && openBugs.length > 0
+              ? `Sent ${resolvedDecisions.length} decision${resolvedDecisions.length === 1 ? "" : "s"} & asked Gemini to fix all ${openBugs.length} bug${openBugs.length === 1 ? "" : "s"}`
+              : resolvedDecisions.length > 0
+                ? `Sent all ${resolvedDecisions.length} owner decision${resolvedDecisions.length === 1 ? "" : "s"} to Gemini`
+                : `Asked Gemini to fix & blind-verify all ${openBugs.length} bug${openBugs.length === 1 ? "" : "s"}`;
           setFeedbackBanner(
             "success",
-            "Fix Request Sent ✓",
-            `Asked Gemini to fix & blind-verify all ${openBugs.length} bug${openBugs.length === 1 ? "" : "s"}`,
-            "Gemini is applying surgical patches and running independent blind verification now. This screen updates automatically.",
+            resolvedDecisions.length > 0 ? "Decisions & Fixes Sent ✓" : "Fix Request Sent ✓",
+            bannerTitle,
+            "Gemini is applying your choices and surgical patches, then running independent blind verification now. This screen updates automatically.",
             true
           );
-          showToast(`Sent fix request for ${openBugs.length} bug(s) to thread ✓`, "success");
+          showToast(bannerTitle + " ✓", "success");
         }
         return outcome === "sent" || outcome === "deduped";
       },
@@ -6558,6 +6921,17 @@ function bindEvents(): void {
 
   document.querySelectorAll<HTMLElement>("[data-ec-fix-cause]").forEach((btn) => {
     btn.addEventListener("click", () => {
+      const p0 = uiState.payload;
+      const decs: any[] = p0?.errorChecker?.humanSummary?.decisionsNeeded || [];
+      const unanswered = decs.filter((d: any) => {
+        const picked = uiState.ec.decisionSelections[d.id];
+        return !(picked && normalizeEcDecisionOptions(d).some((o) => o.id === picked));
+      }).length;
+      if (unanswered > 0) {
+        jumpToFirstUnansweredDecision();
+        showToast(`Choose an option for ${unanswered} decision${unanswered === 1 ? "" : "s"} above first.`, "error");
+        return;
+      }
       const cause = btn.dataset.ecFixCause || "";
       const title = btn.dataset.ecFixTitle || cause;
       if (!cause) return;

@@ -6,6 +6,7 @@ import {
   fmtElapsed,
   getPlatformToolCopy,
   guardedBtn,
+  renderGeminiSummaryBox,
   renderLaunchingCard,
   renderLiveProgressBar,
   safeHex,
@@ -20,6 +21,52 @@ export interface EcUiState {
   drawerTabIndex: number;
   compareSplit: number;
   pixelZoom: boolean;
+  decisionSelections: Record<string, string>;
+}
+
+export interface EcDecisionOption {
+  id: string;
+  label: string;
+  recommended: boolean;
+  isDefer?: boolean;
+  rulingText: string;
+}
+
+export function normalizeEcDecisionOptions(dec: any): EcDecisionOption[] {
+  if (Array.isArray(dec?.options) && dec.options.length > 0) {
+    return dec.options.map((o: any, idx: number) => ({
+      id: String(o?.id || `opt-${idx}`),
+      label: String(o?.label || o?.text || `Option ${idx + 1}`),
+      recommended: Boolean(o?.recommended),
+      isDefer: Boolean(o?.isDefer),
+      rulingText: String(o?.rulingText || o?.label || o?.text || `Option ${idx + 1}`),
+    }));
+  }
+  if (Array.isArray(dec?.actions) && dec.actions.length > 0) {
+    return dec.actions.map((a: any, idx: number) => ({
+      id: String(a?.key || `act-${idx}`),
+      label: String(a?.label || `Option ${idx + 1}`).replace(/\s*→\s*$/, ""),
+      recommended: a?.tone === "primary" || idx === 0,
+      isDefer: /skip|park|leave/i.test(String(a?.label || "")),
+      rulingText: String(a?.prompt || a?.label || ""),
+    }));
+  }
+  return [
+    {
+      id: "approve",
+      label: "Apply Gemini's recommended resolution",
+      recommended: true,
+      isDefer: false,
+      rulingText: "Apply Gemini's recommended resolution.",
+    },
+    {
+      id: "skip",
+      label: "Skip for now (leave untouched)",
+      recommended: false,
+      isDefer: true,
+      rulingText: "Skip for now — leave untouched.",
+    },
+  ];
 }
 
 function pmStatusPill(status: string): { label: string; cls: string; glyphCls: string; glyph: string } {
@@ -43,7 +90,8 @@ export function renderErrorCheckerWorkspace(
   ui: EcUiState,
   canMessage: boolean,
   guard: ActionGuardState = EMPTY_GUARD,
-  lastSentNote = ""
+  lastSentNote = "",
+  suppressCompleteBar = false
 ): string {
   const ec = payload.errorChecker;
   const wf = payload.workflow;
@@ -205,6 +253,44 @@ export function renderErrorCheckerWorkspace(
       : typeof ts.percentDisplay === "number" && Number.isFinite(ts.percentDisplay)
         ? ts.percentDisplay
         : null;
+  const scanFinishedComplete = Boolean(
+    !suppressCompleteBar && !isRunningState && (ts.isDone || ts.scanComplete || openRealIssues.length > 0)
+  );
+  const decisionChoices = ui.decisionSelections || {};
+  const normalizedDecisions = decisionsNeeded.map((dec: any) => {
+    const options = normalizeEcDecisionOptions(dec);
+    const pickedId = decisionChoices[dec.id] || "";
+    const pickedOpt = options.find((o) => o.id === pickedId) || null;
+    const recommendedOpt = options.find((o) => o.recommended) || options[0] || null;
+    return { dec, options, pickedOpt, recommendedOpt };
+  });
+  const selectedDecisionCount = normalizedDecisions.filter((x) => Boolean(x.pickedOpt)).length;
+  const unansweredDecisionCount = Math.max(0, normalizedDecisions.length - selectedDecisionCount);
+  const hasDecisions = normalizedDecisions.length > 0;
+  const hasUnansweredDecisions = hasDecisions && unansweredDecisionCount > 0;
+  const allDecisionsChosen = hasDecisions && unansweredDecisionCount === 0;
+  const allMatchingRecommended =
+    allDecisionsChosen &&
+    normalizedDecisions.every((x) => x.pickedOpt && x.recommendedOpt && x.pickedOpt.id === x.recommendedOpt.id);
+
+  const unifiedFixLabel =
+    hasDecisions && openRealIssues.length > 0
+      ? `Apply ${normalizedDecisions.length} Decision${normalizedDecisions.length === 1 ? "" : "s"} & Fix All ${openRealIssues.length} Bug${openRealIssues.length === 1 ? "" : "s"} →`
+      : hasDecisions
+        ? `Send All ${normalizedDecisions.length} Decision${normalizedDecisions.length === 1 ? "" : "s"} →`
+        : `Fix All ${openRealIssues.length} Bug${openRealIssues.length === 1 ? "" : "s"} Now →`;
+
+  const completeBarLabel = hasUnansweredDecisions
+    ? openRealIssues.length > 0
+      ? `All ${openRealIssues.length} Bug${openRealIssues.length === 1 ? "" : "s"} Identified — Pick ${unansweredDecisionCount} Decision${unansweredDecisionCount === 1 ? "" : "s"} Below to Unlock Fixing`
+      : `Error Check Complete — Pick ${unansweredDecisionCount} Decision${unansweredDecisionCount === 1 ? "" : "s"} Below to Send`
+    : allDecisionsChosen
+      ? `All ${normalizedDecisions.length} Decision${normalizedDecisions.length === 1 ? "" : "s"} Picked — Click "${unifiedFixLabel}"`
+      : openRealIssues.length > 0
+        ? `All ${openRealIssues.length} Bug${openRealIssues.length === 1 ? "" : "s"} Identified — Click "Fix All ${openRealIssues.length} Bug${openRealIssues.length === 1 ? "" : "s"} Now →" Above`
+        : ts.state === "completed_clean"
+          ? "All Verification Checks & Blind Audits Passed"
+          : "Error Identification Complete";
   const liveProgressHtml = isRunningState
     ? renderLiveProgressBar({
         label: actForEc?.step || (ts.state === "running" ? ts.badgeText : "") || "Error Checker is running live…",
@@ -215,21 +301,40 @@ export function renderErrorCheckerWorkspace(
         etaText: actForEc?.etaText,
         steps: actForEc?.steps,
       })
-    : "";
+    : scanFinishedComplete
+      ? `
+        <div class="mf-complete-progress-box" role="status" aria-live="polite">
+          <div class="mf-complete-progress-head">
+            <span class="mf-complete-progress-label">✓ ${esc(completeBarLabel)}</span>
+            <span class="mf-status-pill mf-pill-success">100% Complete</span>
+          </div>
+          <div class="mf-progress-track mf-progress-track--complete" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="100" aria-label="${esc(completeBarLabel)}">
+            <div class="mf-progress-fill mf-progress-fill--complete" style="width:100%;"></div>
+          </div>
+        </div>
+      `
+      : "";
   const effectiveActionTitle =
     actForEc && ts.state !== "running"
       ? "Nothing needed from you right now — Gemini is running this check"
-      : ts.userActionTitle || "";
+      : !isRunningState && hasUnansweredDecisions
+        ? `Pick your choices on ${unansweredDecisionCount} remaining decision${unansweredDecisionCount === 1 ? "" : "s"} below first`
+        : !isRunningState && allDecisionsChosen
+          ? `All ${normalizedDecisions.length} decision${normalizedDecisions.length === 1 ? "" : "s"} selected — click "${unifiedFixLabel}"`
+          : ts.userActionTitle || "";
   const effectiveActionText =
     actForEc && ts.state !== "running"
       ? "Live progress is streaming above. Updated findings, fix plans, and verification results will appear here automatically."
-      : ts.userActionText || "";
-  const fixAllBtn = guardedBtn(
-    "ec-fix-all",
-    guard,
-    `Fix All ${openRealIssues.length} Bug${openRealIssues.length === 1 ? "" : "s"} Now →`,
-    { busyText: "Starting Fixes…", sentText: "Sent Fix Request", sendsPrompt: true }
-  );
+      : !isRunningState && hasUnansweredDecisions
+        ? `Gemini locks test & spec files so fixes can't weaken your tests without approval. Pick an option on each card below — or click "Use Recommended for All" — to unlock "${unifiedFixLabel}".`
+        : !isRunningState && allDecisionsChosen
+          ? `Your ${normalizedDecisions.length} decision${normalizedDecisions.length === 1 ? "" : "s"}${openRealIssues.length > 0 ? ` and all ${openRealIssues.length} bug fix${openRealIssues.length === 1 ? "" : "es"}` : ""} will be sent together in one prompt so Gemini applies everything cleanly.`
+          : ts.userActionText || "";
+  const fixAllBtn = guardedBtn("ec-fix-all", guard, unifiedFixLabel, {
+    busyText: hasDecisions ? "Sending Decisions & Fixes…" : "Starting Fixes…",
+    sentText: hasDecisions ? "Sent to Gemini" : "Sent Fix Request",
+    sendsPrompt: true,
+  });
   const continueBtn = guardedBtn(
     "ec-ask-continue",
     guard,
@@ -241,9 +346,11 @@ export function renderErrorCheckerWorkspace(
     ? ""
     : isRunningState
       ? ""
-      : openRealIssues.length > 0
-        ? `<button type="button" class="mf-btn mf-btn-primary ${fixAllBtn.extraCls}" id="btn-ec-fix-all" ${fixAllBtn.attrs}>${fixAllBtn.html}</button>`
-        : `<button type="button" class="mf-btn ${ts.isDone ? "mf-btn-frosted" : "mf-btn-primary"} ${continueBtn.extraCls}" id="btn-ec-ask-continue" ${continueBtn.attrs}>${continueBtn.html}</button>`;
+      : hasUnansweredDecisions
+        ? `<button type="button" class="mf-btn mf-btn-warning-gate" id="btn-ec-jump-decisions" data-ec-jump-decisions="true">Choose ${unansweredDecisionCount} Decision${unansweredDecisionCount === 1 ? "" : "s"} Below First ↓</button>`
+        : openRealIssues.length > 0 || allDecisionsChosen
+          ? `<button type="button" class="mf-btn mf-btn-primary mf-btn-ready-cta ${fixAllBtn.extraCls}" id="btn-ec-fix-all" ${fixAllBtn.attrs}>${fixAllBtn.html}</button>`
+          : `<button type="button" class="mf-btn ${ts.isDone ? "mf-btn-frosted" : "mf-btn-primary"} ${continueBtn.extraCls}" id="btn-ec-ask-continue" ${continueBtn.attrs}>${continueBtn.html}</button>`;
 
   const plansReady =
     ts.state === "completed_clean" ||
@@ -269,6 +376,17 @@ export function renderErrorCheckerWorkspace(
             : "pending",
     },
   ];
+
+  const rawGeminiSummary = (() => {
+    const isLaunchMsg = (s: unknown) =>
+      typeof s === "string" && /^\s*(?:starting|launching|initializing|running preflight)\b/i.test(s);
+    const candidates = [agentNote?.note, lastCompleted?.detail, hs?.latestSummary];
+    for (const c of candidates) {
+      const txt = typeof c === "string" ? c.trim() : "";
+      if (txt && !isLaunchMsg(txt) && txt !== ts.subtext) return txt;
+    }
+    return "";
+  })();
 
   const heroHtml = `
     <div class="mf-status-hero mf-status-hero--${heroTone}">
@@ -330,15 +448,7 @@ export function renderErrorCheckerWorkspace(
           : ""
       }
 
-      ${
-        !isRunningState
-          ? agentNote?.note && agentNote.note !== ts.subtext
-            ? `<div class="mf-agent-note-box"><strong>Latest Gemini Summary:</strong> ${esc(agentNote.note)}</div>`
-            : lastCompleted?.detail && lastCompleted.detail !== ts.subtext
-              ? `<div class="mf-agent-note-box"><strong>Latest Gemini Summary:</strong> ${esc(lastCompleted.detail)}</div>`
-              : ""
-          : ""
-      }
+      ${!isRunningState && rawGeminiSummary ? renderGeminiSummaryBox(rawGeminiSummary) : ""}
 
       <div class="mf-hero-metrics">
         <div class="mf-hero-metric ${openRealIssues.length > 0 ? "mf-hero-metric--warn" : "mf-hero-metric--ok"}">
@@ -359,15 +469,23 @@ export function renderErrorCheckerWorkspace(
           <span class="mf-hero-metric-val">${fixedClusters.length} fix${fixedClusters.length === 1 ? "" : "es"}</span>
           <span class="mf-hero-metric-sub">${fixedClusters.length > 0 ? "Blind-reviewed &amp; live-verified ✓" : "Waiting for first verified patch"}</span>
         </div>
-        <div class="mf-hero-metric ${decisionsNeeded.length > 0 ? "mf-hero-metric--warn" : "mf-hero-metric--ok"}">
+        <div class="mf-hero-metric ${hasUnansweredDecisions ? "mf-hero-metric--warn" : "mf-hero-metric--ok"}">
           <span class="mf-hero-metric-lbl">Waiting On You</span>
-          <span class="mf-hero-metric-val">${decisionsNeeded.length} item${decisionsNeeded.length === 1 ? "" : "s"}</span>
+          <span class="mf-hero-metric-val">${
+            hasDecisions
+              ? allDecisionsChosen
+                ? `${normalizedDecisions.length}/${normalizedDecisions.length} picked ✓`
+                : `${selectedDecisionCount}/${normalizedDecisions.length} picked`
+              : "0 items"
+          }</span>
           <span class="mf-hero-metric-sub">${
-            decisionsNeeded.length > 0
-              ? "Choose an option below to proceed"
-              : totalStyleLintNotices > 0
-                ? `${styleLintGroups.length} grouped style notice${styleLintGroups.length === 1 ? "" : "s"}`
-                : "Nothing blocking on you ✓"
+            hasUnansweredDecisions
+              ? `Pick ${unansweredDecisionCount} more below to unlock Fix`
+              : allDecisionsChosen
+                ? "All choices ready to send ✓"
+                : totalStyleLintNotices > 0
+                  ? `${styleLintGroups.length} grouped style notice${styleLintGroups.length === 1 ? "" : "s"}`
+                  : "Nothing blocking on you ✓"
           }</span>
         </div>
       </div>
@@ -378,56 +496,106 @@ export function renderErrorCheckerWorkspace(
 
   if (ui.view === "overview") {
     const decisionsCardHtml =
-      decisionsNeeded.length > 0
+      hasDecisions
         ? `
-        <div class="mf-card">
-          <div class="mf-section-head" style="flex-wrap:nowrap;align-items:flex-start;">
-            <div style="min-width:0;flex:1;">
-              <h3 class="mf-section-title">Decisions Waiting On You (${decisionsNeeded.length})</h3>
-              <p class="mf-section-sub">Gemini paused before changing locked tests or ambiguous rules. Pick what you want on each item — one click sends your choice straight to the chat thread.</p>
+        <div class="mf-card" id="ec-decisions-section">
+          <div class="mf-section-head" style="flex-wrap:wrap;align-items:flex-start;gap:10px;">
+            <div style="min-width:240px;flex:1;">
+              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:4px;">
+                <h3 class="mf-section-title" style="margin:0;">Decisions Needed Before Fixing (${selectedDecisionCount}/${normalizedDecisions.length} Picked)</h3>
+                <span class="mf-status-pill ${allDecisionsChosen ? "mf-pill-success" : "mf-pill-warning"}">
+                  ${allDecisionsChosen ? "All Picked ✓" : `${unansweredDecisionCount} Remaining`}
+                </span>
+              </div>
+              <p class="mf-section-sub" style="margin:0;">
+                Error Checker locks test and spec files so AI can't cheat failing checks by deleting tests. Confirm each conflict below — or click <strong>Use Recommended for All</strong> — then send everything together in one step.
+              </p>
             </div>
-            <span class="mf-status-pill mf-pill-warning">Action Needed</span>
+            ${
+              !isRunningState
+                ? `<button type="button" class="mf-btn ${allMatchingRecommended ? "mf-btn-frosted" : "mf-btn-primary"} mf-btn-compact" id="btn-ec-select-all-rec">
+                    ${allMatchingRecommended ? "✓ Recommended Selected" : "✓ Use Recommended for All"}
+                  </button>`
+                : ""
+            }
           </div>
           <div style="display:flex;flex-direction:column;gap:12px;">
-            ${decisionsNeeded
-              .map(
-                (dec: any) => `
-                <div class="mf-decision-card">
-                  <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-                    <span class="mf-status-pill mf-pill-warning">${esc(dec.kind || "Decision")}</span>
-                    <strong style="font-size:14px;color:var(--mf-ink-strong);">${esc(dec.title)}</strong>
+            ${normalizedDecisions
+              .map(({ dec, options, pickedOpt }, idx: number) => {
+                const isAnswered = Boolean(pickedOpt);
+                const lockedPaths: string[] = Array.isArray(dec.lockedPaths) ? dec.lockedPaths : [];
+                return `
+                  <div class="mf-decision-card ${isAnswered ? "mf-decision-card--answered" : ""}" data-ec-decision-card="${esc(dec.id)}">
+                    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+                      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0;">
+                        <span class="mf-status-pill ${isAnswered ? "mf-pill-success" : "mf-pill-warning"}">
+                          ${isAnswered ? `✓ #${idx + 1} Picked` : `Decision #${idx + 1}`}
+                        </span>
+                        <span class="mf-status-pill">${esc(dec.kind || "Locked Test / Spec")}</span>
+                        <strong style="font-size:14px;color:var(--mf-ink-strong);">${esc(dec.title)}</strong>
+                      </div>
+                    </div>
                     ${
-                      dec.cause &&
-                      String(dec.title || "").replace(/[\s_-]+/g, "").toLowerCase() !==
-                        String(dec.cause || "").replace(/[\s_-]+/g, "").toLowerCase()
-                        ? `<span class="mf-mono" style="font-size:11px;color:var(--mf-ink-muted);">${esc(dec.cause)}</span>`
+                      lockedPaths.length > 0
+                        ? `<div class="mf-decision-paths">
+                            <span class="mf-decision-path-lbl">Locked file${lockedPaths.length === 1 ? "" : "s"}:</span>
+                            ${lockedPaths
+                              .map((lp) => `<span class="mf-chip mf-mono mf-decision-path-chip">${esc(lp)}</span>`)
+                              .join("")}
+                          </div>`
                         : ""
                     }
+                    <div style="font-size:13px;color:var(--mf-ink-primary);line-height:1.55;">${esc(dec.summary)}</div>
+                    <div class="mf-decision-options" role="radiogroup" aria-label="${esc(dec.title)}">
+                      ${options
+                        .map((opt) => {
+                          const isSelected = pickedOpt?.id === opt.id;
+                          return `
+                            <button
+                              type="button"
+                              role="radio"
+                              aria-checked="${isSelected ? "true" : "false"}"
+                              class="mf-decision-opt ${isSelected ? "is-selected" : ""} ${opt.isDefer ? "is-defer" : ""}"
+                              data-ec-pick-decision="${esc(dec.id)}"
+                              data-ec-pick-option="${esc(opt.id)}"
+                            >
+                              <span class="mf-decision-radio" aria-hidden="true">${isSelected ? "✓" : ""}</span>
+                              <span class="mf-decision-opt-label">${esc(opt.label)}</span>
+                              ${
+                                opt.recommended
+                                  ? `<span class="mf-status-pill mf-pill-success mf-decision-rec-pill">Recommended</span>`
+                                  : ""
+                              }
+                            </button>
+                          `;
+                        })
+                        .join("")}
+                    </div>
                   </div>
-                  <div style="font-size:13px;color:var(--mf-ink-primary);line-height:1.5;">${esc(dec.summary)}</div>
-                  ${
-                    dec.recommendation
-                      ? `<div style="font-size:12px;color:var(--mf-ink-secondary);line-height:1.45;"><strong>Why it's asking you:</strong> ${esc(dec.recommendation)}</div>`
-                      : ""
-                  }
-                  <div class="mf-action-grid" style="margin-top:2px;">
-                    ${(dec.actions || [])
-                      .map((act: any) => {
-                        const b = guardedBtn(act.key, guard, esc(act.label), {
-                          busyText: "Sending…",
-                          sentText: "Decision Sent",
-                          sendsPrompt: canMessage,
-                        });
-                        const cls = act.tone === "primary" ? "mf-btn-primary" : "mf-btn-frosted";
-                        return `<button type="button" class="mf-btn ${cls} ${b.extraCls}" data-ec-decision-prompt="${esc(act.prompt)}" data-ec-decision-key="${esc(act.key)}" ${b.attrs}>${b.html}</button>`;
-                      })
-                      .join("")}
-                  </div>
-                </div>
-              `
-              )
+                `;
+              })
               .join("")}
           </div>
+          ${
+            !isRunningState && canMessage
+              ? `
+              <div class="mf-decision-footer">
+                <div class="mf-decision-footer-note">
+                  ${
+                    hasUnansweredDecisions
+                      ? `Pick <strong>${unansweredDecisionCount} more option${unansweredDecisionCount === 1 ? "" : "s"}</strong> above (or click <strong>Use Recommended for All</strong>) to unlock sending.`
+                      : `All <strong>${normalizedDecisions.length} decision${normalizedDecisions.length === 1 ? "" : "s"}</strong> selected ✓ — clicking sends your rulings${openRealIssues.length > 0 ? ` and all ${openRealIssues.length} bug fixes` : ""} in one prompt.`
+                  }
+                </div>
+                ${
+                  hasUnansweredDecisions
+                    ? `<button type="button" class="mf-btn mf-btn-primary" disabled aria-disabled="true">Pick ${unansweredDecisionCount} More Decision${unansweredDecisionCount === 1 ? "" : "s"} to Unlock →</button>`
+                    : `<button type="button" class="mf-btn mf-btn-primary mf-btn-ready-cta ${fixAllBtn.extraCls}" data-ec-fix-all="true" ${fixAllBtn.attrs}>${fixAllBtn.html}</button>`
+                }
+              </div>
+            `
+              : ""
+          }
         </div>
       `
         : "";
@@ -473,7 +641,9 @@ export function renderErrorCheckerWorkspace(
             </div>
             ${
               !isRunningState && canMessage
-                ? `<button type="button" class="mf-btn mf-btn-primary ${fixAllBtn.extraCls}" data-ec-fix-all="true" ${fixAllBtn.attrs}>${fixAllBtn.html}</button>`
+                ? hasUnansweredDecisions
+                  ? `<button type="button" class="mf-btn mf-btn-warning-gate" data-ec-jump-decisions="true">Choose ${unansweredDecisionCount} Decision${unansweredDecisionCount === 1 ? "" : "s"} Above First ↑</button>`
+                  : `<button type="button" class="mf-btn mf-btn-primary ${allDecisionsChosen ? "mf-btn-ready-cta" : ""} ${fixAllBtn.extraCls}" data-ec-fix-all="true" ${fixAllBtn.attrs}>${fixAllBtn.html}</button>`
                 : `<span class="mf-status-pill mf-pill-royal">${isRunningState ? "Fixing Now…" : `${openRealIssues.length} Open`}</span>`
             }
           </div>
@@ -507,7 +677,9 @@ export function renderErrorCheckerWorkspace(
                         <button type="button" class="mf-btn mf-btn-frosted" data-ec-inspect="${esc(ri.cause)}">Inspect Evidence${ri.evidenceCount ? ` (${ri.evidenceCount})` : ""}</button>
                         ${
                           canMessage && !isRunningState
-                            ? `<button type="button" class="mf-btn mf-btn-primary ${fixOneBtn.extraCls}" data-ec-fix-cause="${esc(ri.cause)}" data-ec-fix-title="${esc(ri.title)}" ${fixOneBtn.attrs}>${fixOneBtn.html}</button>`
+                            ? hasUnansweredDecisions
+                              ? `<button type="button" class="mf-btn mf-btn-frosted" disabled aria-disabled="true" title="Pick options on the ${unansweredDecisionCount} decision(s) above first">Pick Decisions First</button>`
+                              : `<button type="button" class="mf-btn mf-btn-primary ${fixOneBtn.extraCls}" data-ec-fix-cause="${esc(ri.cause)}" data-ec-fix-title="${esc(ri.title)}" ${fixOneBtn.attrs}>${fixOneBtn.html}</button>`
                             : ""
                         }
                       </div>
@@ -926,7 +1098,7 @@ export function renderErrorCheckerWorkspace(
 
     <div class="mf-section-head">
       <div class="mf-pill-track" data-soft-refract="true" data-radius="9999" data-blur="16" data-disp="6">
-        <button type="button" class="mf-pill-item" data-ec-view="overview" data-active="${ui.view === "overview"}">Summary &amp; Next Steps${decisionsNeeded.length > 0 ? ` (${decisionsNeeded.length})` : ""}</button>
+        <button type="button" class="mf-pill-item" data-ec-view="overview" data-active="${ui.view === "overview"}">Summary &amp; Next Steps${unansweredDecisionCount > 0 ? ` (${unansweredDecisionCount})` : ""}</button>
         <button type="button" class="mf-pill-item" data-ec-view="checklist" data-active="${ui.view === "checklist"}">All Raw Checks (${issues.length})</button>
         ${
           (k.protected_total || 0) > 0 || (s.baseline_matrix?.rows?.length || 0) > 0

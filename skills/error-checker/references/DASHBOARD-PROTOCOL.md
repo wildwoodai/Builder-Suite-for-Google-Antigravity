@@ -12,12 +12,12 @@ Every Error Checker run opens and updates the unified **Builder Suite native Ant
      "screen": "error-checker",
      "subview": "overview",
      "projectPath": "<projectDir>",
-     "note": "<short plain-English summary or recommendation>"
+     "note": "- <short bullet 1 (<=100 chars)>\n- <short bullet 2>\n- <short bullet 3>"
    })
    ```
 2. **Stream Project-Scoped Live Activity:**
    - Call `bs_update_progress` with `projectPath`, `tool: "error-checker"`, `phase`, `message`, `detail`, and `percent` (`0–100`) during active work. Activity is stored strictly per project (`activities/<sha16>.json`) so concurrent threads on other apps never bleed across.
-   - **Always close cleanly when done or waiting on the user:** call `bs_update_progress({ projectPath: "<dir>", tool: "error-checker", done: true, phase: "Complete — Waiting on Review", message: "<concise summary of verified fixes and decisions waiting>" })` AND refresh `open_builder_suite({ screen: "error-checker", note: "<plain-English recommendation>" })`.
+   - **Always close cleanly when done or waiting on the user:** call `bs_update_progress({ projectPath: "<dir>", tool: "error-checker", done: true, phase: "Complete — Waiting on Review", message: "- <bullet 1: fixes verified>\n- <bullet 2: checks passed>\n- <bullet 3: what's waiting on user>" })` AND refresh `open_builder_suite({ screen: "error-checker", note: "- <2–4 short direct bullets, <=100 chars each — never a dense paragraph>" })`.
 3. **Human-First Default View (`Summary & Next Steps`):**
    - Renders a plain-English **Status Hero** (never misleading raw percentages), front-and-center **Decisions Waiting On You** with guarded 1-click buttons, **What To Do Next**, **What Gemini Already Fixed & Verified**, collapsible rule-grouped style/lint notices, and 1-click `Open Visual Report ↗` / `View Patch Diff ↗` aux-pane openers.
    - Detailed views (**Issues & Fixes**, **Pillars & Tests**, **Evidence & Ledger**) remain 1 click away for deep technical inspection.

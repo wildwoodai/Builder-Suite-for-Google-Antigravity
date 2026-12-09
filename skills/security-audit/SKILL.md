@@ -120,7 +120,7 @@ When the user asks to implement the recommended fixes (e.g., **Implement Phase 0
 4. Mark verified closures (both automated and agentic) with `sec_update_finding({ projectPath, fingerprint, status: "fixed", note: "<verification summary>" })`.
 5. Lock the updated clean snapshot via `sec_save_baseline({ projectPath })` so future releases automatically catch security regressions.
 6. **Lock & Learn:** Add regression tests locking each fixed vulnerability class (e.g., unauthenticated `401`, cross-tenant `403/404`, invalid HMAC rejection, CSP/security-header assertions) and record concise repo security guardrails (`AGENTS.md` / `/learn` or `.qa/master-qa-loop/diff-rules.json`).
-7. Complete live progress via `bs_update_progress({ tool: "security-audit", done: true, phase: "Complete", step: "Security audit & verification complete" })` and refresh `open_builder_suite({ screen: "security-audit", subview: "findings", note: "<plain-English grade, closed/remaining summary, and next step>" })`.
+7. Complete live progress via `bs_update_progress({ tool: "security-audit", done: true, phase: "Complete", step: "Security audit & verification complete" })` and refresh `open_builder_suite({ screen: "security-audit", subview: "findings", note: "- Grade & score\n- Closed vs. remaining issues\n- Recommended next step" })` (2–4 short bullets, <= 100 chars each — never prose paragraphs).
 
 ---
 

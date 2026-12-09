@@ -665,7 +665,7 @@ function summarizeLedgerEntry(e) {
     case 'phase': return `Round ${d.round ?? 0} → ${d.phase}${d.active_cause ? ` (${d.active_cause})` : ''}${d.detail ? `: ${d.detail}` : ''}`;
     case 'fix-plan': return `Planned fix for ${d.cause}: ${(d.steps || []).length} step(s), ${(d.around_checks || []).length} around-check(s)`;
     case 'fix-attempt': return `Fix attempt #${d.attempt ?? 1} for ${d.cause}: ${d.status}${d.rollback_reason ? ` — rolled back: ${d.rollback_reason}` : ''}`;
-    case 'fix-parked': return `Parked ${d.cause} (${d.reason_code}): ${d.summary}`;
+    case 'fix-parked': return `Parked ${d.cause} (${d.reason_code}): ${d.summary || d.decision_needed || d.reason || 'Needs decision'}`;
     case 'f2p-proof': return `Pre-fix failure proof recorded for ${d.cause || d.row || d.ref}`;
     case 'fixture-check': return `Detector calibration checked ${(d.fixtures || []).length} fixture(s)`;
     case 'loop-exit': return `Loop exit: ${d.exit}${d.summary ? ` — ${d.summary}` : ''}`;
@@ -1080,9 +1080,11 @@ export function buildDashboardState({
       parkedByCause.set(d.cause, {
         round: d.round ?? e._round,
         reason_code: d.reason_code || 'EXHAUSTED_ATTEMPTS',
-        summary: d.summary || '',
+        summary: d.summary || d.decision_needed || d.reason || '',
+        locked_path: d.locked_path || '',
+        options: Array.isArray(d.options) ? d.options : [],
         attempts_tried: d.attempts_tried ?? 0,
-        decision_needed: d.decision_needed || 'Review evidence and record a ruling.',
+        decision_needed: d.decision_needed || d.summary || 'Review evidence and record a ruling.',
         recommended_command: d.recommended_command || `/master-qa-loop decide`,
       });
     } else if (e.type === 'f2p-proof' && (d.cause || d.row || d.ref)) {

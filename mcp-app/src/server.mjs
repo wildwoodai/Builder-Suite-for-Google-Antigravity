@@ -460,7 +460,9 @@ async function main() {
         note: z
           .string()
           .optional()
-          .describe("Optional plain-English update or recommendation shown directly to the user in the Builder Suite UI."),
+          .describe(
+            "Optional concise bulleted summary shown in the Builder Suite UI. MUST be 2–4 short newline-separated bullets ('- ...', max ~100 chars each, direct to the point — never a dense prose paragraph)."
+          ),
       },
       _meta: {
         ui: { resourceUri: APP_URI },
@@ -700,9 +702,22 @@ async function main() {
         title: z.string().optional(),
         phase: z.string().optional().describe("Alias for title/current phase."),
         step: z.string().optional(),
-        message: z.string().optional().describe("Plain-English status update or completion summary."),
-        detail: z.string().optional(),
-        summary: z.string().optional().describe("Alias for detail."),
+        message: z
+          .string()
+          .optional()
+          .describe(
+            "Concise status update or completion summary. When done=true, format as 2–4 short newline-separated bullets ('- ...', max ~100 chars each) — direct to the point, no prose paragraphs."
+          ),
+        detail: z
+          .string()
+          .optional()
+          .describe(
+            "Optional concise detail. When done=true, use 2–4 short newline-separated bullets ('- ...', max ~100 chars each) rather than a prose paragraph."
+          ),
+        summary: z
+          .string()
+          .optional()
+          .describe("Alias for detail. Use 2–4 short newline-separated bullets ('- ...', max ~100 chars each)."),
         etaText: z.string().optional(),
         percent: z.number().min(0).max(100).optional(),
         verdict: z.string().optional().describe("Optional completion verdict (e.g. completed, needs_user, blocked)."),

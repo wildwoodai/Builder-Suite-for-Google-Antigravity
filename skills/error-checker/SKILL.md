@@ -95,7 +95,7 @@ WEB_SUITE="$HOME/.gemini/config/plugins/builder-suite/engines/error-checker/scri
      ```
      Ensure every fixed root-cause bug class is locked with a regression test (closing any `regressionTestAudit` gaps), a `.qa/master-qa-loop/diff-rules.json` guardrail, and a concise `AGENTS.md` / `/learn` rule.
 4. **Final Verification & Honest Report:**
-   - Run `mqa verify-ledger`, `mqa check`, `mqa report`, clear live activity with `bs_update_progress(tool="error-checker", done=true, ...)`, and refresh `open_builder_suite({ screen: "error-checker", note: "<clear plain-English summary and next step>" })`.
+   - Run `mqa verify-ledger`, `mqa check`, `mqa report`, clear live activity with `bs_update_progress(tool="error-checker", done=true, ...)`, and refresh `open_builder_suite({ screen: "error-checker", note: "- <short bullet 1>\n- <short bullet 2>\n- <short bullet 3>" })` using **2–4 crisp bullets (<= 100 chars each)** — never a prose paragraph.
 
 ---
 

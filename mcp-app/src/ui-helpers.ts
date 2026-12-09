@@ -334,6 +334,162 @@ export function renderLiveProgressBar(opts: {
   `;
 }
 
+export interface SummaryBulletsResult {
+  bullets: string[];
+  truncated: boolean;
+  fullText: string;
+}
+
+const ABBREV_SENTINEL = "\u0001";
+
+function splitSafeSentences(text: string): string[] {
+  const protectedText = text.replace(/\b(e\.g|i\.e|vs|etc|No|Dr|Mr|Mrs|Ms|St)\./gi, (m) => m.slice(0, -1) + ABBREV_SENTINEL);
+  const parts = protectedText
+    .split(/(?<=[.!?])\s+(?=[A-Z0-9])/)
+    .map((s) => s.replaceAll(ABBREV_SENTINEL, ".").trim())
+    .filter(Boolean);
+  const expanded: string[] = [];
+  for (const p of parts) {
+    if (p.length > 155 && p.includes("; ")) {
+      // Split top-level semicolon clauses outside parentheses
+      let depth = 0;
+      let start = 0;
+      let didSplit = false;
+      for (let i = 0; i < p.length; i++) {
+        const ch = p[i];
+        if (ch === "(") depth++;
+        else if (ch === ")" && depth > 0) depth--;
+        else if (depth === 0 && ch === ";" && p[i + 1] === " ") {
+          const seg = p.slice(start, i).trim();
+          if (seg) expanded.push(seg);
+          start = i + 2;
+          didSplit = true;
+        }
+      }
+      if (didSplit) {
+        const tail = p.slice(start).trim();
+        if (tail) expanded.push(tail);
+        continue;
+      }
+    }
+    expanded.push(p);
+  }
+  return expanded;
+}
+
+function tightenSummaryBullet(raw: string, maxChars: number): { text: string; trimmed: boolean } {
+  let s = raw
+    .replace(/^(?:[-*•▸▹✓✔→]+|\d+[.)])\s*/, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  let trimmed = false;
+
+  // Compact verbose status boilerplate into direct plain English
+  s = s
+    .replace(/^Exited cleanly as NEEDS_YOU(?:\s+pending)?\s*/i, "Waiting on you: ")
+    .replace(/^Stopping at Round \d+(?:\/\d+)? as NEEDS_YOU(?:\s+because)?\s*/i, "Waiting on you: ")
+    .replace(/\bwere independently verified clean by blind [a-z0-9_-]+/gi, "verified clean")
+    .replace(/\bwere independently verified clean with\b/gi, "verified clean —")
+    .replace(/\bwith independent blind [a-z0-9_-]+ and blind [a-z0-9_-]+ audits\b/gi, "with blind QA audits");
+
+  // Drop long parenthetical asides (>= 24 chars inside) when bullet is still long
+  if (s.length > 105) {
+    const stripped = s
+      .replace(/\s*\([^()]{24,}\)/g, "")
+      .replace(/\s{2,}/g, " ")
+      .replace(/\s+([,;:])/g, "$1")
+      .replace(/\s+\.(?=\s|$)/g, ".")
+      .trim();
+    if (stripped.length < s.length) {
+      s = stripped;
+      trimmed = true;
+    }
+  }
+
+  s = s.replace(/[.]+$/, "").trim();
+
+  if (s.length > maxChars) {
+    const slice = s.slice(0, maxChars - 1);
+    const lastComma = slice.lastIndexOf(", ");
+    const lastSpace = slice.lastIndexOf(" ");
+    const cut = lastComma >= Math.floor(maxChars * 0.58) ? lastComma : lastSpace >= Math.floor(maxChars * 0.55) ? lastSpace : slice.length;
+    s = `${slice.slice(0, cut).replace(/[,;:\s]+$/, "")}…`;
+    trimmed = true;
+  }
+
+  return { text: s, trimmed };
+}
+
+export function extractConciseSummaryBullets(
+  rawText: string,
+  opts: { maxBullets?: number; maxBulletChars?: number } = {}
+): SummaryBulletsResult {
+  const maxBullets = opts.maxBullets ?? 4;
+  const maxBulletChars = opts.maxBulletChars ?? 135;
+  const fullText = String(rawText || "").trim();
+  if (!fullText) return { bullets: [], truncated: false, fullText: "" };
+
+  let rawItems: string[] = [];
+  const lines = fullText
+    .split(/\r?\n+/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+
+  if (lines.length >= 2) {
+    rawItems = lines;
+  } else if (fullText.includes(" • ")) {
+    rawItems = fullText
+      .split(/\s+•\s+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+  } else {
+    rawItems = splitSafeSentences(fullText);
+  }
+
+  let truncated = rawItems.length > maxBullets;
+  const bullets: string[] = [];
+  const seen = new Set<string>();
+  for (const item of rawItems) {
+    if (bullets.length >= maxBullets) break;
+    const { text, trimmed } = tightenSummaryBullet(item, maxBulletChars);
+    if (!text) continue;
+    const norm = text.toLowerCase();
+    if (seen.has(norm)) continue;
+    seen.add(norm);
+    if (trimmed) truncated = true;
+    bullets.push(text);
+  }
+
+  return { bullets, truncated, fullText };
+}
+
+export function renderGeminiSummaryBox(
+  rawText: string,
+  opts: { label?: string; maxBullets?: number; maxBulletChars?: number } = {}
+): string {
+  const { bullets, truncated, fullText } = extractConciseSummaryBullets(rawText, opts);
+  if (bullets.length === 0) return "";
+  const label = opts.label || "Latest Gemini Summary";
+  return `
+    <div class="mf-agent-note-box">
+      <div class="mf-agent-note-head">
+        <span class="mf-agent-note-title">${esc(label)}</span>
+      </div>
+      <ul class="mf-agent-note-list">
+        ${bullets.map((b) => `<li>${esc(b)}</li>`).join("")}
+      </ul>
+      ${
+        truncated
+          ? `<details class="mf-agent-note-more">
+              <summary>Show full details</summary>
+              <div class="mf-agent-note-full">${esc(fullText)}</div>
+            </details>`
+          : ""
+      }
+    </div>
+  `;
+}
+
 export function renderLaunchingCard(opts: {
   toolBadge: string;
   title: string;
@@ -430,7 +586,11 @@ export function renderLaunchingCard(opts: {
 
       <div>
         <h3 class="mf-section-title" style="font-size:16.5px;">${esc(headline)}</h3>
-        <p class="mf-section-sub">${esc(subDetail)}</p>
+        ${
+          hasDoneBrief && subDetail && (subDetail.includes("\n") || subDetail.length > 140)
+            ? renderGeminiSummaryBox(subDetail, { label: "Latest Gemini Summary" })
+            : `<p class="mf-section-sub">${esc(subDetail)}</p>`
+        }
       </div>
 
       ${

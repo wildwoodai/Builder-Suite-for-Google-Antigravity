@@ -5348,17 +5348,23 @@ export class BuilderSuiteManager {
   }
 
   ecSynthesizeHumanSummary(target, rawState) {
-    const ACRONYMS = new Set(["UI", "CTA", "DB", "CSS", "API", "URL", "HTTP", "WCAG", "IOS", "SQL", "PBT", "TLA", "404", "FPS", "DOM", "AX", "CLI", "SDK", "JWT", "SSR", "SPA", "PWA", "DPI", "HDR", "SDR"]);
+    const ACRONYMS = new Set(["UI", "CTA", "DB", "CSS", "API", "URL", "HTTP", "WCAG", "IOS", "SQL", "PBT", "TLA", "404", "FPS", "DOM", "AX", "CLI", "SDK", "JWT", "SSR", "SPA", "PWA", "DPI", "HDR", "SDR", "E2E", "SUT", "ACH", "QA", "HTML", "JSON"]);
     const humanizeCause = (raw) => {
       const cleaned = String(raw || "")
-        .replace(/^CAUSE[-_]/i, "")
+        .replace(/^(?:CAUSE|PARKED)[-_]+/i, "")
+        .replace(/([a-zA-Z])(\d+)$/g, (m, a, d) => (a.length >= 2 ? `${a} ${d}` : m))
         .replace(/[-_]+/g, " ")
+        .replace(/\b(tier)(\d+)\b/gi, "$1 $2")
         .trim();
       if (!cleaned) return "Unnamed Issue";
       return cleaned
         .split(/\s+/)
         .map((w) => {
           const up = w.toUpperCase();
+          if (up === "TOS") return "ToS";
+          if (up === "TLA") return "TLA+";
+          if (up === "AND") return "&";
+          if (/^V\d+(?:\.\d+)?$/.test(up)) return w.toLowerCase();
           if (ACRONYMS.has(up) || /^[A-Z]\d{1,2}$/.test(up)) return up;
           return w.charAt(0).toUpperCase() + w.slice(1).toLowerCase();
         })
@@ -5606,11 +5612,29 @@ export class BuilderSuiteManager {
           const cause = String(data.cause || "").trim();
           if (!cause) continue;
           const meta = metaByCause.get(cause);
+          const rawDecisionNeeded = String(data.decision_needed || data.question || data.detail || "").trim();
+          const rawSummary = String(data.summary || data.reason || "").trim();
+          const summaryText =
+            rawSummary && rawDecisionNeeded && rawSummary.toLowerCase() !== rawDecisionNeeded.toLowerCase()
+              ? `${rawSummary} ${rawDecisionNeeded}`
+              : rawDecisionNeeded || rawSummary || "Needs your decision before changing a locked test or spec file.";
+          const lockedPaths = String(data.locked_path || data.file || "")
+            .split(",")
+            .map((p) => p.trim())
+            .filter(Boolean);
+          const rawOptions = Array.isArray(data.options)
+            ? data.options
+                .map((o) => (typeof o === "string" ? o.trim() : String(o?.label || o?.text || "").trim()))
+                .filter(Boolean)
+            : [];
           parkedMap.set(cause, {
             cause,
-            humanTitle: meta?.title || humanizeCause(cause),
+            humanTitle: String(data.title || "").trim() || meta?.title || humanizeCause(cause),
             reasonCode: String(data.reason_code || "NEEDS_DECISION"),
-            summary: String(data.summary || data.reason || "Needs your decision before changing locked test/spec."),
+            summary: summaryText,
+            lockedPaths,
+            rawOptions,
+            recommendedCommand: String(data.recommended_command || "").trim(),
             round: rd.round,
             ts: entry.ts || null,
           });
@@ -5681,53 +5705,100 @@ export class BuilderSuiteManager {
     const decisionsNeeded = [];
     const seenDecisionKeys = new Set();
 
+    const isDeferOptionLabel = (txt) =>
+      /\b(keep\b.*\b(unchanged|as-is|untouched)|leave\b.*\b(parked|untouched|as-is)|skip\b|defer\b|do nothing)\b/i.test(
+        String(txt || "")
+      );
+
     for (const pk of parkedMap.values()) {
       seenDecisionKeys.add(pk.cause);
-      const isSpecDrift = /AMBIGUOUS|SPEC|DRIFT|TEST/i.test(pk.reasonCode) || /locked/i.test(pk.summary);
+      const isSpecDrift =
+        /AMBIGUOUS|SPEC|DRIFT|TEST|CONFLICT/i.test(pk.reasonCode) ||
+        /locked/i.test(pk.summary) ||
+        (Array.isArray(pk.lockedPaths) && pk.lockedPaths.length > 0);
+      let options = [];
+      if (Array.isArray(pk.rawOptions) && pk.rawOptions.length > 0) {
+        options = pk.rawOptions.map((raw, idx) => {
+          const isRec = /\(\s*recommended\s*\)/i.test(raw) || /\brecommended\b/i.test(raw);
+          const cleanLabel = raw.replace(/\s*\(\s*recommended\s*\)\s*/gi, "").trim() || raw;
+          const isDefer = isDeferOptionLabel(cleanLabel);
+          return {
+            id: `opt-${idx}`,
+            label: cleanLabel,
+            recommended: isRec,
+            isDefer,
+            rulingText: cleanLabel,
+          };
+        });
+        if (!options.some((o) => o.recommended) && options.length > 0 && !options[0].isDefer) {
+          options[0].recommended = true;
+        }
+        if (!options.some((o) => o.isDefer)) {
+          options.push({
+            id: "skip",
+            label: "Skip for now (leave both untouched)",
+            recommended: false,
+            isDefer: true,
+            rulingText: "Skip for now — leave both the locked test/spec and production code untouched.",
+          });
+        }
+      } else if (isSpecDrift) {
+        options = [
+          {
+            id: "update-test",
+            label: "Update the locked test/spec to match the new app code",
+            recommended: true,
+            isDefer: false,
+            rulingText: "Confirmed: the new production behavior is intentional. Update the locked test/spec to match and re-verify.",
+          },
+          {
+            id: "keep-spec",
+            label: "Keep the original test/spec and change the app code instead",
+            recommended: false,
+            isDefer: false,
+            rulingText: "Keep the original locked test/spec expectation and update production code to match it.",
+          },
+          {
+            id: "skip",
+            label: "Skip for now (leave untouched)",
+            recommended: false,
+            isDefer: true,
+            rulingText: "Leave this item skipped for now without editing the locked test or code.",
+          },
+        ];
+      } else {
+        options = [
+          {
+            id: "approve",
+            label: "Apply Gemini's recommended resolution",
+            recommended: true,
+            isDefer: false,
+            rulingText: "Approved — proceed with the recommended resolution.",
+          },
+          {
+            id: "skip",
+            label: "Skip for now (leave untouched)",
+            recommended: false,
+            isDefer: true,
+            rulingText: "Skip this item for now.",
+          },
+        ];
+      }
+
+      const kindLabel = /CONFLICT/i.test(pk.reasonCode)
+        ? "Spec Conflict"
+        : isSpecDrift
+          ? "Locked Test / Spec"
+          : "Decision Needed";
       decisionsNeeded.push({
         id: `parked:${pk.cause}`,
         cause: pk.cause,
-        kind: isSpecDrift ? "Locked Test / Spec Decision" : "Decision Needed",
+        kind: kindLabel,
         title: pk.humanTitle,
         summary: pk.summary,
-        recommendation: isSpecDrift
-          ? "Gemini kept the locked test untouched for safety. Confirm whether you want the locked test updated to match the new production behavior, or keep the old expectation."
-          : "Review the details and tell Gemini how you'd like to proceed.",
-        actions: isSpecDrift
-          ? [
-              {
-                key: `dec:${pk.cause}:update-test`,
-                label: "Update Locked Test to Match Code →",
-                tone: "primary",
-                prompt: `[Builder Suite Decision · ${pk.cause}] Confirmed: the new production behavior is intentional. Please update the locked test/harness to match (${pk.summary}) and re-verify.`,
-              },
-              {
-                key: `dec:${pk.cause}:keep-spec`,
-                label: "Keep Original Spec (Change Code)",
-                tone: "frosted",
-                prompt: `[Builder Suite Decision · ${pk.cause}] Keep the original locked test expectation and update production code to match it instead (${pk.summary}).`,
-              },
-              {
-                key: `dec:${pk.cause}:skip`,
-                label: "Leave Parked for Now",
-                tone: "frosted",
-                prompt: `[Builder Suite Decision · ${pk.cause}] Leave this item parked/skipped for now and proceed without editing the locked test.`,
-              },
-            ]
-          : [
-              {
-                key: `dec:${pk.cause}:approve`,
-                label: "Approve Recommended Action →",
-                tone: "primary",
-                prompt: `[Builder Suite Decision · ${pk.cause}] Approved — proceed with the recommended resolution for ${pk.cause}: ${pk.summary}`,
-              },
-              {
-                key: `dec:${pk.cause}:skip`,
-                label: "Skip For Now",
-                tone: "frosted",
-                prompt: `[Builder Suite Decision · ${pk.cause}] Skip ${pk.cause} for now.`,
-              },
-            ],
+        lockedPaths: Array.isArray(pk.lockedPaths) ? pk.lockedPaths : [],
+        recommendation: "",
+        options,
       });
     }
 
@@ -5745,39 +5816,59 @@ export class BuilderSuiteManager {
       const key = String(item.cause || item.id || `inbox-${idx}`);
       if (seenDecisionKeys.has(key)) continue;
       seenDecisionKeys.add(key);
-      const actions = [];
+      const options = [];
       if (item.copy_confirm) {
-        actions.push({
-          key: `inbox:${idx}:confirm`,
-          label: "Confirm & Apply →",
-          tone: "primary",
-          prompt: `[Error Checker Owner Ruling] Please apply this ruling: \`${item.copy_confirm}\``,
+        options.push({
+          id: "confirm",
+          label: "Confirm & apply ruling",
+          recommended: true,
+          isDefer: false,
+          rulingText: `Apply ruling: \`${item.copy_confirm}\``,
         });
       }
       if (item.copy_spot) {
-        actions.push({
-          key: `inbox:${idx}:spot`,
-          label: "Spot-Check Only",
-          tone: "frosted",
-          prompt: `[Error Checker Owner Ruling] Please apply this ruling: \`${item.copy_spot}\``,
+        options.push({
+          id: "spot",
+          label: "Spot-check only",
+          recommended: options.length === 0,
+          isDefer: false,
+          rulingText: `Apply ruling: \`${item.copy_spot}\``,
         });
       }
       if (item.copy_waive) {
-        actions.push({
-          key: `inbox:${idx}:waive`,
-          label: "Approve Waiver",
-          tone: "frosted",
-          prompt: `[Error Checker Owner Ruling] Please apply this ruling: \`${item.copy_waive}\``,
+        options.push({
+          id: "waive",
+          label: "Approve waiver",
+          recommended: false,
+          isDefer: false,
+          rulingText: `Apply ruling: \`${item.copy_waive}\``,
         });
       }
+      if (options.length === 0) {
+        options.push({
+          id: "approve",
+          label: "Confirm & proceed",
+          recommended: true,
+          isDefer: false,
+          rulingText: "Confirmed — proceed with recommended resolution.",
+        });
+      }
+      options.push({
+        id: "skip",
+        label: "Skip for now",
+        recommended: false,
+        isDefer: true,
+        rulingText: "Skip this item for now.",
+      });
       decisionsNeeded.push({
         id: `inbox:${key}`,
         cause: key,
         kind: item._kind || "Owner Decision",
         title: item.title || humanizeCause(key),
         summary: item.detail || item.question || item.summary || "Waiting for your confirmation.",
-        recommendation: "Pick an option below to send your decision directly to your active thread.",
-        actions,
+        lockedPaths: item.locked_path ? String(item.locked_path).split(",").map((p) => p.trim()).filter(Boolean) : [],
+        recommendation: "",
+        options,
       });
     }
 
@@ -5933,6 +6024,23 @@ export class BuilderSuiteManager {
     );
     const isDraftMode = Boolean(rawState?.meta?.draft);
 
+    const isStaleLaunchNote = (txt) =>
+      typeof txt === "string" && /^\s*(?:starting|launching|initializing|running preflight)\b/i.test(txt);
+    const nonLaunchAgentNote = agentNote?.note && !isStaleLaunchNote(agentNote.note) ? agentNote.note : "";
+    const nonLaunchLoopReason = latestLoopExit?.reason && !isStaleLaunchNote(latestLoopExit.reason) ? latestLoopExit.reason : "";
+    const nonLaunchCompletedDetail =
+      lastCompleted?.detail && !isStaleLaunchNote(lastCompleted.detail) ? lastCompleted.detail : "";
+    const latestSummary = nonLaunchAgentNote || nonLaunchCompletedDetail || nonLaunchLoopReason || "";
+
+    const roundNum = rawState?.status?.round ?? 0;
+    const conciseRunLine = (fallback) => {
+      const bits = [`Round ${roundNum} complete`];
+      if (fixedClusters.length > 0) bits.push(`${fixedClusters.length} fix${fixedClusters.length === 1 ? "" : "es"} verified`);
+      if (openRealIssues.length > 0) bits.push(`${openRealIssues.length} bug${openRealIssues.length === 1 ? "" : "s"} identified`);
+      if (decisionsNeeded.length > 0) bits.push(`${decisionsNeeded.length} decision${decisionsNeeded.length === 1 ? "" : "s"} waiting`);
+      return bits.length > 1 ? `${bits.join(" · ")}.` : fallback;
+    };
+
     let truthfulStatus;
     if (isActivelyRunning) {
       truthfulStatus = {
@@ -5950,6 +6058,7 @@ export class BuilderSuiteManager {
             ? `Gemini is actively working through the ${openRealIssues.length} bug${openRealIssues.length === 1 ? "" : "s"} listed below and will verify every fix automatically. This screen updates live when finished or if your input is needed.`
             : "Gemini is actively running verification checks on your app. This panel will update automatically once findings or fixes are ready.",
         isDone: false,
+        scanComplete: false,
         percentDisplay: act.percent ?? 15,
       };
     } else if (finishedCleanBySignals) {
@@ -5962,56 +6071,74 @@ export class BuilderSuiteManager {
             ? `All Done — ${fixedClusters.length} Bug${fixedClusters.length === 1 ? "" : "s"} Fixed & Independently Verified ✓`
             : "All Done — Zero Blocking Bugs Found ✓",
         subtext:
-          agentNote?.note ||
-          lastCompleted?.detail ||
-          latestLoopExit?.reason ||
-          "Every verification check and independent blind audit passed with zero regressions.",
+          fixedClusters.length > 0
+            ? conciseRunLine("Every verification check and independent blind audit passed with zero regressions.")
+            : "Every verification check and independent blind audit passed with zero regressions.",
         userActionTitle: fixedClusters.length > 0 ? "Ready for your review & terminal commit" : "No fixes needed — ready to ship",
         userActionText:
           fixedClusters.length > 0
             ? "All verified fixes are applied cleanly to your working tree (Builder Suite never commits automatically). Review what Gemini fixed below, inspect the patch diff if you'd like, and commit in your terminal when ready."
             : "All automated checks and blind verification passed cleanly. You're good to go.",
         isDone: true,
+        scanComplete: true,
         percentDisplay: 100,
       };
     } else if (decisionsNeeded.length > 0 || exitCode === "NEEDS_YOU") {
+      const hasOpenBugs = openRealIssues.length > 0;
+      const bugPhrase = `${openRealIssues.length} Bug${openRealIssues.length === 1 ? "" : "s"}`;
+      const decPhrase = `${decisionsNeeded.length} Decision${decisionsNeeded.length === 1 ? "" : "s"}`;
       truthfulStatus = {
         state: "completed_needs_you",
-        badgeText: decisionsNeeded.length > 0 ? `Action Needed · ${decisionsNeeded.length} Decision${decisionsNeeded.length === 1 ? "" : "s"}` : "Finished · Your Review Needed",
+        badgeText: hasOpenBugs
+          ? decisionsNeeded.length > 0
+            ? `Scan Complete · ${decPhrase} & ${bugPhrase}`
+            : `Scan Complete · ${bugPhrase} Ready to Fix`
+          : decisionsNeeded.length > 0
+            ? `Scan Complete · ${decPhrase} Needed`
+            : "Finished · Your Review Needed",
         tone: "warning",
-        headline:
-          fixedClusters.length > 0 && decisionsNeeded.length > 0
-            ? `Run Complete — ${fixedClusters.length} Fix${fixedClusters.length === 1 ? "" : "es"} Verified · ${decisionsNeeded.length} Decision${decisionsNeeded.length === 1 ? "" : "s"} Waiting on You`
+        headline: hasOpenBugs
+          ? `Error Check Complete — ${bugPhrase} Identified${fixedClusters.length > 0 ? ` · ${fixedClusters.length} Fix${fixedClusters.length === 1 ? "" : "es"} Verified` : ""}${decisionsNeeded.length > 0 ? ` · ${decPhrase}` : ""}`
+          : fixedClusters.length > 0 && decisionsNeeded.length > 0
+            ? `Run Complete — ${fixedClusters.length} Fix${fixedClusters.length === 1 ? "" : "es"} Verified · ${decPhrase} Waiting on You`
             : decisionsNeeded.length > 0
-              ? `Action Needed — ${decisionsNeeded.length} Decision${decisionsNeeded.length === 1 ? "" : "s"} Waiting on You`
+              ? `Action Needed — ${decPhrase} Waiting on You`
               : "Run Complete — Ready for Your Review & Sign-Off",
-        subtext:
-          latestLoopExit?.reason ||
-          agentNote?.note ||
-          lastCompleted?.detail ||
-          "Automated checks finished. Review the items below and pick your next step.",
-        userActionTitle: decisionsNeeded.length > 0 ? "Choose an option on each decision card below" : "Review the report below and commit when ready",
-        userActionText:
-          decisionsNeeded.length > 0
-            ? "Gemini paused before touching locked tests or ambiguous specs. One click on your preferred option sends your choice straight to Gemini to wrap up."
+        subtext: hasOpenBugs
+          ? conciseRunLine(`Error identification is 100% complete (Round ${roundNum}).`)
+          : conciseRunLine("Automated checks finished. Pick your options below and send them in one step."),
+        userActionTitle: hasOpenBugs
+          ? decisionsNeeded.length > 0
+            ? `Pick your choices on the ${decPhrase.toLowerCase()} below to unlock "Fix All ${bugPhrase}"`
+            : `Click "Fix All ${bugPhrase} Now →" above to apply & verify fixes`
+          : decisionsNeeded.length > 0
+            ? `Pick an option on each of the ${decPhrase.toLowerCase()} below, then click Send`
+            : "Review the report below and commit when ready",
+        userActionText: hasOpenBugs
+          ? decisionsNeeded.length > 0
+            ? `Error identification is 100% complete. Before Gemini fixes the ${bugPhrase.toLowerCase()}, pick an option on each locked test/spec card below (or click "Use Recommended for All" in 1 click) so everything is sent together in one prompt.`
+            : `All ${bugPhrase.toLowerCase()} have been identified with repair plans ready. Click the highlighted "Fix All ${bugPhrase} Now →" button above so Gemini can apply and live-verify every fix.`
+          : decisionsNeeded.length > 0
+            ? "Gemini paused before touching locked tests or specs. Pick an option for each item below (or click \"Use Recommended for All\") and send all choices together."
             : "Review the verified fixes below or ask Gemini to run a final check.",
         isDone: true,
+        scanComplete: true,
         percentDisplay: 100,
       };
     } else if (openRealIssues.length > 0) {
+      const bugPhrase = `${openRealIssues.length} Bug${openRealIssues.length === 1 ? "" : "s"}`;
       truthfulStatus = {
         state: "needs_fixes",
-        badgeText: `Report Ready · ${openRealIssues.length} Bug${openRealIssues.length === 1 ? "" : "s"} Need Fixing`,
+        badgeText: `Scan Complete · ${bugPhrase} Ready to Fix`,
         tone: "warning",
-        headline: `Found ${openRealIssues.length} Bug${openRealIssues.length === 1 ? "" : "s"} to Fix — Review Gemini's Plan Below`,
-        subtext:
-          agentNote?.note ||
-          `Error Checker identified ${openRealIssues.length} real defect${openRealIssues.length === 1 ? "" : "s"} in Round ${rawState?.status?.round ?? 0}. Review what's broken and what Gemini plans to do below.`,
-        userActionTitle: `Review the fix plan below & click "Fix All ${openRealIssues.length} Bugs Now →"`,
+        headline: `Error Check Complete — ${bugPhrase} Identified & Ready to Fix`,
+        subtext: conciseRunLine(`Error identification is 100% complete in Round ${roundNum}. Review Gemini's repair plan below.`),
+        userActionTitle: `Click "Fix All ${bugPhrase} Now →" above to fix all ${bugPhrase.toLowerCase()}`,
         userActionText:
-          "Each card below explains what is broken and the exact steps Gemini will take to fix and verify it. Click 'Fix All Bugs Now →' (or fix an individual bug) to proceed.",
+          `All ${bugPhrase.toLowerCase()} have been identified with step-by-step repair plans below. Click the highlighted "Fix All ${bugPhrase} Now →" button above (or fix an individual bug) to apply and live-verify the fixes.`,
         isDone: false,
-        percentDisplay: null,
+        scanComplete: true,
+        percentDisplay: 100,
       };
     } else {
       truthfulStatus = {
@@ -6022,10 +6149,11 @@ export class BuilderSuiteManager {
           fixedClusters.length > 0
             ? `${fixedClusters.length} Fix${fixedClusters.length === 1 ? "" : "es"} Verified So Far (Round ${rawState?.status?.round ?? 0})`
             : `QA Sweep Recorded (Round ${rawState?.status?.round ?? 0})`,
-        subtext: agentNote?.note || lastCompleted?.detail || "Review the findings below or ask Gemini to continue the QA loop.",
+        subtext: conciseRunLine("Review the findings below or ask Gemini to continue the QA loop."),
         userActionTitle: "Review findings or resume QA in thread",
         userActionText: "Click 'Ask Gemini to Continue QA →' above to finish remaining checks and blind verification.",
         isDone: false,
+        scanComplete: false,
         percentDisplay: null,
       };
     }
@@ -6044,12 +6172,18 @@ export class BuilderSuiteManager {
     } else {
       if (decisionsNeeded.length > 0) {
         recommendedNextSteps.push(
-          `Choose an option on each of the ${decisionsNeeded.length} decision card${decisionsNeeded.length === 1 ? "" : "s"} above so Gemini knows whether to update locked test expectations or keep the original spec.`
+          `Pick your preferred option on each of the ${decisionsNeeded.length} locked-test decision${decisionsNeeded.length === 1 ? "" : "s"} above (or click "Use Recommended for All" in 1 click).`
         );
       }
       if (openRealIssues.length > 0) {
         recommendedNextSteps.push(
-          `Review the ${openRealIssues.length} bug${openRealIssues.length === 1 ? "" : "s"} and Gemini's planned fix steps below, then click "Fix All ${openRealIssues.length} Bugs Now →" to apply and verify them.`
+          decisionsNeeded.length > 0
+            ? `Click "Apply ${decisionsNeeded.length} Decision${decisionsNeeded.length === 1 ? "" : "s"} & Fix All ${openRealIssues.length} Bug${openRealIssues.length === 1 ? "" : "s"} →" to send your choices and bug fixes to Gemini in a single step.`
+            : `Review the ${openRealIssues.length} bug${openRealIssues.length === 1 ? "" : "s"} and Gemini's planned fix steps below, then click "Fix All ${openRealIssues.length} Bugs Now →" to apply and verify them.`
+        );
+      } else if (decisionsNeeded.length > 0) {
+        recommendedNextSteps.push(
+          `Click "Send All ${decisionsNeeded.length} Decision${decisionsNeeded.length === 1 ? "" : "s"} →" to apply your rulings in a single step.`
         );
       }
       if (fixedClusters.length > 0) {
@@ -6083,6 +6217,7 @@ export class BuilderSuiteManager {
       styleLintGroups,
       totalStyleLintNotices,
       recommendedNextSteps,
+      latestSummary,
       reviewHtmlPath: latestReviewHtml,
       combinedPatchPath: latestCombinedPatch || latestFallbackPatch,
     };

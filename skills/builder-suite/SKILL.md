@@ -71,7 +71,7 @@ The user picks any combination of platform-applicable tools (all, subset, or sin
 
 ### Top-Bar Controls (`Refresh` & `Reset`) & Live Progress
 - **`Reset` (`bs_reset_session`):** Beside **`Refresh`** in the top bar; opens a confirmation modal that resets session setup, workflow, criteria/cloud/benchmark/security config, and refinement state back to **Screen 1** without deleting repository files, git branches, or saved campaign/audit history.
-- **Live Animated Progress Bars:** Always stream progress with `bs_update_progress` across detection, Grill Me+ study/spec compilation, builds, discovery/benchmarks/RL loops, QA rounds, and security scans.
+- **Live Animated Progress Bars & Concise Bullet Summaries:** Always stream progress with `bs_update_progress` across detection, Grill Me+ study/spec compilation, builds, discovery/benchmarks/RL loops, QA rounds, and security scans. Whenever passing completion summaries (`bs_update_progress(done=true)` `message`/`detail` or `open_builder_suite` `note`), write **2–4 short newline-separated bullets (`- ...`, <= 100 chars each)** directly to the point — never walls of prose.
 
 ---
 
