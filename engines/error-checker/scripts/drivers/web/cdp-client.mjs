@@ -137,11 +137,11 @@ export function reapOrphanedHeadlessChrome() {
     const cmd = m[3];
     allRows.push({ pid, ppid, cmd });
     if (ppid !== 1 || activeHeadlessProcs.has(pid)) continue;
-    if (!/(?:Chrome|Chromium|chrome-headless-shell)/i.test(cmd)) continue;
+    if (!/(?:Chrome|Chromium|chrome-headless-shell|Microsoft Edge|Brave Browser|msedge|brave)/i.test(cmd)) continue;
     const udm = cmd.match(/--user-data-dir=([^\s]+)/);
     if (!udm) continue;
     const profDir = udm[1];
-    if (isInsideTmp(profDir) && (cmd.includes('--headless') || cmd.includes('--type='))) {
+    if (isInsideTmp(profDir) && (cmd.includes('--headless') || cmd.includes('chrome-headless-shell') || cmd.includes('--type='))) {
       orphanRoots.add(pid);
       orphanProfileDirs.add(profDir);
     }
@@ -1076,6 +1076,9 @@ export async function launchChromeCdp(options = {}) {
   proc.once('exit', () => untrackHeadlessProc(proc.pid));
 
   const stderrRef = { text: '' };
+  proc.on('error', (err) => {
+    stderrRef.text += `\n[spawn error] ${err?.message || err}`;
+  });
   proc.stderr?.on('data', (chunk) => {
     stderrRef.text += chunk.toString('utf8');
     if (stderrRef.text.length > 64000) stderrRef.text = stderrRef.text.slice(-32000);
@@ -1184,8 +1187,17 @@ export async function launchPlaywrightAdapter(pwModule, options = {}) {
 
   const contextOpts = { viewport, deviceScaleFactor };
   if (recordVideo) contextOpts.recordVideo = recordVideo;
-  const context = await browser.newContext(contextOpts);
-  const page = await context.newPage();
+  let context;
+  let page;
+  try {
+    context = await browser.newContext(contextOpts);
+    page = await context.newPage();
+  } catch (setupErr) {
+    if (context) await context.close().catch(() => {});
+    await browser.close().catch(() => {});
+    if (Number.isInteger(pwPid) && pwPid > 1) untrackHeadlessProc(pwPid);
+    throw setupErr;
+  }
 
   // Attach CDP session for exact platform fonts & screencast parity
   let cdp = null;

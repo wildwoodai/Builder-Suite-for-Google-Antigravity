@@ -38497,10 +38497,10 @@ function reapOrphanedBuilderSuiteChrome() {
     const cmd = m2[3];
     rows.push({ pid, ppid, cmd });
     if (ppid !== 1 || activePdfChromeProcs.has(pid)) continue;
-    if (!/(?:Chrome|Chromium|chrome-headless-shell)/i.test(cmd)) continue;
+    if (!/(?:Chrome|Chromium|chrome-headless-shell|Microsoft Edge|Brave Browser|msedge|brave)/i.test(cmd)) continue;
     const udm = cmd.match(/--user-data-dir=([^\s]+)/);
     if (!udm) continue;
-    if (isInsideTmp(udm[1]) && (cmd.includes("--headless") || cmd.includes("--type="))) {
+    if (isInsideTmp(udm[1]) && (cmd.includes("--headless") || cmd.includes("chrome-headless-shell") || cmd.includes("--type="))) {
       orphanRoots.add(pid);
       orphanProfileDirs.add(udm[1]);
     }
@@ -39632,6 +39632,8 @@ async function exportOptimizerReportPdf({
       const child = process.platform === "win32" ? spawn("explorer.exe", [targetFile], { detached: true, stdio: "ignore", windowsHide: true }) : spawn(process.platform === "darwin" ? "open" : "xdg-open", [targetFile], {
         detached: true,
         stdio: "ignore"
+      });
+      child.on("error", () => {
       });
       child.unref();
       opened = true;
@@ -44680,7 +44682,7 @@ function inferAppDomainAndUserWaits(localPath, projState, detectedBenchmarks = [
   const hasExport = /\b(?:export|render|transcode|encode|download\s*pdf|generate\s*report|compile|bundle)\b/.test(corpus);
   const hasSearch = /\b(?:search|filter|query|autocomplete|browse|grid|gallery|index)\b/.test(corpus);
   const hasCheckout = /\b(?:checkout|cart|stripe|billing|payment|order)\b/.test(corpus);
-  const hasLoadingScreens = /\b(?:splash|loading[_-]?screen|loading[_-]?view|skeleton|shimmer|preloader|progress[_-]?overlay|spinner|loading\.tsx|suspense|bootstrap|init[_-]?screen)\b/.test(corpus);
+  const hasLoadingScreens = /(?:splash(?:screen|view)?|loading(?:screen|view|overlay|indicator|state|\.tsx|\.jsx)?|skeleton|shimmer|preloader|progress(?:overlay|view|ring)|activityindicator|suspense|init(?:screen|view))/i.test(corpus);
   let bestDomain = "general-app";
   let bestScore = 2;
   for (const [dom, sc] of Object.entries(scores)) {
@@ -45375,6 +45377,29 @@ var BuilderSuiteManager = class {
     if (folderPath && String(folderPath).trim()) {
       const resolvedFolder = canonicalPath6(String(folderPath).trim());
       const existing2 = this.readProjectState(resolvedFolder);
+      const isVerifiedDemo = Boolean(
+        existing2.sourceType === "demo" && existing2.localPath && sameCanonicalPath(existing2.localPath, this.ecDemoRoot) && sameCanonicalPath(resolvedFolder, this.ecDemoRoot)
+      );
+      if (isVerifiedDemo) {
+        if (preserveConfirmed) {
+          return existing2;
+        }
+        return this.saveProjectState(
+          {
+            ...existing2,
+            confirmed: Boolean(autoConfirm),
+            confirmedAt: autoConfirm ? existing2.confirmedAt || utcNow4() : null
+          },
+          { addToRecent: false, updateLastActive: true }
+        );
+      }
+      const sameExisting = Boolean(existing2.localPath && sameCanonicalPath(existing2.localPath, resolvedFolder));
+      if (preserveConfirmed && sameExisting && existing2.confirmed) {
+        if (!this.readContextMapSummary(resolvedFolder)) {
+          this._tryRefreshContextMap(existing2, resolvedFolder);
+        }
+        return existing2;
+      }
       const info = inspectLocalFolder(resolvedFolder);
       const sameProject = Boolean(existing2.localPath && sameCanonicalPath(existing2.localPath, info.localPath));
       const nextConfirmed = Boolean(autoConfirm || sameProject && preserveConfirmed && existing2.confirmed);
@@ -45396,6 +45421,12 @@ var BuilderSuiteManager = class {
       const sameProject = Boolean(
         existing2.githubSlug && info.githubSlug && existing2.githubSlug.toLowerCase() === info.githubSlug.toLowerCase()
       );
+      if (preserveConfirmed && sameProject && existing2.confirmed) {
+        if (existing2.localPath && !this.readContextMapSummary(existing2.localPath)) {
+          this._tryRefreshContextMap(existing2, existing2.localPath);
+        }
+        return existing2;
+      }
       const nextConfirmed = Boolean(autoConfirm || sameProject && preserveConfirmed && existing2.confirmed);
       const saved = this.saveProjectState(
         {
@@ -47029,9 +47060,11 @@ var BuilderSuiteManager = class {
         return true;
       }
     }
-    const tmpRoot = canonicalPath6(os3.tmpdir());
-    if (tmpRoot && isInsideRoot6(normCamp, tmpRoot) && !sameCanonicalPath(normCamp, tmpRoot)) {
-      return true;
+    for (const rawTmp of [os3.tmpdir(), "/tmp"]) {
+      const tmpRoot = canonicalPath6(rawTmp);
+      if (tmpRoot && isInsideRoot6(normCamp, tmpRoot) && !sameCanonicalPath(normCamp, tmpRoot)) {
+        return true;
+      }
     }
     return false;
   }
@@ -47158,7 +47191,7 @@ var BuilderSuiteManager = class {
     for (const parentDir of scratchParents) {
       if (!isDir(parentDir)) continue;
       try {
-        for (const ent of fs7.readdirSync(parentDir, { withFileTypes: true }).slice(0, 80)) {
+        for (const ent of fs7.readdirSync(parentDir, { withFileTypes: true }).slice(0, 500)) {
           if (!ent.isDirectory() || ent.isSymbolicLink()) continue;
           const sib = path7.join(parentDir, ent.name);
           consider(sib);
@@ -47842,8 +47875,10 @@ var BuilderSuiteManager = class {
     }
     const now = utcNow4();
     const explicitModeOnly = input2?.mode !== void 0 && input2?.useRecommendedPackage === void 0 && input2?.includeCustom === void 0;
-    const nextUseRecommended = input2?.useRecommendedPackage !== void 0 ? Boolean(input2.useRecommendedPackage) : explicitModeOnly && String(input2.mode).toLowerCase() === "existing" ? false : prev.useRecommendedPackage;
-    const nextIncludeCustom = input2?.includeCustom !== void 0 ? Boolean(input2.includeCustom) : explicitModeOnly && String(input2.mode).toLowerCase() === "existing" ? false : prev.includeCustom;
+    const explicitModeLower = explicitModeOnly ? String(input2.mode || "").toLowerCase() : "";
+    const explicitBuildsHarness = explicitModeLower === "build-custom" || explicitModeLower === "both";
+    const nextUseRecommended = input2?.useRecommendedPackage !== void 0 ? Boolean(input2.useRecommendedPackage) : explicitModeLower === "existing" ? false : explicitBuildsHarness && !prev.useRecommendedPackage && !prev.includeCustom && !input2?.customWorkflow && !(Array.isArray(input2?.proposedFiles) && input2.proposedFiles.length > 0) ? true : prev.useRecommendedPackage;
+    const nextIncludeCustom = input2?.includeCustom !== void 0 ? Boolean(input2.includeCustom) : explicitModeLower === "existing" ? false : explicitBuildsHarness && !nextUseRecommended && !prev.includeCustom ? true : prev.includeCustom;
     const unlockingToNonLocked = Boolean(
       allowUnlock && input2?.status && String(input2.status).trim().toLowerCase() !== "locked"
     );
@@ -50605,6 +50640,7 @@ var BuilderSuiteManager = class {
         }
         if (patched) writeJsonAtomic(demoDiscPath, demoDisc);
       }
+      const pyOkCmd = `${JSON.stringify(py.bin)} -c "print('ok')"`;
       runDd([
         "init",
         "--campaign-dir",
@@ -50620,15 +50656,15 @@ var BuilderSuiteManager = class {
         "--direction",
         "maximize",
         "--true-eval-cmd",
-        "swift test --filter TimelineBench",
+        pyOkCmd,
         "--correctness-cmd",
-        "swift test",
+        pyOkCmd,
         "--surrounding-check-cmd",
-        "swift test --filter SurroundingFeatures",
+        pyOkCmd,
         "--ui-check-cmd",
-        "swift test --filter UIParity",
+        pyOkCmd,
         "--quality-check-cmd",
-        "swift test --filter BitExactHash",
+        pyOkCmd,
         "--has-ui",
         "--allowlist",
         "Sources/",
@@ -50642,12 +50678,16 @@ var BuilderSuiteManager = class {
         "3",
         "--force"
       ]);
+      const baseSnapObj = JSON.parse(
+        runDd(["snapshot", "--campaign-dir", optDemoDir, "--worktree", dummyRepo, "--label", "baseline"])
+      );
+      const demoBaseHash = baseSnapObj.snapshot_hash;
       runDd([
         "record-baseline",
         "--campaign-dir",
         optDemoDir,
         "--baseline-snapshot-hash",
-        "base0001k9a4",
+        demoBaseHash,
         "--surrounding-features",
         JSON.stringify([
           { id: "feat_cmdk", name: "Cmd+K Command Palette", verified_on_baseline: true },
@@ -50666,7 +50706,7 @@ var BuilderSuiteManager = class {
           "--target-id",
           "baseline",
           "--snapshot-hash",
-          "base0001k9a4",
+          demoBaseHash,
           "--score",
           sc,
           "--func-verified",
@@ -50727,11 +50767,19 @@ var BuilderSuiteManager = class {
         "--includes-regression-smoke",
         "--includes-quality-guard"
       ]);
-      for (const [sh, yScore, trueScore] of [
-        ["snap_1a_pool", 58.2, "58.4"],
-        ["snap_1b_prefetch", 71, "71.5"],
-        ["snap_2_combined", 85.8, "86.1"]
+      let finalDemoWinHash = demoBaseHash;
+      for (const [label, srcLine, yScore, trueScore] of [
+        ["snap_1a_pool", "// v1: 12-slot MTLTexture ring buffer\n", 58.2, "58.4"],
+        ["snap_1b_prefetch", "// v2: ring buffer + deterministic seek prefetch\n", 71, "71.5"],
+        ["snap_2_combined", "// v3: ring buffer + seek prefetch + NEON blend\n", 85.8, "86.1"]
       ]) {
+        writeTextAtomic(path7.join(dummyRepo, "Sources", "Engine", "RenderLoop.swift"), srcLine);
+        const snapObj = JSON.parse(
+          runDd(["snapshot", "--campaign-dir", optDemoDir, "--worktree", dummyRepo, "--label", label])
+        );
+        const sh = snapObj.snapshot_hash;
+        finalDemoWinHash = sh;
+        runDd(["verify-iteration", "--campaign-dir", optDemoDir, "--snapshot-hash", sh, "--worktree", dummyRepo]);
         runDd(["record-yardstick-eval", "--campaign-dir", optDemoDir, "--yardstick-id", "y_metal_pool", "--worker-id", "w1", "--snapshot-hash", sh, "--score", String(yScore)]);
         runDd(["record-eval", "--campaign-dir", optDemoDir, "--target-id", "timeline_scrub_fps", "--yardstick-id", "y_metal_pool", "--snapshot-hash", sh, "--score", trueScore, "--func-verified", "--ui-verified", "--quality-verified", "--seconds", "18"]);
       }
@@ -50740,7 +50788,7 @@ var BuilderSuiteManager = class {
         "--campaign-dir",
         optDemoDir,
         "--snapshot-hash",
-        "snap_2_combined",
+        finalDemoWinHash,
         "--target-id",
         "timeline_scrub_fps",
         "--title",
@@ -51245,7 +51293,10 @@ var BuilderSuiteManager = class {
       const highlights = [];
       if (featureBuilder?.hasContract) {
         const reqs = Array.isArray(featureBuilder.ledger?.requirements) ? featureBuilder.ledger.requirements : [];
-        const doneReqs = reqs.filter((r2) => r2.status === "verified" || r2.status === "done").length;
+        const doneReqs = reqs.filter((r2) => {
+          const st = String(r2.status || "").toUpperCase();
+          return st === "PASS" || st === "VERIFIED" || st === "DONE";
+        }).length;
         highlights.push(
           `Feature Builder: ${featureBuilder.ledger?.title || "Active contract"}${reqs.length > 0 ? ` (${doneReqs}/${reqs.length} verified)` : ""}`
         );
@@ -51584,7 +51635,7 @@ async function main() {
     if (canonRoots.length > 0) {
       return `roots:${canonRoots.map((r2) => r2.toLowerCase()).sort().join("|")}`;
     }
-    return "";
+    return "stdio:default";
   };
   const rememberSessionProject = (extra, projectScope, attachedRoots = []) => {
     const bucket = sessionScopeBucket(extra, attachedRoots);
@@ -51606,6 +51657,9 @@ async function main() {
     const validRoots = (attachedRoots || []).filter((r2) => typeof r2 === "string" && r2.trim());
     const bucket = sessionScopeBucket(extra, validRoots);
     const remembered = bucket && sessionProjectMap.has(bucket) ? sessionProjectMap.get(bucket) : "";
+    const rememberedIsDemo = Boolean(
+      remembered && manager.ecDemoRoot && !isRemoteScopeString(remembered) && (sameCanonicalPath(remembered, manager.ecDemoRoot) || isInsideRoot6(remembered, manager.ecDemoRoot))
+    );
     if (explicitScope && String(explicitScope).trim()) {
       const clean = String(explicitScope).trim();
       const matchesDemo = Boolean(
@@ -51619,7 +51673,7 @@ async function main() {
             `Forbidden: cross-project scope mismatch \u2014 "${clean}" does not match the attached workspace roots or this conversation's confirmed project.`
           );
         }
-      } else if (!allowSwitchProject && validRoots.length === 0 && remembered) {
+      } else if (!allowSwitchProject && validRoots.length === 0 && remembered && !rememberedIsDemo) {
         const matchesRemembered = scopeMatchesAllowed(clean, remembered);
         if (!matchesRemembered && !matchesDemo) {
           throw new Error(
@@ -51627,19 +51681,17 @@ async function main() {
           );
         }
       }
-      if (allowSwitchProject || validRoots.length === 0 && !remembered) {
+      if (allowSwitchProject || validRoots.length === 0 && (!remembered || rememberedIsDemo)) {
         rememberSessionProject(extra, clean, validRoots);
       }
       return clean;
     }
-    if (validRoots.length > 0) {
-      if (!remembered) {
-        rememberSessionProject(extra, validRoots[0], validRoots);
-      }
-      return validRoots[0];
-    }
     if (remembered) {
       return remembered;
+    }
+    if (validRoots.length > 0) {
+      rememberSessionProject(extra, validRoots[0], validRoots);
+      return validRoots[0];
     }
     return null;
   };

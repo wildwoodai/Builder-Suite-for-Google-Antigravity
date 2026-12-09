@@ -123,10 +123,10 @@ export function reapOrphanedBuilderSuiteChrome() {
     const cmd = m[3];
     rows.push({ pid, ppid, cmd });
     if (ppid !== 1 || activePdfChromeProcs.has(pid)) continue;
-    if (!/(?:Chrome|Chromium|chrome-headless-shell)/i.test(cmd)) continue;
+    if (!/(?:Chrome|Chromium|chrome-headless-shell|Microsoft Edge|Brave Browser|msedge|brave)/i.test(cmd)) continue;
     const udm = cmd.match(/--user-data-dir=([^\s]+)/);
     if (!udm) continue;
-    if (isInsideTmp(udm[1]) && (cmd.includes("--headless") || cmd.includes("--type="))) {
+    if (isInsideTmp(udm[1]) && (cmd.includes("--headless") || cmd.includes("chrome-headless-shell") || cmd.includes("--type="))) {
       orphanRoots.add(pid);
       orphanProfileDirs.add(udm[1]);
     }
@@ -1493,6 +1493,7 @@ export async function exportOptimizerReportPdf({
               detached: true,
               stdio: "ignore",
             });
+      child.on("error", () => {});
       child.unref();
       opened = true;
     } catch {

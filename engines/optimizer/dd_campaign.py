@@ -51,6 +51,7 @@ import os
 import posixpath
 import random
 import re
+import shlex
 import statistics
 import subprocess
 import sys
@@ -502,13 +503,61 @@ def _compute_receipt_hash(receipt: Dict[str, Any]) -> str:
     return hashlib.sha256(raw).hexdigest()
 
 
+_DISALLOWED_SHELL_META = ("&&", "||", ";", "|", "`", "$(", ">", "<", "\n", "\r")
+
+
 def _run_gate_command(cmd: str, cwd: Path, timeout_sec: int = 300) -> Dict[str, Any]:
-    """Execute a verification gate command inside a worktree and return structured proof."""
+    """Execute a verification gate command safely (shell=False via shlex.split) inside a worktree."""
     t0 = time.monotonic()
+    raw_cmd = str(cmd or "").strip()
+    if not raw_cmd:
+        return {
+            "executed": False,
+            "command": raw_cmd,
+            "exit_code": 2,
+            "passed": False,
+            "elapsed_sec": 0.0,
+            "stdout_tail": "",
+            "stderr_tail": "Empty verification gate command.",
+        }
+    try:
+        argv = shlex.split(raw_cmd, posix=(os.name != "nt"))
+    except ValueError as exc:
+        return {
+            "executed": False,
+            "command": raw_cmd,
+            "exit_code": 2,
+            "passed": False,
+            "elapsed_sec": 0.0,
+            "stdout_tail": "",
+            "stderr_tail": f"Invalid command quoting: {exc}",
+        }
+    if not argv:
+        return {
+            "executed": False,
+            "command": raw_cmd,
+            "exit_code": 2,
+            "passed": False,
+            "elapsed_sec": 0.0,
+            "stdout_tail": "",
+            "stderr_tail": "Empty verification gate command.",
+        }
+    # Fail closed on standalone shell control operators (no shell=True execution)
+    for tok in argv:
+        if tok in _DISALLOWED_SHELL_META:
+            return {
+                "executed": False,
+                "command": raw_cmd,
+                "exit_code": 2,
+                "passed": False,
+                "elapsed_sec": 0.0,
+                "stdout_tail": "",
+                "stderr_tail": f"Shell control operator '{tok}' is not permitted in verification commands; point to a single executable or script file.",
+            }
     try:
         proc = subprocess.run(
-            cmd,
-            shell=True,
+            argv,
+            shell=False,
             cwd=str(cwd),
             capture_output=True,
             text=True,
@@ -518,18 +567,29 @@ def _run_gate_command(cmd: str, cwd: Path, timeout_sec: int = 300) -> Dict[str, 
         elapsed = round(time.monotonic() - t0, 3)
         return {
             "executed": True,
-            "command": cmd,
+            "command": raw_cmd,
             "exit_code": int(proc.returncode),
             "passed": proc.returncode == 0,
             "elapsed_sec": elapsed,
             "stdout_tail": (proc.stdout or "")[-1200:],
             "stderr_tail": (proc.stderr or "")[-1200:],
         }
+    except OSError as exc:
+        elapsed = round(time.monotonic() - t0, 3)
+        return {
+            "executed": True,
+            "command": raw_cmd,
+            "exit_code": 127,
+            "passed": False,
+            "elapsed_sec": elapsed,
+            "stdout_tail": "",
+            "stderr_tail": f"Failed to execute verification command: {exc}",
+        }
     except subprocess.TimeoutExpired as exc:
         elapsed = round(time.monotonic() - t0, 3)
         return {
             "executed": True,
-            "command": cmd,
+            "command": raw_cmd,
             "exit_code": 124,
             "passed": False,
             "elapsed_sec": elapsed,
@@ -5194,9 +5254,9 @@ CLI_JSON_SCHEMAS: Dict[str, Any] = {
         "--tradeoff-summary": "Optional campaign-level trade-off summary across selected criteria (performance, efficiency, cost).",
     },
     "record-baseline": {
-        "--features": [{"id": "feat_export", "description": "Lossless frame export", "check_cmd": "ctest -R export"}],
-        "--ui-views": [{"id": "main_window", "viewport": "1280x800", "screenshot": "baseline_artifacts/main.png"}],
-        "--quality-checks": [{"id": "bit_exact_decode", "metric": "MAD", "baseline_value": 0.0, "tolerance": 0.0}],
+        "--surrounding-features": [{"id": "feat_export", "name": "Lossless frame export", "check_cmd": "ctest -R export", "verified_on_baseline": True}],
+        "--ui-checks": [{"id": "main_window", "view": "Main Window", "viewport": "1280x800", "baseline_screenshot": "baseline_artifacts/main.png", "verified_on_baseline": True}],
+        "--quality-checks": [{"id": "bit_exact_decode", "output_artifact": "frames_sha256", "metric_or_hash": "MAD=0.0", "tolerance": "exact", "verified_on_baseline": True}],
     },
     "document-win": {
         "cli_example": (

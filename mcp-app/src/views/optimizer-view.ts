@@ -3387,7 +3387,7 @@ export function renderOptimizerWorkspace(
     const pts = trajectory.map((t: any, idx: number) => ({
       label: t.snapshot_hash ? String(t.snapshot_hash).slice(0, 8) : `#${idx + 1}`,
       value: Number(t.raw_score ?? t.score ?? 0),
-      good: !t.disqualified,
+      good: t.valid !== false && !t.disqualified,
     }));
 
     const campaignActive = Boolean(

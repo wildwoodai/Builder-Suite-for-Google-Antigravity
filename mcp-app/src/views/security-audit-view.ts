@@ -270,7 +270,7 @@ function renderScopeTab(
     sentText: "Scan Complete",
   });
   const fullAuditBtn = guardedBtn(
-    "sec-start-full-audit",
+    "btn-sec-start-full-audit",
     guard,
     "Run Full 6-Phase Audit in Thread →",
     {

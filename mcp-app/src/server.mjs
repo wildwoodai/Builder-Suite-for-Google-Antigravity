@@ -358,7 +358,7 @@ async function main() {
     if (canonRoots.length > 0) {
       return `roots:${canonRoots.map((r) => r.toLowerCase()).sort().join("|")}`;
     }
-    return "";
+    return "stdio:default";
   };
   const rememberSessionProject = (extra, projectScope, attachedRoots = []) => {
     const bucket = sessionScopeBucket(extra, attachedRoots);
@@ -380,6 +380,12 @@ async function main() {
     const validRoots = (attachedRoots || []).filter((r) => typeof r === "string" && r.trim());
     const bucket = sessionScopeBucket(extra, validRoots);
     const remembered = bucket && sessionProjectMap.has(bucket) ? sessionProjectMap.get(bucket) : "";
+    const rememberedIsDemo = Boolean(
+      remembered &&
+        manager.ecDemoRoot &&
+        !isRemoteScopeString(remembered) &&
+        (sameCanonicalPath(remembered, manager.ecDemoRoot) || isInsideRoot(remembered, manager.ecDemoRoot))
+    );
 
     if (explicitScope && String(explicitScope).trim()) {
       const clean = String(explicitScope).trim();
@@ -396,7 +402,7 @@ async function main() {
             `Forbidden: cross-project scope mismatch — "${clean}" does not match the attached workspace roots or this conversation's confirmed project.`
           );
         }
-      } else if (!allowSwitchProject && validRoots.length === 0 && remembered) {
+      } else if (!allowSwitchProject && validRoots.length === 0 && remembered && !rememberedIsDemo) {
         const matchesRemembered = scopeMatchesAllowed(clean, remembered);
         if (!matchesRemembered && !matchesDemo) {
           throw new Error(
@@ -404,19 +410,17 @@ async function main() {
           );
         }
       }
-      if (allowSwitchProject || (validRoots.length === 0 && !remembered)) {
+      if (allowSwitchProject || (validRoots.length === 0 && (!remembered || rememberedIsDemo))) {
         rememberSessionProject(extra, clean, validRoots);
       }
       return clean;
     }
-    if (validRoots.length > 0) {
-      if (!remembered) {
-        rememberSessionProject(extra, validRoots[0], validRoots);
-      }
-      return validRoots[0];
-    }
     if (remembered) {
       return remembered;
+    }
+    if (validRoots.length > 0) {
+      rememberSessionProject(extra, validRoots[0], validRoots);
+      return validRoots[0];
     }
     return null;
   };

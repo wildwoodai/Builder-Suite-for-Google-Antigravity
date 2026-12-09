@@ -361,6 +361,10 @@ const PROJECT_SCOPED_TOOLS = new Set([
   "bs_reset_session",
   "fb_init_contract",
   "fb_switch_contract",
+  "fb_get_screenshot",
+  "fb_add_note",
+  "fb_set_alignment",
+  "fb_add_requirement",
   "fb_configure_refinement",
   "fb_answer_refinement",
   "fb_approve_refinement",
@@ -3413,7 +3417,7 @@ async function handleConfirmWorkflow(): Promise<void> {
         }
       : {
           cooldownMs: 15_000,
-          alsoCooldownKeys: ["btn-fb-start-thread", "btn-opt-start-discovery", "btn-ec-start-qa", "sec-start-full-audit"],
+          alsoCooldownKeys: ["btn-fb-start-thread", "btn-opt-start-discovery", "btn-ec-start-qa", "btn-sec-start-full-audit"],
           sendsPrompt: true,
           setGlobalBusy: true,
         }
@@ -4051,7 +4055,7 @@ function bindEvents(): void {
         next === "optimizer"
           ? "btn-opt-start-discovery"
           : next === "security-audit"
-            ? "sec-start-full-audit"
+            ? "btn-sec-start-full-audit"
             : "btn-ec-start-qa";
       return runGuardedAction(
         `handoff:${next}`,
@@ -7770,7 +7774,7 @@ function bindEvents(): void {
     }
     const extraUrls = needsUrl ? parseSecExtraUrls(uiState.sec.extraUrlsText) : [];
     return runGuardedAction(
-      "sec-start-full-audit",
+      "btn-sec-start-full-audit",
       async () => {
         const scopeLabel =
           uiState.sec.scope === "repo-and-url"

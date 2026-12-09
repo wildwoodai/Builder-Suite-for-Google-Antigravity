@@ -1821,7 +1821,7 @@ function inferAppDomainAndUserWaits(localPath, projState, detectedBenchmarks = [
   const hasExport = /\b(?:export|render|transcode|encode|download\s*pdf|generate\s*report|compile|bundle)\b/.test(corpus);
   const hasSearch = /\b(?:search|filter|query|autocomplete|browse|grid|gallery|index)\b/.test(corpus);
   const hasCheckout = /\b(?:checkout|cart|stripe|billing|payment|order)\b/.test(corpus);
-  const hasLoadingScreens = /\b(?:splash|loading[_-]?screen|loading[_-]?view|skeleton|shimmer|preloader|progress[_-]?overlay|spinner|loading\.tsx|suspense|bootstrap|init[_-]?screen)\b/.test(corpus);
+  const hasLoadingScreens = /(?:splash(?:screen|view)?|loading(?:screen|view|overlay|indicator|state|\.tsx|\.jsx)?|skeleton|shimmer|preloader|progress(?:overlay|view|ring)|activityindicator|suspense|init(?:screen|view))/i.test(corpus);
 
   let bestDomain = "general-app";
   let bestScore = 2;
@@ -2610,6 +2610,32 @@ export class BuilderSuiteManager {
     if (folderPath && String(folderPath).trim()) {
       const resolvedFolder = canonicalPath(String(folderPath).trim());
       const existing = this.readProjectState(resolvedFolder);
+      const isVerifiedDemo = Boolean(
+        existing.sourceType === "demo" &&
+          existing.localPath &&
+          sameCanonicalPath(existing.localPath, this.ecDemoRoot) &&
+          sameCanonicalPath(resolvedFolder, this.ecDemoRoot)
+      );
+      if (isVerifiedDemo) {
+        if (preserveConfirmed) {
+          return existing;
+        }
+        return this.saveProjectState(
+          {
+            ...existing,
+            confirmed: Boolean(autoConfirm),
+            confirmedAt: autoConfirm ? existing.confirmedAt || utcNow() : null,
+          },
+          { addToRecent: false, updateLastActive: true }
+        );
+      }
+      const sameExisting = Boolean(existing.localPath && sameCanonicalPath(existing.localPath, resolvedFolder));
+      if (preserveConfirmed && sameExisting && existing.confirmed) {
+        if (!this.readContextMapSummary(resolvedFolder)) {
+          this._tryRefreshContextMap(existing, resolvedFolder);
+        }
+        return existing;
+      }
       const info = inspectLocalFolder(resolvedFolder);
       const sameProject = Boolean(existing.localPath && sameCanonicalPath(existing.localPath, info.localPath));
       const nextConfirmed = Boolean(autoConfirm || (sameProject && preserveConfirmed && existing.confirmed));
@@ -2635,6 +2661,12 @@ export class BuilderSuiteManager {
           info.githubSlug &&
           existing.githubSlug.toLowerCase() === info.githubSlug.toLowerCase()
       );
+      if (preserveConfirmed && sameProject && existing.confirmed) {
+        if (existing.localPath && !this.readContextMapSummary(existing.localPath)) {
+          this._tryRefreshContextMap(existing, existing.localPath);
+        }
+        return existing;
+      }
       const nextConfirmed = Boolean(autoConfirm || (sameProject && preserveConfirmed && existing.confirmed));
       const saved = this.saveProjectState(
         {
@@ -4571,10 +4603,12 @@ export class BuilderSuiteManager {
         return true;
       }
     }
-    // Allow OS temp scratch directories (e.g. /tmp/... or /var/folders/... on macOS)
-    const tmpRoot = canonicalPath(os.tmpdir());
-    if (tmpRoot && isInsideRoot(normCamp, tmpRoot) && !sameCanonicalPath(normCamp, tmpRoot)) {
-      return true;
+    // Allow OS temp scratch directories (both os.tmpdir() e.g. /var/folders/... on macOS AND /tmp -> /private/tmp)
+    for (const rawTmp of [os.tmpdir(), "/tmp"]) {
+      const tmpRoot = canonicalPath(rawTmp);
+      if (tmpRoot && isInsideRoot(normCamp, tmpRoot) && !sameCanonicalPath(normCamp, tmpRoot)) {
+        return true;
+      }
     }
     return false;
   }
@@ -4728,7 +4762,7 @@ export class BuilderSuiteManager {
     for (const parentDir of scratchParents) {
       if (!isDir(parentDir)) continue;
       try {
-        for (const ent of fs.readdirSync(parentDir, { withFileTypes: true }).slice(0, 80)) {
+        for (const ent of fs.readdirSync(parentDir, { withFileTypes: true }).slice(0, 500)) {
           if (!ent.isDirectory() || ent.isSymbolicLink()) continue;
           const sib = path.join(parentDir, ent.name);
           consider(sib);
@@ -5589,18 +5623,24 @@ export class BuilderSuiteManager {
       input?.mode !== undefined &&
       input?.useRecommendedPackage === undefined &&
       input?.includeCustom === undefined;
+    const explicitModeLower = explicitModeOnly ? String(input.mode || "").toLowerCase() : "";
+    const explicitBuildsHarness = explicitModeLower === "build-custom" || explicitModeLower === "both";
     const nextUseRecommended =
       input?.useRecommendedPackage !== undefined
         ? Boolean(input.useRecommendedPackage)
-        : explicitModeOnly && String(input.mode).toLowerCase() === "existing"
+        : explicitModeLower === "existing"
           ? false
-          : prev.useRecommendedPackage;
+          : explicitBuildsHarness && !prev.useRecommendedPackage && !prev.includeCustom && !input?.customWorkflow && !(Array.isArray(input?.proposedFiles) && input.proposedFiles.length > 0)
+            ? true
+            : prev.useRecommendedPackage;
     const nextIncludeCustom =
       input?.includeCustom !== undefined
         ? Boolean(input.includeCustom)
-        : explicitModeOnly && String(input.mode).toLowerCase() === "existing"
+        : explicitModeLower === "existing"
           ? false
-          : prev.includeCustom;
+          : explicitBuildsHarness && !nextUseRecommended && !prev.includeCustom
+            ? true
+            : prev.includeCustom;
     const unlockingToNonLocked = Boolean(
       allowUnlock && input?.status && String(input.status).trim().toLowerCase() !== "locked"
     );
@@ -8772,16 +8812,21 @@ export class BuilderSuiteManager {
         }
         if (patched) writeJsonAtomic(demoDiscPath, demoDisc);
       }
+      const pyOkCmd = `${JSON.stringify(py.bin)} -c "print('ok')"`;
       runDd([
         "init", "--campaign-dir", optDemoDir, "--project-name", "Kestrel Studio (Demo)", "--platform", "macos",
         "--repo-root", dummyRepo, "--metric-name", "frames_per_sec", "--direction", "maximize",
-        "--true-eval-cmd", "swift test --filter TimelineBench", "--correctness-cmd", "swift test",
-        "--surrounding-check-cmd", "swift test --filter SurroundingFeatures", "--ui-check-cmd", "swift test --filter UIParity",
-        "--quality-check-cmd", "swift test --filter BitExactHash", "--has-ui", "--allowlist", "Sources/",
+        "--true-eval-cmd", pyOkCmd, "--correctness-cmd", pyOkCmd,
+        "--surrounding-check-cmd", pyOkCmd, "--ui-check-cmd", pyOkCmd,
+        "--quality-check-cmd", pyOkCmd, "--has-ui", "--allowlist", "Sources/",
         "--domain-profile", "desktop-app", "--budget-hours", "2.5", "--max-hours", "4.0", "--fleet-size", "3", "--force",
       ]);
+      const baseSnapObj = JSON.parse(
+        runDd(["snapshot", "--campaign-dir", optDemoDir, "--worktree", dummyRepo, "--label", "baseline"])
+      );
+      const demoBaseHash = baseSnapObj.snapshot_hash;
       runDd([
-        "record-baseline", "--campaign-dir", optDemoDir, "--baseline-snapshot-hash", "base0001k9a4",
+        "record-baseline", "--campaign-dir", optDemoDir, "--baseline-snapshot-hash", demoBaseHash,
         "--surrounding-features", JSON.stringify([
           { id: "feat_cmdk", name: "Cmd+K Command Palette", verified_on_baseline: true },
           { id: "feat_export", name: "Lossless ProRes Export", verified_on_baseline: true },
@@ -8791,7 +8836,7 @@ export class BuilderSuiteManager {
       ]);
       for (const sc of ["43.9", "44.5", "44.1", "44.3"]) {
         runDd([
-          "record-eval", "--campaign-dir", optDemoDir, "--target-id", "baseline", "--snapshot-hash", "base0001k9a4",
+          "record-eval", "--campaign-dir", optDemoDir, "--target-id", "baseline", "--snapshot-hash", demoBaseHash,
           "--score", sc, "--func-verified", "--ui-verified", "--quality-verified", "--seconds", "18",
         ]);
       }
@@ -8810,16 +8855,24 @@ export class BuilderSuiteManager {
         "--worker-id", "w1", "--kind", "reduced-inputs", "--w-t", "0.62", "--yardstick-sec", "0.5", "--true-eval-sec", "18.4",
         "--includes-regression-smoke", "--includes-quality-guard",
       ]);
-      for (const [sh, yScore, trueScore] of [
-        ["snap_1a_pool", 58.2, "58.4"],
-        ["snap_1b_prefetch", 71.0, "71.5"],
-        ["snap_2_combined", 85.8, "86.1"],
+      let finalDemoWinHash = demoBaseHash;
+      for (const [label, srcLine, yScore, trueScore] of [
+        ["snap_1a_pool", "// v1: 12-slot MTLTexture ring buffer\n", 58.2, "58.4"],
+        ["snap_1b_prefetch", "// v2: ring buffer + deterministic seek prefetch\n", 71.0, "71.5"],
+        ["snap_2_combined", "// v3: ring buffer + seek prefetch + NEON blend\n", 85.8, "86.1"],
       ]) {
+        writeTextAtomic(path.join(dummyRepo, "Sources", "Engine", "RenderLoop.swift"), srcLine);
+        const snapObj = JSON.parse(
+          runDd(["snapshot", "--campaign-dir", optDemoDir, "--worktree", dummyRepo, "--label", label])
+        );
+        const sh = snapObj.snapshot_hash;
+        finalDemoWinHash = sh;
+        runDd(["verify-iteration", "--campaign-dir", optDemoDir, "--snapshot-hash", sh, "--worktree", dummyRepo]);
         runDd(["record-yardstick-eval", "--campaign-dir", optDemoDir, "--yardstick-id", "y_metal_pool", "--worker-id", "w1", "--snapshot-hash", sh, "--score", String(yScore)]);
         runDd(["record-eval", "--campaign-dir", optDemoDir, "--target-id", "timeline_scrub_fps", "--yardstick-id", "y_metal_pool", "--snapshot-hash", sh, "--score", trueScore, "--func-verified", "--ui-verified", "--quality-verified", "--seconds", "18"]);
       }
       runDd([
-        "document-win", "--campaign-dir", optDemoDir, "--snapshot-hash", "snap_2_combined", "--target-id", "timeline_scrub_fps",
+        "document-win", "--campaign-dir", optDemoDir, "--snapshot-hash", finalDemoWinHash, "--target-id", "timeline_scrub_fps",
         "--title", "Ring-Buffered Metal Texture Pool + Lock-Free Seek Prefetch",
         "--what-changed", "Replaced per-frame MTLTexture allocation with a fixed 12-slot texture ring and deterministic seek epoch prefetch.",
         "--why-it-worked", "Eliminated GPU allocation stalls (+94.8% fps, 44.2 -> 86.1 fps) with 0 UI regressions and bit-exact frame SHA-256.",
@@ -9394,7 +9447,10 @@ export class BuilderSuiteManager {
       const highlights = [];
       if (featureBuilder?.hasContract) {
         const reqs = Array.isArray(featureBuilder.ledger?.requirements) ? featureBuilder.ledger.requirements : [];
-        const doneReqs = reqs.filter((r) => r.status === "verified" || r.status === "done").length;
+        const doneReqs = reqs.filter((r) => {
+          const st = String(r.status || "").toUpperCase();
+          return st === "PASS" || st === "VERIFIED" || st === "DONE";
+        }).length;
         highlights.push(
           `Feature Builder: ${featureBuilder.ledger?.title || "Active contract"}${reqs.length > 0 ? ` (${doneReqs}/${reqs.length} verified)` : ""}`
         );
