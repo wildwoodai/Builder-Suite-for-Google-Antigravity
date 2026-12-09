@@ -47754,13 +47754,27 @@ var BuilderSuiteManager = class {
   isBenchmarkSetupComplete(bench) {
     return isBenchmarkSetupComplete(bench);
   }
-  _optResolveMatchingCampaignDir(effScope) {
+  _optResolveMatchingCampaignDir(effScope, { ignoreStaleForFresh = true } = {}) {
     const projState = this.readProjectState(effScope);
     const campDir = this.optResolveCampaignDir("", effScope);
-    if (campDir && isDir(campDir) && this.optCampaignMatchesProject(campDir, projState)) {
-      return campDir;
+    if (!campDir || !isDir(campDir) || !this.optCampaignMatchesProject(campDir, projState)) {
+      return "";
     }
-    return "";
+    if (ignoreStaleForFresh && projState.sourceType !== "demo") {
+      const wf = this.readWorkflowState(effScope);
+      if (!wf?.confirmed) {
+        return "";
+      }
+      if (wf.assessmentDecision !== "reuse") {
+        const wfTs = Date.parse(wf.confirmedAt || "");
+        const campIso = this._optCampaignRecordedAt(campDir, null);
+        const campTs = Date.parse(campIso || "");
+        if (!Number.isNaN(wfTs) && !Number.isNaN(campTs) && campTs < wfTs - 5e3) {
+          return "";
+        }
+      }
+    }
+    return campDir;
   }
   optDetectBenchmarks(projectScope = null) {
     const effScope = this._resolveEffectiveProjectScope(projectScope);
@@ -47830,6 +47844,9 @@ var BuilderSuiteManager = class {
     const explicitModeOnly = input2?.mode !== void 0 && input2?.useRecommendedPackage === void 0 && input2?.includeCustom === void 0;
     const nextUseRecommended = input2?.useRecommendedPackage !== void 0 ? Boolean(input2.useRecommendedPackage) : explicitModeOnly && String(input2.mode).toLowerCase() === "existing" ? false : prev.useRecommendedPackage;
     const nextIncludeCustom = input2?.includeCustom !== void 0 ? Boolean(input2.includeCustom) : explicitModeOnly && String(input2.mode).toLowerCase() === "existing" ? false : prev.includeCustom;
+    const unlockingToNonLocked = Boolean(
+      allowUnlock && input2?.status && String(input2.status).trim().toLowerCase() !== "locked"
+    );
     const merged = normalizeCustomBenchmark({
       ...prev,
       ...input2,
@@ -47841,7 +47858,8 @@ var BuilderSuiteManager = class {
       userWaitMoments: Array.isArray(input2?.userWaitMoments) ? input2.userWaitMoments : prev.userWaitMoments,
       selectedExisting: Array.isArray(input2?.selectedExisting) ? input2.selectedExisting : prev.selectedExisting,
       proposedFiles: Array.isArray(input2?.proposedFiles) ? input2.proposedFiles : prev.proposedFiles,
-      lockedFiles: (reset || fromApproval) && input2?.lockedFiles && typeof input2.lockedFiles === "object" ? input2.lockedFiles : prev.lockedFiles,
+      lockedAt: unlockingToNonLocked ? null : input2?.lockedAt !== void 0 ? input2.lockedAt : prev.lockedAt,
+      lockedFiles: unlockingToNonLocked ? {} : (reset || fromApproval) && input2?.lockedFiles && typeof input2.lockedFiles === "object" ? input2.lockedFiles : prev.lockedFiles,
       calibration: input2?.calibration !== void 0 ? input2.calibration : prev.calibration,
       confirmed: input2?.confirmed !== void 0 ? Boolean(input2.confirmed) : prev.confirmed,
       confirmedAt: input2?.confirmed === true ? prev.confirmedAt || now : input2?.confirmed === false ? null : prev.confirmedAt,
@@ -53223,6 +53241,78 @@ ${res.markdown}`
             {
               type: "text",
               text: `Saved benchmark plan (mode=${saved.mode}, status=${saved.status}, saveLocation=${saved.saveLocation}).`
+            }
+          ],
+          structuredContent: payload
+        };
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+  server.registerTool(
+    "opt_ui_save_benchmark_plan",
+    {
+      title: "Optimizer (UI): Save or Modify Benchmark Plan",
+      description: "UI-only handler for the human user's Save Plan & Build Benchmark Package / Confirm Existing Benchmark clicks.",
+      inputSchema: {
+        projectPath: external_exports.string().optional(),
+        mode: external_exports.enum(["existing", "build-custom", "both"]).optional(),
+        useRecommendedPackage: external_exports.boolean().optional(),
+        includeCustom: external_exports.boolean().optional(),
+        externalRepos: external_exports.array(
+          external_exports.object({
+            id: external_exports.string().optional(),
+            url: external_exports.string(),
+            slug: external_exports.string().optional(),
+            branch: external_exports.string().optional(),
+            notes: external_exports.string().optional(),
+            enabled: external_exports.boolean().optional()
+          })
+        ).optional(),
+        publishToGithubAtEnd: external_exports.boolean().optional(),
+        githubPublishRepoName: external_exports.string().optional(),
+        githubPublishVisibility: external_exports.enum(["public", "private"]).optional(),
+        selectedExisting: external_exports.array(external_exports.string()).optional(),
+        customName: external_exports.string().optional(),
+        customWorkflow: external_exports.string().optional(),
+        customMetric: external_exports.string().optional(),
+        customUnit: external_exports.string().optional(),
+        customDirection: external_exports.enum(["minimize", "maximize"]).optional(),
+        customWorkload: external_exports.string().optional(),
+        saveLocation: external_exports.enum(["repo-benchmarks", "campaign-only"]).optional(),
+        status: external_exports.enum(["idle", "draft", "designing", "ready-for-approval", "ready"]).optional(),
+        userNotes: external_exports.string().optional(),
+        confirmed: external_exports.boolean().optional()
+      },
+      _meta: { ui: { visibility: ["app"] } }
+    },
+    async (args = {}, extra) => {
+      try {
+        const attachedRoots = await listAttachedRoots(server);
+        const projectScope = resolveEffectiveScope(extra, args.projectPath || "", attachedRoots);
+        const saved = manager.optSaveBenchmarkPlan(args, projectScope, { allowUnlock: true });
+        const wf = manager.readWorkflowState(projectScope);
+        const stayOnBenchSetup = !manager.isBenchmarkSetupComplete(saved);
+        const fbNeedsRefine = Boolean(
+          wf.confirmed && wf.tools.featureBuilder && !manager.fbResolveContract({ projectScope }) && (manager.fbReadRefinement(projectScope).status || "idle") === "idle"
+        );
+        const goToRefine = Boolean(!stayOnBenchSetup && fbNeedsRefine);
+        const nextScreen = goToRefine ? "feature-builder" : "optimizer";
+        const nextSubview = goToRefine ? "refine" : stayOnBenchSetup ? "benchmark-setup" : "targets";
+        const payload = boundPayloadForTrajectory(
+          manager.buildUnifiedPayload({
+            attachedRoots,
+            projectScope,
+            focusScreen: nextScreen,
+            focusSubview: nextSubview
+          })
+        );
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Saved benchmark plan from Builder Suite UI (mode=${saved.mode}, status=${saved.status}, saveLocation=${saved.saveLocation}).`
             }
           ],
           structuredContent: payload

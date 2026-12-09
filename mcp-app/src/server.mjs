@@ -2236,6 +2236,88 @@ async function main() {
     }
   );
 
+  // UI-only benchmark plan saver (`visibility: ["app"]` — invisible to models).
+  // Allows the human owner in Builder Suite UI to save or modify their benchmark mix cleanly even if a
+  // prior benchmark was SHA-256 hash-locked, while preserving strict model-side anti-tampering locks.
+  server.registerTool(
+    "opt_ui_save_benchmark_plan",
+    {
+      title: "Optimizer (UI): Save or Modify Benchmark Plan",
+      description:
+        "UI-only handler for the human user's Save Plan & Build Benchmark Package / Confirm Existing Benchmark clicks.",
+      inputSchema: {
+        projectPath: z.string().optional(),
+        mode: z.enum(["existing", "build-custom", "both"]).optional(),
+        useRecommendedPackage: z.boolean().optional(),
+        includeCustom: z.boolean().optional(),
+        externalRepos: z
+          .array(
+            z.object({
+              id: z.string().optional(),
+              url: z.string(),
+              slug: z.string().optional(),
+              branch: z.string().optional(),
+              notes: z.string().optional(),
+              enabled: z.boolean().optional(),
+            })
+          )
+          .optional(),
+        publishToGithubAtEnd: z.boolean().optional(),
+        githubPublishRepoName: z.string().optional(),
+        githubPublishVisibility: z.enum(["public", "private"]).optional(),
+        selectedExisting: z.array(z.string()).optional(),
+        customName: z.string().optional(),
+        customWorkflow: z.string().optional(),
+        customMetric: z.string().optional(),
+        customUnit: z.string().optional(),
+        customDirection: z.enum(["minimize", "maximize"]).optional(),
+        customWorkload: z.string().optional(),
+        saveLocation: z.enum(["repo-benchmarks", "campaign-only"]).optional(),
+        status: z.enum(["idle", "draft", "designing", "ready-for-approval", "ready"]).optional(),
+        userNotes: z.string().optional(),
+        confirmed: z.boolean().optional(),
+      },
+      _meta: { ui: { visibility: ["app"] } },
+    },
+    async (args = {}, extra) => {
+      try {
+        const attachedRoots = await listAttachedRoots(server);
+        const projectScope = resolveEffectiveScope(extra, args.projectPath || "", attachedRoots);
+        const saved = manager.optSaveBenchmarkPlan(args, projectScope, { allowUnlock: true });
+        const wf = manager.readWorkflowState(projectScope);
+        const stayOnBenchSetup = !manager.isBenchmarkSetupComplete(saved);
+        const fbNeedsRefine = Boolean(
+          wf.confirmed &&
+            wf.tools.featureBuilder &&
+            !manager.fbResolveContract({ projectScope }) &&
+            (manager.fbReadRefinement(projectScope).status || "idle") === "idle"
+        );
+        const goToRefine = Boolean(!stayOnBenchSetup && fbNeedsRefine);
+        const nextScreen = goToRefine ? "feature-builder" : "optimizer";
+        const nextSubview = goToRefine ? "refine" : stayOnBenchSetup ? "benchmark-setup" : "targets";
+        const payload = boundPayloadForTrajectory(
+          manager.buildUnifiedPayload({
+            attachedRoots,
+            projectScope,
+            focusScreen: nextScreen,
+            focusSubview: nextSubview,
+          })
+        );
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Saved benchmark plan from Builder Suite UI (mode=${saved.mode}, status=${saved.status}, saveLocation=${saved.saveLocation}).`,
+            },
+          ],
+          structuredContent: payload,
+        };
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+
   server.registerTool(
     "opt_approve_custom_benchmark",
     {

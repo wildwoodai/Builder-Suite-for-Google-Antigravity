@@ -376,6 +376,7 @@ const PROJECT_SCOPED_TOOLS = new Set([
   "opt_save_cloud_baselines",
   "opt_detect_benchmarks",
   "opt_save_benchmark_plan",
+  "opt_ui_save_benchmark_plan",
   "opt_approve_custom_benchmark",
   "opt_export_pdf",
   "ec_get_state",
@@ -394,6 +395,7 @@ const OPT_PROJECT_ONLY_TOOLS = new Set([
   "opt_save_cloud_baselines",
   "opt_detect_benchmarks",
   "opt_save_benchmark_plan",
+  "opt_ui_save_benchmark_plan",
   "opt_approve_custom_benchmark",
 ]);
 
@@ -6223,14 +6225,10 @@ function bindEvents(): void {
 
           const nextStatus = isBuildingHarness ? "designing" : "ready";
           if (uiState.canServerTools) {
-            // If modifying a previously SHA-256 hash-locked benchmark via UI Edit, explicitly unlock via UI-only revise first
-            if (cb?.status === "locked") {
-              await callServer("opt_approve_custom_benchmark", {
-                action: "revise",
-                userNotes: "Modified benchmark plan from Builder Suite UI",
-              });
-            }
-            const saved = await callServer("opt_save_benchmark_plan", {
+            // Use dedicated UI-only tool (`visibility: ["app"]`) so the human owner can always save or modify
+            // a benchmark mix cleanly (including after a fresh run or prior locked campaign) while keeping
+            // model-side `opt_save_benchmark_plan` strictly anti-tamper locked.
+            const saved = await callServer("opt_ui_save_benchmark_plan", {
               mode: effectiveMode,
               useRecommendedPackage: mix.useRecommended,
               includeCustom: mix.includeCustom,

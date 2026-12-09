@@ -5476,13 +5476,30 @@ export class BuilderSuiteManager {
     return isBenchmarkSetupComplete(bench);
   }
 
-  _optResolveMatchingCampaignDir(effScope) {
+  _optResolveMatchingCampaignDir(effScope, { ignoreStaleForFresh = true } = {}) {
     const projState = this.readProjectState(effScope);
     const campDir = this.optResolveCampaignDir("", effScope);
-    if (campDir && isDir(campDir) && this.optCampaignMatchesProject(campDir, projState)) {
-      return campDir;
+    if (!campDir || !isDir(campDir) || !this.optCampaignMatchesProject(campDir, projState)) {
+      return "";
     }
-    return "";
+    if (ignoreStaleForFresh && projState.sourceType !== "demo") {
+      const wf = this.readWorkflowState(effScope);
+      // Right after Reset (before workflow confirmed), do not bind fresh wizard steps to a prior campaign on disk
+      if (!wf?.confirmed) {
+        return "";
+      }
+      // On a fresh assessment run, ignore older historical campaigns from prior sessions so their locked
+      // custom_benchmark.json never blocks or gets overwritten by the new fresh run!
+      if (wf.assessmentDecision !== "reuse") {
+        const wfTs = Date.parse(wf.confirmedAt || "");
+        const campIso = this._optCampaignRecordedAt(campDir, null);
+        const campTs = Date.parse(campIso || "");
+        if (!Number.isNaN(wfTs) && !Number.isNaN(campTs) && campTs < wfTs - 5000) {
+          return "";
+        }
+      }
+    }
+    return campDir;
   }
 
   optDetectBenchmarks(projectScope = null) {
@@ -5584,6 +5601,9 @@ export class BuilderSuiteManager {
         : explicitModeOnly && String(input.mode).toLowerCase() === "existing"
           ? false
           : prev.includeCustom;
+    const unlockingToNonLocked = Boolean(
+      allowUnlock && input?.status && String(input.status).trim().toLowerCase() !== "locked"
+    );
     const merged = normalizeCustomBenchmark({
       ...prev,
       ...input,
@@ -5604,8 +5624,10 @@ export class BuilderSuiteManager {
       proposedFiles: Array.isArray(input?.proposedFiles)
         ? input.proposedFiles
         : prev.proposedFiles,
-      lockedFiles:
-        (reset || fromApproval) && input?.lockedFiles && typeof input.lockedFiles === "object"
+      lockedAt: unlockingToNonLocked ? null : input?.lockedAt !== undefined ? input.lockedAt : prev.lockedAt,
+      lockedFiles: unlockingToNonLocked
+        ? {}
+        : (reset || fromApproval) && input?.lockedFiles && typeof input.lockedFiles === "object"
           ? input.lockedFiles
           : prev.lockedFiles,
       calibration: input?.calibration !== undefined ? input.calibration : prev.calibration,
