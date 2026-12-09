@@ -38399,6 +38399,7 @@ async function pickFolderNative() {
 
 // src/suite-state.mjs
 import fs7 from "node:fs";
+import os3 from "node:os";
 import path7 from "node:path";
 import crypto3 from "node:crypto";
 import zlib from "node:zlib";
@@ -46800,13 +46801,33 @@ var BuilderSuiteManager = class {
       recentCampaigns: mergedRecent
     };
   }
+  _isSanctionedScratchDir(normCamp) {
+    if (!normCamp) return false;
+    const brainRoot = canonicalPath6(path7.join(os3.homedir(), ".gemini", "antigravity", "brain"));
+    if (brainRoot && isInsideRoot6(normCamp, brainRoot)) {
+      const rel = path7.relative(brainRoot, normCamp).replace(/\\/g, "/");
+      const parts = rel.split("/").filter(Boolean);
+      if (parts.length >= 3 && parts[1] === "scratch") {
+        return true;
+      }
+    }
+    const tmpRoot = canonicalPath6(os3.tmpdir());
+    if (tmpRoot && isInsideRoot6(normCamp, tmpRoot) && !sameCanonicalPath(normCamp, tmpRoot)) {
+      return true;
+    }
+    return false;
+  }
   _inferCampaignProjectPath(campaignDir, explicitProjectPath = "") {
     if (explicitProjectPath && String(explicitProjectPath).trim()) {
       const raw = String(explicitProjectPath).trim();
       return isLikelyLocalPath(raw) ? canonicalPath6(raw) : raw;
     }
+    const campMeta = readJson(path7.join(campaignDir, "campaign_meta.json"), null);
+    if (campMeta?.project_path && isDir(campMeta.project_path)) return canonicalPath6(campMeta.project_path);
     const contract = readJson(path7.join(campaignDir, "contract.json"), null);
     if (contract?.repo_root && isDir(contract.repo_root)) return canonicalPath6(contract.repo_root);
+    const customBench = readJson(path7.join(campaignDir, "custom_benchmark.json"), null);
+    if (customBench?.repo_root && isDir(customBench.repo_root)) return canonicalPath6(customBench.repo_root);
     const discovery = readJson(path7.join(campaignDir, "discovery_catalog.json"), null);
     if (discovery?.repo_root && isDir(discovery.repo_root)) return canonicalPath6(discovery.repo_root);
     if (discovery?.project_path && isDir(discovery.project_path)) return canonicalPath6(discovery.project_path);
@@ -46819,11 +46840,29 @@ var BuilderSuiteManager = class {
     if (!resolved) return this.optReadRegistry(opts.projectPath || null);
     const inferredProject = this._inferCampaignProjectPath(resolved, opts.projectPath || "");
     const targetProjState = inferredProject ? this.readProjectState(inferredProject) : this.readProjectState();
-    if (!this.optCampaignMatchesProject(resolved, targetProjState)) {
+    if (!this.optCampaignMatchesProject(resolved, targetProjState, { allowRegisterScratch: Boolean(inferredProject) })) {
       return this.optReadRegistry(inferredProject || null);
     }
     fs7.mkdirSync(resolved, { recursive: true });
     const projectKey = inferredProject ? this.projectScopeKey(inferredProject) : "";
+    if (inferredProject && this._isSanctionedScratchDir(resolved)) {
+      const metaPath = path7.join(resolved, "campaign_meta.json");
+      const prevMeta = readJson(metaPath, null);
+      if (!prevMeta || !prevMeta.project_path || sameCanonicalPath(prevMeta.project_path, inferredProject)) {
+        try {
+          writeJsonAtomic(metaPath, {
+            ...prevMeta && typeof prevMeta === "object" ? prevMeta : {},
+            project_path: inferredProject,
+            project_key: projectKey,
+            project_name: targetProjState?.projectName || "",
+            platform: targetProjState?.platform || "",
+            registered_at: prevMeta?.registered_at || utcNow4(),
+            updated_at: utcNow4()
+          });
+        } catch {
+        }
+      }
+    }
     const title = opts.label || path7.basename(resolved);
     const entry = {
       dir: resolved,
@@ -46862,29 +46901,61 @@ var BuilderSuiteManager = class {
   optRegisterCampaign(campaignDir, opts = {}) {
     return this.optSetActiveCampaign(campaignDir, opts);
   }
+  _hasCampaignArtifacts(dir) {
+    return isFile(path7.join(dir, "discovery_catalog.json")) || isFile(path7.join(dir, "research_dossier.json")) || isFile(path7.join(dir, "contract.json")) || isFile(path7.join(dir, "goals.json"));
+  }
   optDiscoverCampaignForProject(projectScope) {
     if (!projectScope || !isDir(projectScope)) return "";
     const root = canonicalPath6(projectScope);
+    const projState = this.readProjectState(projectScope);
     const candidates = [
       path7.join(root, ".dd-opt"),
       path7.join(root, ".teamwork-rl-optimize"),
       path7.join(root, ".builder-suite", "optimizer"),
       path7.join(root, ".duodiscover")
     ];
+    let bestDir = "";
+    let bestTs = -1;
+    const consider = (dir) => {
+      if (!dir || !isDir(dir) || !this._hasCampaignArtifacts(dir)) return;
+      if (!this.optCampaignMatchesProject(dir, projState)) return;
+      const iso = this._optCampaignRecordedAt(dir, null);
+      const ms = iso ? Date.parse(iso) : 0;
+      const score = Number.isNaN(ms) ? 0 : ms;
+      if (score > bestTs) {
+        bestTs = score;
+        bestDir = canonicalPath6(dir);
+      }
+    };
     for (const dir of candidates) {
       if (!isDir(dir) || !isInsideRoot6(dir, root)) continue;
-      if (isFile(path7.join(dir, "discovery_catalog.json")) || isFile(path7.join(dir, "research_dossier.json")) || isFile(path7.join(dir, "contract.json")) || isFile(path7.join(dir, "custom_benchmark.json"))) {
-        return canonicalPath6(dir);
+      consider(dir);
+    }
+    const scoped = readJson(path7.join(this.projectDirForScope(projectScope), "optimizer.json"), null);
+    const knownScratchDirs = [
+      scoped?.activeCampaignDir,
+      ...Array.isArray(scoped?.recentCampaigns) ? scoped.recentCampaigns.map((c) => c?.dir) : []
+    ].filter((d2) => typeof d2 === "string" && d2.trim()).map((d2) => canonicalPath6(d2)).filter((d2) => d2 && this._isSanctionedScratchDir(d2));
+    const scratchParents = new Set(knownScratchDirs.map((d2) => path7.dirname(d2)));
+    for (const parentDir of scratchParents) {
+      if (!isDir(parentDir)) continue;
+      try {
+        for (const ent of fs7.readdirSync(parentDir, { withFileTypes: true }).slice(0, 80)) {
+          if (!ent.isDirectory() || ent.isSymbolicLink()) continue;
+          const sib = path7.join(parentDir, ent.name);
+          consider(sib);
+        }
+      } catch {
       }
     }
-    return "";
+    return bestDir;
   }
   optResolveCampaignDir(explicitDir, projectScope = null) {
     const cleanScope = projectScope && String(projectScope).trim() ? String(projectScope).trim() : "";
     const projState = this.readProjectState(cleanScope || null);
     if (explicitDir && String(explicitDir).trim()) {
       const resolved = canonicalPath6(String(explicitDir).trim());
-      if (!this.optCampaignMatchesProject(resolved, projState)) {
+      if (!this.optCampaignMatchesProject(resolved, projState, { allowRegisterScratch: Boolean(cleanScope || projState.localPath) })) {
         return "";
       }
       this.optSetActiveCampaign(resolved, { projectPath: cleanScope || projState.localPath || "", setActive: true });
@@ -46892,17 +46963,27 @@ var BuilderSuiteManager = class {
     }
     if (cleanScope) {
       const scopedReg = this.optReadRegistry(cleanScope);
+      const wf = this.readWorkflowState(cleanScope);
+      const wfTs = Date.parse(wf?.confirmedAt || "");
+      const discovered = this.optDiscoverCampaignForProject(cleanScope);
+      if (discovered && this.optCampaignMatchesProject(discovered, projState)) {
+        const activeDir = scopedReg.activeCampaignDir;
+        const activeTs = activeDir && isDir(activeDir) ? Date.parse(this._optCampaignRecordedAt(activeDir, null) || "") || 0 : 0;
+        const discTs = Date.parse(this._optCampaignRecordedAt(discovered, null) || "") || 0;
+        const activeIsStaleForFresh = Boolean(
+          wf?.assessmentDecision === "fresh" && !Number.isNaN(wfTs) && activeTs > 0 && activeTs < wfTs - 5e3
+        );
+        if (!activeDir || !isDir(activeDir) || discTs > activeTs + 2e3 && (activeIsStaleForFresh || !sameCanonicalPath(discovered, activeDir))) {
+          this.optSetActiveCampaign(discovered, { projectPath: cleanScope, setActive: true });
+          return discovered;
+        }
+      }
       if (scopedReg.activeCampaignDir && isDir(scopedReg.activeCampaignDir) && this.optCampaignMatchesProject(scopedReg.activeCampaignDir, projState)) {
         return scopedReg.activeCampaignDir;
       }
       const matchedRecent = scopedReg.recentCampaigns.find((c) => c?.dir && isDir(c.dir) && this.optCampaignMatchesProject(c.dir, projState));
       if (matchedRecent) {
         return matchedRecent.dir;
-      }
-      const discovered = this.optDiscoverCampaignForProject(cleanScope);
-      if (discovered && this.optCampaignMatchesProject(discovered, projState)) {
-        this.optSetActiveCampaign(discovered, { projectPath: cleanScope, setActive: true });
-        return discovered;
       }
       return "";
     }
@@ -46933,7 +47014,7 @@ var BuilderSuiteManager = class {
     writeJsonAtomic(p2, list.slice(-80));
     return entry;
   }
-  optCampaignMatchesProject(campaignDir, projectState) {
+  optCampaignMatchesProject(campaignDir, projectState, { allowRegisterScratch = false } = {}) {
     if (!campaignDir || typeof campaignDir !== "string" || !campaignDir.trim() || !projectState?.detected) {
       return false;
     }
@@ -46951,23 +47032,30 @@ var BuilderSuiteManager = class {
       projKey && (isInsideRoot6(normCamp, path7.join(this.projectsDir, projKey)) || isInsideRoot6(normCamp, path7.join(this.dataDir, "optimizer", projKey)))
     );
     const inProjLocal = Boolean(projLocal && isInsideRoot6(normCamp, projLocal));
-    if (!inProjLocal && !inProjDataDir) {
+    const inSanctionedScratch = this._isSanctionedScratchDir(normCamp);
+    if (!inProjLocal && !inProjDataDir && !inSanctionedScratch) {
       return false;
     }
     if (!isDir(normCamp)) {
       if (projLocal && isDir(projLocal) && inProjLocal) return true;
       if (inProjDataDir) return true;
+      if (inSanctionedScratch && allowRegisterScratch) return true;
       return false;
     }
     const contract = readJson(path7.join(normCamp, "contract.json"), null);
     const discovery = readJson(path7.join(normCamp, "discovery_catalog.json"), null);
     const dossier = readJson(path7.join(normCamp, "research_dossier.json"), null);
+    const customBench = readJson(path7.join(normCamp, "custom_benchmark.json"), null);
+    const campMeta = readJson(path7.join(normCamp, "campaign_meta.json"), null);
     const campRootCandidates = [
       contract?.repo_root,
       discovery?.repo_root,
       discovery?.project_path,
       dossier?.repo_root,
-      dossier?.project_path
+      dossier?.project_path,
+      customBench?.repo_root,
+      customBench?.project_path,
+      campMeta?.project_path
     ].filter((v2) => typeof v2 === "string" && v2.trim());
     if (campRootCandidates.length > 0) {
       if (!projLocal) return false;
@@ -46977,12 +47065,28 @@ var BuilderSuiteManager = class {
         }
       }
     }
+    if (campMeta?.project_key && projKey && String(campMeta.project_key) !== projKey) {
+      return false;
+    }
+    if (inSanctionedScratch && !inProjLocal && !inProjDataDir) {
+      const hasVerifiedRoot = campRootCandidates.length > 0;
+      const hasVerifiedKey = Boolean(campMeta?.project_key && projKey && String(campMeta.project_key) === projKey);
+      if (!hasVerifiedRoot && !hasVerifiedKey && !allowRegisterScratch) {
+        const scopedReg = projScopeId ? readJson(path7.join(this.projectDirForScope(projScopeId), "optimizer.json"), null) : null;
+        const listedInScoped = Boolean(
+          scopedReg && (scopedReg.activeCampaignDir && sameCanonicalPath(scopedReg.activeCampaignDir, normCamp) || Array.isArray(scopedReg.recentCampaigns) && scopedReg.recentCampaigns.some((c) => c?.dir && sameCanonicalPath(c.dir, normCamp)))
+        );
+        if (!listedInScoped) {
+          return false;
+        }
+      }
+    }
     const projPlat = String(projectState.platform || "").trim().toLowerCase();
-    const campPlats = [dossier?.platform, discovery?.platform, contract?.platform].map((v2) => String(v2 || "").trim().toLowerCase()).filter((v2) => v2 && v2 !== "core");
+    const campPlats = [dossier?.platform, discovery?.platform, contract?.platform, campMeta?.platform].map((v2) => String(v2 || "").trim().toLowerCase()).filter((v2) => v2 && v2 !== "core");
     if (projPlat && projPlat !== "core" && campPlats.some((cp) => cp !== projPlat)) {
       return false;
     }
-    if (!isInsideRoot6(normCamp, this.dataDir)) {
+    if (!isInsideRoot6(normCamp, this.dataDir) && !inSanctionedScratch) {
       const markerMatch = normCamp.match(/^(.*?)[\\/]\.(?:dd-opt|duodiscover|teamwork-rl-optimize|builder-suite)(?:[\\/]|$)/i);
       if (markerMatch && markerMatch[1]) {
         if (!projLocal || !sameCanonicalPath(markerMatch[1], projLocal)) {
@@ -46994,8 +47098,10 @@ var BuilderSuiteManager = class {
   }
   _optCampaignRecordedAt(campaignDir, stateObj = null) {
     const candidates = [
+      stateObj?.research_dossier?.captured_at,
       stateObj?.research_dossier?.recorded_at,
       stateObj?.research_dossier?.updated_at,
+      stateObj?.discovery?.captured_at,
       stateObj?.discovery?.recorded_at,
       stateObj?.discovery?.created_at,
       stateObj?.goals?.created_at,
@@ -47014,6 +47120,15 @@ var BuilderSuiteManager = class {
       for (const fname of ["discovery_catalog.json", "research_dossier.json", "goals.json", "contract.json"]) {
         const fp = path7.join(campaignDir, fname);
         if (isFile(fp)) {
+          const parsed = readJson(fp, null);
+          const jsonTs = parsed?.captured_at || parsed?.recorded_at || parsed?.updated_at || parsed?.created_at || "";
+          if (jsonTs) {
+            const jms = Date.parse(String(jsonTs));
+            if (!Number.isNaN(jms) && jms > bestMs) {
+              bestMs = jms;
+              bestIso = String(jsonTs);
+            }
+          }
           try {
             const mt = fs7.statSync(fp).mtimeMs;
             if (mt > bestMs) {

@@ -91,7 +91,8 @@ export function renderErrorCheckerWorkspace(
   canMessage: boolean,
   guard: ActionGuardState = EMPTY_GUARD,
   lastSentNote = "",
-  suppressCompleteBar = false
+  suppressCompleteBar = false,
+  launchSync: { autoSyncing?: boolean; refreshMisses?: number } = {}
 ): string {
   const ec = payload.errorChecker;
   const wf = payload.workflow;
@@ -137,6 +138,8 @@ export function renderErrorCheckerWorkspace(
         etaText: actForEc?.etaText,
         steps: actForEc?.steps,
         completedBrief: doneForEc,
+        autoSyncing: launchSync.autoSyncing,
+        refreshMisses: launchSync.refreshMisses,
       });
     }
 

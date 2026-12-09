@@ -4543,13 +4543,37 @@ export class BuilderSuiteManager {
     };
   }
 
+  _isSanctionedScratchDir(normCamp) {
+    if (!normCamp) return false;
+    // Allow Antigravity conversation scratch directories (~/.gemini/antigravity/brain/<conv-id>/scratch/...)
+    const brainRoot = canonicalPath(path.join(os.homedir(), ".gemini", "antigravity", "brain"));
+    if (brainRoot && isInsideRoot(normCamp, brainRoot)) {
+      const rel = path.relative(brainRoot, normCamp).replace(/\\/g, "/");
+      // Require <conversation-id>/scratch/<campaign-name> (at least 3 segments, 2nd segment === "scratch")
+      const parts = rel.split("/").filter(Boolean);
+      if (parts.length >= 3 && parts[1] === "scratch") {
+        return true;
+      }
+    }
+    // Allow OS temp scratch directories (e.g. /tmp/... or /var/folders/... on macOS)
+    const tmpRoot = canonicalPath(os.tmpdir());
+    if (tmpRoot && isInsideRoot(normCamp, tmpRoot) && !sameCanonicalPath(normCamp, tmpRoot)) {
+      return true;
+    }
+    return false;
+  }
+
   _inferCampaignProjectPath(campaignDir, explicitProjectPath = "") {
     if (explicitProjectPath && String(explicitProjectPath).trim()) {
       const raw = String(explicitProjectPath).trim();
       return isLikelyLocalPath(raw) ? canonicalPath(raw) : raw;
     }
+    const campMeta = readJson(path.join(campaignDir, "campaign_meta.json"), null);
+    if (campMeta?.project_path && isDir(campMeta.project_path)) return canonicalPath(campMeta.project_path);
     const contract = readJson(path.join(campaignDir, "contract.json"), null);
     if (contract?.repo_root && isDir(contract.repo_root)) return canonicalPath(contract.repo_root);
+    const customBench = readJson(path.join(campaignDir, "custom_benchmark.json"), null);
+    if (customBench?.repo_root && isDir(customBench.repo_root)) return canonicalPath(customBench.repo_root);
     const discovery = readJson(path.join(campaignDir, "discovery_catalog.json"), null);
     if (discovery?.repo_root && isDir(discovery.repo_root)) return canonicalPath(discovery.repo_root);
     if (discovery?.project_path && isDir(discovery.project_path)) return canonicalPath(discovery.project_path);
@@ -4568,11 +4592,31 @@ export class BuilderSuiteManager {
     if (!resolved) return this.optReadRegistry(opts.projectPath || null);
     const inferredProject = this._inferCampaignProjectPath(resolved, opts.projectPath || "");
     const targetProjState = inferredProject ? this.readProjectState(inferredProject) : this.readProjectState();
-    if (!this.optCampaignMatchesProject(resolved, targetProjState)) {
+    if (!this.optCampaignMatchesProject(resolved, targetProjState, { allowRegisterScratch: Boolean(inferredProject) })) {
       return this.optReadRegistry(inferredProject || null);
     }
     fs.mkdirSync(resolved, { recursive: true });
     const projectKey = inferredProject ? this.projectScopeKey(inferredProject) : "";
+    // Anchor sanctioned scratch campaigns to their owning project via campaign_meta.json (strict cross-project isolation)
+    if (inferredProject && this._isSanctionedScratchDir(resolved)) {
+      const metaPath = path.join(resolved, "campaign_meta.json");
+      const prevMeta = readJson(metaPath, null);
+      if (!prevMeta || !prevMeta.project_path || sameCanonicalPath(prevMeta.project_path, inferredProject)) {
+        try {
+          writeJsonAtomic(metaPath, {
+            ...(prevMeta && typeof prevMeta === "object" ? prevMeta : {}),
+            project_path: inferredProject,
+            project_key: projectKey,
+            project_name: targetProjState?.projectName || "",
+            platform: targetProjState?.platform || "",
+            registered_at: prevMeta?.registered_at || utcNow(),
+            updated_at: utcNow(),
+          });
+        } catch {
+          // non-fatal if directory is read-only
+        }
+      }
+    }
     const title = opts.label || path.basename(resolved);
     const entry = {
       dir: resolved,
@@ -4618,27 +4662,66 @@ export class BuilderSuiteManager {
     return this.optSetActiveCampaign(campaignDir, opts);
   }
 
+  _hasCampaignArtifacts(dir) {
+    return (
+      isFile(path.join(dir, "discovery_catalog.json")) ||
+      isFile(path.join(dir, "research_dossier.json")) ||
+      isFile(path.join(dir, "contract.json")) ||
+      isFile(path.join(dir, "goals.json"))
+    );
+  }
+
   optDiscoverCampaignForProject(projectScope) {
     if (!projectScope || !isDir(projectScope)) return "";
     const root = canonicalPath(projectScope);
+    const projState = this.readProjectState(projectScope);
     const candidates = [
       path.join(root, ".dd-opt"),
       path.join(root, ".teamwork-rl-optimize"),
       path.join(root, ".builder-suite", "optimizer"),
       path.join(root, ".duodiscover"),
     ];
+    let bestDir = "";
+    let bestTs = -1;
+    const consider = (dir) => {
+      if (!dir || !isDir(dir) || !this._hasCampaignArtifacts(dir)) return;
+      if (!this.optCampaignMatchesProject(dir, projState)) return;
+      const iso = this._optCampaignRecordedAt(dir, null);
+      const ms = iso ? Date.parse(iso) : 0;
+      const score = Number.isNaN(ms) ? 0 : ms;
+      if (score > bestTs) {
+        bestTs = score;
+        bestDir = canonicalPath(dir);
+      }
+    };
     for (const dir of candidates) {
       if (!isDir(dir) || !isInsideRoot(dir, root)) continue;
-      if (
-        isFile(path.join(dir, "discovery_catalog.json")) ||
-        isFile(path.join(dir, "research_dossier.json")) ||
-        isFile(path.join(dir, "contract.json")) ||
-        isFile(path.join(dir, "custom_benchmark.json"))
-      ) {
-        return canonicalPath(dir);
+      consider(dir);
+    }
+    // Also inspect sibling directories inside any previously registered sanctioned scratch parent folder
+    // (strictly verified by optCampaignMatchesProject so zero cross-project leakage can occur!)
+    const scoped = readJson(path.join(this.projectDirForScope(projectScope), "optimizer.json"), null);
+    const knownScratchDirs = [
+      scoped?.activeCampaignDir,
+      ...(Array.isArray(scoped?.recentCampaigns) ? scoped.recentCampaigns.map((c) => c?.dir) : []),
+    ]
+      .filter((d) => typeof d === "string" && d.trim())
+      .map((d) => canonicalPath(d))
+      .filter((d) => d && this._isSanctionedScratchDir(d));
+    const scratchParents = new Set(knownScratchDirs.map((d) => path.dirname(d)));
+    for (const parentDir of scratchParents) {
+      if (!isDir(parentDir)) continue;
+      try {
+        for (const ent of fs.readdirSync(parentDir, { withFileTypes: true }).slice(0, 80)) {
+          if (!ent.isDirectory() || ent.isSymbolicLink()) continue;
+          const sib = path.join(parentDir, ent.name);
+          consider(sib);
+        }
+      } catch {
+        // ignore unreadable parent
       }
     }
-    return "";
+    return bestDir;
   }
 
   optResolveCampaignDir(explicitDir, projectScope = null) {
@@ -4646,7 +4729,7 @@ export class BuilderSuiteManager {
     const projState = this.readProjectState(cleanScope || null);
     if (explicitDir && String(explicitDir).trim()) {
       const resolved = canonicalPath(String(explicitDir).trim());
-      if (!this.optCampaignMatchesProject(resolved, projState)) {
+      if (!this.optCampaignMatchesProject(resolved, projState, { allowRegisterScratch: Boolean(cleanScope || projState.localPath) })) {
         return "";
       }
       this.optSetActiveCampaign(resolved, { projectPath: cleanScope || projState.localPath || "", setActive: true });
@@ -4654,18 +4737,28 @@ export class BuilderSuiteManager {
     }
     if (cleanScope) {
       const scopedReg = this.optReadRegistry(cleanScope);
+      const wf = this.readWorkflowState(cleanScope);
+      const wfTs = Date.parse(wf?.confirmedAt || "");
+      // Check if a newer matching campaign exists in workspace or sibling scratch (e.g. fresh v2 run!)
+      const discovered = this.optDiscoverCampaignForProject(cleanScope);
+      if (discovered && this.optCampaignMatchesProject(discovered, projState)) {
+        const activeDir = scopedReg.activeCampaignDir;
+        const activeTs = activeDir && isDir(activeDir) ? Date.parse(this._optCampaignRecordedAt(activeDir, null) || "") || 0 : 0;
+        const discTs = Date.parse(this._optCampaignRecordedAt(discovered, null) || "") || 0;
+        const activeIsStaleForFresh = Boolean(
+          wf?.assessmentDecision === "fresh" && !Number.isNaN(wfTs) && activeTs > 0 && activeTs < wfTs - 5000
+        );
+        if (!activeDir || !isDir(activeDir) || (discTs > activeTs + 2000 && (activeIsStaleForFresh || !sameCanonicalPath(discovered, activeDir)))) {
+          this.optSetActiveCampaign(discovered, { projectPath: cleanScope, setActive: true });
+          return discovered;
+        }
+      }
       if (scopedReg.activeCampaignDir && isDir(scopedReg.activeCampaignDir) && this.optCampaignMatchesProject(scopedReg.activeCampaignDir, projState)) {
         return scopedReg.activeCampaignDir;
       }
       const matchedRecent = scopedReg.recentCampaigns.find((c) => c?.dir && isDir(c.dir) && this.optCampaignMatchesProject(c.dir, projState));
       if (matchedRecent) {
         return matchedRecent.dir;
-      }
-      // Fallback: auto-discover campaign inside workspace directory if present
-      const discovered = this.optDiscoverCampaignForProject(cleanScope);
-      if (discovered && this.optCampaignMatchesProject(discovered, projState)) {
-        this.optSetActiveCampaign(discovered, { projectPath: cleanScope, setActive: true });
-        return discovered;
       }
       // Do NOT fall back to a DIFFERENT project's Optimizer campaign!
       return "";
@@ -4700,7 +4793,7 @@ export class BuilderSuiteManager {
     return entry;
   }
 
-  optCampaignMatchesProject(campaignDir, projectState) {
+  optCampaignMatchesProject(campaignDir, projectState, { allowRegisterScratch = false } = {}) {
     // Fail closed when campaignDir or detected project state is missing
     if (!campaignDir || typeof campaignDir !== "string" || !campaignDir.trim() || !projectState?.detected) {
       return false;
@@ -4723,22 +4816,27 @@ export class BuilderSuiteManager {
           isInsideRoot(normCamp, path.join(this.dataDir, "optimizer", projKey)))
     );
     const inProjLocal = Boolean(projLocal && isInsideRoot(normCamp, projLocal));
+    const inSanctionedScratch = this._isSanctionedScratchDir(normCamp);
 
-    // Strict canonical containment: campaign dirs MUST reside inside projLocal or the project's own dataDir subdirectories!
-    if (!inProjLocal && !inProjDataDir) {
+    // Strict canonical containment: campaign dirs MUST reside inside projLocal, the project's own dataDir,
+    // or a sanctioned Antigravity/OS scratch directory (with strict project ownership verified below!).
+    if (!inProjLocal && !inProjDataDir && !inSanctionedScratch) {
       return false;
     }
 
-    // If campaignDir does not exist yet on disk, allow ONLY if inside existing projectState.localPath or project's own dataDir key
+    // If campaignDir does not exist yet on disk, allow inside projLocal, project dataDir, or explicit scratch registration
     if (!isDir(normCamp)) {
       if (projLocal && isDir(projLocal) && inProjLocal) return true;
       if (inProjDataDir) return true;
+      if (inSanctionedScratch && allowRegisterScratch) return true;
       return false;
     }
 
     const contract = readJson(path.join(normCamp, "contract.json"), null);
     const discovery = readJson(path.join(normCamp, "discovery_catalog.json"), null);
     const dossier = readJson(path.join(normCamp, "research_dossier.json"), null);
+    const customBench = readJson(path.join(normCamp, "custom_benchmark.json"), null);
+    const campMeta = readJson(path.join(normCamp, "campaign_meta.json"), null);
 
     // Guard 1: If any campaign metadata specifies repo_root / project_path, ALL specified roots MUST match canonical projectState.localPath
     const campRootCandidates = [
@@ -4747,6 +4845,9 @@ export class BuilderSuiteManager {
       discovery?.project_path,
       dossier?.repo_root,
       dossier?.project_path,
+      customBench?.repo_root,
+      customBench?.project_path,
+      campMeta?.project_path,
     ].filter((v) => typeof v === "string" && v.trim());
 
     if (campRootCandidates.length > 0) {
@@ -4758,9 +4859,33 @@ export class BuilderSuiteManager {
       }
     }
 
-    // Guard 2: Platform mismatch guard across contract, discovery, and dossier (when both non-empty)
+    // Guard 1B: If campaign_meta.json specifies project_key, it MUST match projKey
+    if (campMeta?.project_key && projKey && String(campMeta.project_key) !== projKey) {
+      return false;
+    }
+
+    // Guard 1C: For sanctioned scratch dirs outside projLocal/dataDir, require verifiable ownership to THIS project
+    // (via matching repo_root/project_path, matching campaign_meta.json project_key, explicit registration, or existing scoped registry entry)
+    if (inSanctionedScratch && !inProjLocal && !inProjDataDir) {
+      const hasVerifiedRoot = campRootCandidates.length > 0;
+      const hasVerifiedKey = Boolean(campMeta?.project_key && projKey && String(campMeta.project_key) === projKey);
+      if (!hasVerifiedRoot && !hasVerifiedKey && !allowRegisterScratch) {
+        const scopedReg = projScopeId ? readJson(path.join(this.projectDirForScope(projScopeId), "optimizer.json"), null) : null;
+        const listedInScoped = Boolean(
+          scopedReg &&
+            ((scopedReg.activeCampaignDir && sameCanonicalPath(scopedReg.activeCampaignDir, normCamp)) ||
+              (Array.isArray(scopedReg.recentCampaigns) &&
+                scopedReg.recentCampaigns.some((c) => c?.dir && sameCanonicalPath(c.dir, normCamp))))
+        );
+        if (!listedInScoped) {
+          return false;
+        }
+      }
+    }
+
+    // Guard 2: Platform mismatch guard across contract, discovery, dossier, and meta (when both non-empty)
     const projPlat = String(projectState.platform || "").trim().toLowerCase();
-    const campPlats = [dossier?.platform, discovery?.platform, contract?.platform]
+    const campPlats = [dossier?.platform, discovery?.platform, contract?.platform, campMeta?.platform]
       .map((v) => String(v || "").trim().toLowerCase())
       .filter((v) => v && v !== "core");
     if (projPlat && projPlat !== "core" && campPlats.some((cp) => cp !== projPlat)) {
@@ -4768,7 +4893,7 @@ export class BuilderSuiteManager {
     }
 
     // Guard 3: If campaign lives inside a workspace marker dir outside Builder Suite's dataDir, owning root MUST match projectState.localPath
-    if (!isInsideRoot(normCamp, this.dataDir)) {
+    if (!isInsideRoot(normCamp, this.dataDir) && !inSanctionedScratch) {
       const markerMatch = normCamp.match(/^(.*?)[\\/]\.(?:dd-opt|duodiscover|teamwork-rl-optimize|builder-suite)(?:[\\/]|$)/i);
       if (markerMatch && markerMatch[1]) {
         if (!projLocal || !sameCanonicalPath(markerMatch[1], projLocal)) {
@@ -4782,8 +4907,10 @@ export class BuilderSuiteManager {
 
   _optCampaignRecordedAt(campaignDir, stateObj = null) {
     const candidates = [
+      stateObj?.research_dossier?.captured_at,
       stateObj?.research_dossier?.recorded_at,
       stateObj?.research_dossier?.updated_at,
+      stateObj?.discovery?.captured_at,
       stateObj?.discovery?.recorded_at,
       stateObj?.discovery?.created_at,
       stateObj?.goals?.created_at,
@@ -4802,6 +4929,16 @@ export class BuilderSuiteManager {
       for (const fname of ["discovery_catalog.json", "research_dossier.json", "goals.json", "contract.json"]) {
         const fp = path.join(campaignDir, fname);
         if (isFile(fp)) {
+          const parsed = readJson(fp, null);
+          const jsonTs =
+            parsed?.captured_at || parsed?.recorded_at || parsed?.updated_at || parsed?.created_at || "";
+          if (jsonTs) {
+            const jms = Date.parse(String(jsonTs));
+            if (!Number.isNaN(jms) && jms > bestMs) {
+              bestMs = jms;
+              bestIso = String(jsonTs);
+            }
+          }
           try {
             const mt = fs.statSync(fp).mtimeMs;
             if (mt > bestMs) {

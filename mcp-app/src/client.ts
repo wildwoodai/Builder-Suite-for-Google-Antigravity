@@ -258,6 +258,8 @@ const uiState = {
   modal: null as SuiteModal,
   modalError: "",
   activeResumePrompt: null as ResumePromptState | null,
+  launchRefreshMisses: 0,
+  launchRefreshKey: "",
 
   setup: {
     sourceTab: "folder",
@@ -1365,6 +1367,22 @@ function syncDraftsFromPayload(payload: SuitePayload, forceScreen = false, pinPr
     uiState.activeResumePrompt = null;
   }
 
+  const nextLaunchKey = `${p.localPath || p.githubUrl || p.projectName || ""}|${uiState.screen}|${payload.lastCompletedActivity?.completedAt || ""}`;
+  const prevDoneAt = prev?.lastCompletedActivity?.completedAt || "";
+  const nextDoneAt = payload.lastCompletedActivity?.completedAt || "";
+  if (nextLaunchKey !== uiState.launchRefreshKey || !isActiveToolMissingArtifact(payload)) {
+    uiState.launchRefreshKey = nextLaunchKey;
+    uiState.launchRefreshMisses = 0;
+    autoSyncUnchangedTicks = 0;
+  }
+  if (
+    uiState.canServerTools &&
+    getLaunchSyncState(payload).autoSyncing &&
+    (!prev || prevDoneAt !== nextDoneAt)
+  ) {
+    scheduleImmediateAutoSyncCheck();
+  }
+
   reconcileFeedbackBannerWithPayload(payload);
 }
 
@@ -1639,8 +1657,108 @@ async function sendThreadMessage(text: string, groupKey?: string): Promise<SendO
 let pollTimer: number | null = null;
 let tickTimer: number | null = null;
 let pollInFlight = false;
+let autoSyncKickTimer: number | null = null;
+let autoSyncUnchangedTicks = 0;
 
 const STALE_LAUNCH_POLL_MS = 10 * 60 * 1000;
+const AUTO_SYNC_AFTER_DONE_MS = 90 * 1000;
+const AUTO_SYNC_MAX_UNCHANGED_TICKS = 4;
+
+function isOptWaitingOnWizard(p: SuitePayload | null): boolean {
+  if (!p || uiState.screen !== "optimizer") return false;
+  return (
+    uiState.opt.view === "criteria" ||
+    uiState.opt.view === "cloud" ||
+    uiState.opt.view === "benchmark-setup" ||
+    !optCriteriaWizardComplete(p)
+  );
+}
+
+function isActiveToolMissingArtifact(p: SuitePayload | null): boolean {
+  if (!p) return false;
+  if (uiState.screen === "feature-builder") {
+    const fbRefStatus = p.featureBuilder?.refinement?.status || "idle";
+    return Boolean(
+      !p.featureBuilder?.hasContract &&
+        (fbRefStatus === "skipped" ||
+          fbRefStatus === "approved" ||
+          p.lastCompletedActivity?.tool === "feature-builder")
+    );
+  }
+  if (uiState.screen === "optimizer") {
+    return Boolean(!p.optimizer?.has_campaign && !isOptWaitingOnWizard(p));
+  }
+  if (uiState.screen === "error-checker") {
+    return Boolean(!p.errorChecker?.hasSession);
+  }
+  if (uiState.screen === "security-audit") {
+    return Boolean(
+      p.project.platform === "web" && uiState.sec.view !== "setup" && !p.securityAudit?.hasReport
+    );
+  }
+  return false;
+}
+
+function getLaunchSyncState(p: SuitePayload | null): {
+  doneMatchesScreen: boolean;
+  missingArtifact: boolean;
+  autoSyncing: boolean;
+  refreshMisses: number;
+} {
+  const doneMatchesScreen = Boolean(
+    p?.lastCompletedActivity?.done && p.lastCompletedActivity.tool === uiState.screen
+  );
+  const missingArtifact = isActiveToolMissingArtifact(p);
+  const completedMs = Date.parse(p?.lastCompletedActivity?.completedAt || "");
+  const doneAgeMs = Number.isNaN(completedMs) ? 0 : Math.max(0, Date.now() - completedMs);
+  const autoSyncing = Boolean(
+    uiState.canServerTools &&
+      doneMatchesScreen &&
+      missingArtifact &&
+      !p?.activity?.active &&
+      doneAgeMs <= AUTO_SYNC_AFTER_DONE_MS &&
+      uiState.launchRefreshMisses === 0 &&
+      autoSyncUnchangedTicks < AUTO_SYNC_MAX_UNCHANGED_TICKS
+  );
+  return {
+    doneMatchesScreen,
+    missingArtifact,
+    autoSyncing,
+    refreshMisses: uiState.launchRefreshMisses,
+  };
+}
+
+function scheduleImmediateAutoSyncCheck(): void {
+  if (autoSyncKickTimer !== null || !uiState.canServerTools) return;
+  autoSyncKickTimer = window.setTimeout(async () => {
+    autoSyncKickTimer = null;
+    if (uiState.busy || pollInFlight) return;
+    if (!getLaunchSyncState(uiState.payload).autoSyncing) return;
+    pollInFlight = true;
+    const epoch = projectPinEpoch;
+    try {
+      const res = await callServer("bs_get_state", { focusScreen: uiState.screen });
+      if (epoch !== projectPinEpoch || !res) return;
+      const missingBefore = isActiveToolMissingArtifact(uiState.payload);
+      const missingAfter = isActiveToolMissingArtifact(res);
+      const nextFp = computePayloadFingerprint(res);
+      if (missingBefore && !missingAfter) {
+        uiState.launchRefreshMisses = 0;
+        autoSyncUnchangedTicks = 0;
+        syncDraftsFromPayload(res, false, false);
+        showToast("Loaded saved results automatically ✓", "success");
+        render();
+      } else if (nextFp && nextFp !== lastPollFingerprint) {
+        syncDraftsFromPayload(res, false, false);
+        render();
+      }
+    } catch {
+      // non-fatal — regular interval poll continues
+    } finally {
+      pollInFlight = false;
+    }
+  }, 650);
+}
 
 function syncLivePolling(): void {
   const p = uiState.payload;
@@ -1650,12 +1768,7 @@ function syncLivePolling(): void {
   const wfFresh = Number.isNaN(wfTs) ? false : Date.now() - wfTs <= STALE_LAUNCH_POLL_MS;
   const optBenchStatus = p?.optimizer?.customBenchmark?.status || "idle";
   const optBenchDesigning = Boolean(uiState.screen === "optimizer" && optBenchStatus === "designing");
-  const optWaitingOnWizard =
-    uiState.screen === "optimizer" &&
-    (uiState.opt.view === "criteria" ||
-      uiState.opt.view === "cloud" ||
-      uiState.opt.view === "benchmark-setup" ||
-      !optCriteriaWizardComplete(p));
+  const optWaitingOnWizard = isOptWaitingOnWizard(p);
   const fbRef = p?.featureBuilder?.refinement;
   const fbRefStatus = fbRef?.status || "idle";
   const fbAwaitingRefine = Boolean(
@@ -1678,9 +1791,11 @@ function syncLivePolling(): void {
           !p.securityAudit?.hasReport &&
           doneTool !== "security-audit"))
   );
+  const launchSync = getLaunchSyncState(p);
   const awaitingBannerWork = Boolean(uiState.feedbackBanner?.working);
   const shouldPoll =
-    uiState.canServerTools && (actActive || wfLaunching || fbAwaitingRefine || optBenchDesigning || awaitingBannerWork);
+    uiState.canServerTools &&
+    (actActive || wfLaunching || launchSync.autoSyncing || fbAwaitingRefine || optBenchDesigning || awaitingBannerWork);
 
   if (shouldPoll && pollTimer === null) {
     pollTimer = window.setInterval(async () => {
@@ -1691,9 +1806,17 @@ function syncLivePolling(): void {
         const res = await callServer("bs_get_state", { focusScreen: uiState.screen });
         if (epoch !== projectPinEpoch) return;
         if (res) {
+          const wasAutoSyncing = getLaunchSyncState(uiState.payload).autoSyncing;
           const nextFp = computePayloadFingerprint(res);
           // Skip redundant full-DOM re-renders when state did not actually change (prevents accordion collapse & scroll jump!)
           if (nextFp && nextFp === lastPollFingerprint) {
+            if (wasAutoSyncing && isActiveToolMissingArtifact(res)) {
+              autoSyncUnchangedTicks += 1;
+              if (autoSyncUnchangedTicks >= AUTO_SYNC_MAX_UNCHANGED_TICKS) {
+                uiState.launchRefreshMisses = Math.max(uiState.launchRefreshMisses, 1);
+                render();
+              }
+            }
             return;
           }
           const prevFb = Boolean(uiState.payload?.featureBuilder?.hasContract);
@@ -1704,6 +1827,15 @@ function syncLivePolling(): void {
           const prevCampDir = uiState.payload?.optimizer?.campaign_dir || "";
           const prevEc = Boolean(uiState.payload?.errorChecker?.hasSession);
           const prevSec = Boolean(uiState.payload?.securityAudit?.hasReport);
+          if (!isActiveToolMissingArtifact(res)) {
+            uiState.launchRefreshMisses = 0;
+            autoSyncUnchangedTicks = 0;
+          } else if (wasAutoSyncing) {
+            autoSyncUnchangedTicks += 1;
+            if (autoSyncUnchangedTicks >= AUTO_SYNC_MAX_UNCHANGED_TICKS) {
+              uiState.launchRefreshMisses = Math.max(uiState.launchRefreshMisses, 1);
+            }
+          }
           syncDraftsFromPayload(res, false, false);
           const nextRefQId = res.featureBuilder?.refinement?.pendingQuestion?.id || "";
           const nextRefStatus = res.featureBuilder?.refinement?.status || "idle";
@@ -1726,7 +1858,10 @@ function syncLivePolling(): void {
             if (!prevSec && res.securityAudit?.hasReport && uiState.screen === "security-audit") {
               uiState.sec.view = "findings";
             }
-            showToast("Fresh live workspace data received ✓", "success");
+            showToast(
+              wasAutoSyncing ? "Loaded saved results automatically ✓" : "Fresh live workspace data received ✓",
+              "success"
+            );
           }
           render();
         }
@@ -2840,6 +2975,11 @@ function render(): void {
   const topRefreshBtn = guardedBtn("refresh-top", guard, `${ICONS.refresh} Refresh`, { busyText: "Refreshing…" });
   const topResetBtn = guardedBtn("reset-suite", guard, `${ICONS.reset} Reset`, { busyText: "Restarting…" });
   const topDemoBtn = guardedBtn("load-demo", guard, "Demo", { busyText: "Loading…" });
+  const launchSyncState = getLaunchSyncState(p);
+  const launchSync = {
+    autoSyncing: launchSyncState.autoSyncing,
+    refreshMisses: launchSyncState.refreshMisses,
+  };
   let mainContent = "";
   if (uiState.activeResumePrompt) {
     mainContent = renderResumeSessionPrompt(p, uiState.activeResumePrompt, uiState.canMessage, guard);
@@ -2848,11 +2988,11 @@ function render(): void {
   } else if (uiState.screen === "setup-tools") {
     mainContent = renderSetupToolsScreen(p, uiState.setup, guard);
   } else if (uiState.screen === "feature-builder") {
-    mainContent = renderFeatureBuilderWorkspace(p, uiState.fb, uiState.canMessage, guard, uiState.lastSentNote);
+    mainContent = renderFeatureBuilderWorkspace(p, uiState.fb, uiState.canMessage, guard, uiState.lastSentNote, launchSync);
   } else if (uiState.screen === "optimizer") {
-    mainContent = renderOptimizerWorkspace(p, uiState.opt, uiState.canMessage, guard, uiState.lastSentNote);
+    mainContent = renderOptimizerWorkspace(p, uiState.opt, uiState.canMessage, guard, uiState.lastSentNote, launchSync);
   } else if (uiState.screen === "security-audit") {
-    mainContent = renderSecurityAuditWorkspace(p, uiState.sec, uiState.canMessage, guard, uiState.lastSentNote);
+    mainContent = renderSecurityAuditWorkspace(p, uiState.sec, uiState.canMessage, guard, uiState.lastSentNote, launchSync);
   } else {
     mainContent = renderErrorCheckerWorkspace(
       p,
@@ -2860,7 +3000,8 @@ function render(): void {
       uiState.canMessage,
       guard,
       uiState.lastSentNote,
-      hasCompleteFeedbackBanner
+      hasCompleteFeedbackBanner,
+      launchSync
     );
   }
 
@@ -3320,12 +3461,32 @@ function bindEvents(): void {
           for (const [tok, val] of ecMediaCache.entries()) {
             if (val?.unavailable) ecMediaCache.delete(tok);
           }
+          const missingBefore = isActiveToolMissingArtifact(uiState.payload);
           const res = await callServer("bs_get_state", { focusScreen: uiState.screen });
-          if (res) syncDraftsFromPayload(res, false);
-          if (uiState.screen === "error-checker" && uiState.ec.drawerCauseId) {
-            ensureEcMediaLoaded(uiState.ec.drawerCauseId);
+          if (res) {
+            syncDraftsFromPayload(res, false);
+            const missingAfter = isActiveToolMissingArtifact(res);
+            if (uiState.screen === "error-checker" && uiState.ec.drawerCauseId) {
+              ensureEcMediaLoaded(uiState.ec.drawerCauseId);
+            }
+            if (missingBefore && !missingAfter) {
+              uiState.launchRefreshMisses = 0;
+              autoSyncUnchangedTicks = 0;
+              showToast("Loaded saved results ✓", "success");
+            } else if (
+              missingBefore &&
+              missingAfter &&
+              (actionKey === "refresh-launch" || res.lastCompletedActivity?.tool === uiState.screen)
+            ) {
+              uiState.launchRefreshMisses += 1;
+              autoSyncUnchangedTicks = AUTO_SYNC_MAX_UNCHANGED_TICKS;
+              showToast("No saved results attached yet — click 'Ask Gemini to Reload Results' below.", "default");
+            } else {
+              showToast("Refreshed Builder Suite state ✓", "success");
+            }
+          } else {
+            showToast("Refreshed Builder Suite state ✓", "success");
           }
-          showToast("Refreshed Builder Suite state ✓", "success");
           return true;
         } catch (err) {
           showToast(err instanceof Error ? err.message : String(err), "error");
@@ -6551,6 +6712,38 @@ function bindEvents(): void {
       async () => {
         const p = uiState.payload!;
         const sc = p.workflow.optimizerScope === "entire-app" ? "Entire App" : "Task-Related Area Only";
+        const isReloadOnly = Boolean(!p.optimizer?.has_campaign && p.lastCompletedActivity?.tool === "optimizer");
+        uiState.launchRefreshMisses = 0;
+        autoSyncUnchangedTicks = 0;
+        if (isReloadOnly) {
+          const upd = await callServer("bs_update_progress", {
+            tool: "optimizer",
+            kind: "discovering",
+            title: `Re-attaching saved Optimizer results for ${p.project.projectName}…`,
+            step: "Asking Gemini to attach the already-saved campaign directory into Builder Suite…",
+            percent: 90,
+          }).catch(() => null);
+          if (upd) syncDraftsFromPayload(upd, false);
+          const projPathArg = p.project.localPath || p.project.githubUrl || p.project.projectName;
+          const outcome = await sendThreadMessage(
+            [
+              `Optimizer already finished Phase 00A–00C on **${p.project.projectName}** (${p.project.platformLabel}), but the saved campaign directory hasn't loaded into the Builder Suite Side Pane yet.`,
+              `Do **NOT** re-run discovery or research from scratch. Simply locate the saved campaign directory (containing \`discovery_catalog.json\` and \`research_dossier.json\`) and re-attach it now by calling \`open_builder_suite(projectPath="${projPathArg}", campaignDir="<saved_campaign_dir>", screen="optimizer", subview="targets")\`.`,
+            ].join("\n"),
+            "workflow-reload"
+          );
+          if (outcome === "sent") {
+            setFeedbackBanner(
+              "royal",
+              "Reload Requested ✓",
+              "Asked Gemini to re-attach your saved Optimizer results",
+              "Gemini will attach the existing campaign directory without re-running discovery. Results will load here automatically.",
+              true
+            );
+            showToast("Asked Gemini to re-attach saved Optimizer results ✓", "success");
+          }
+          return outcome === "sent" || outcome === "deduped";
+        }
         const upd = await callServer("bs_update_progress", {
           tool: "optimizer",
           kind: "discovering",
@@ -7878,6 +8071,14 @@ async function boot(): Promise<void> {
     const ctx = app.getHostContext() as any;
     if (ctx?.theme) applyDocumentTheme(ctx.theme);
     if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
+
+    // If ontoolresult arrived before connect() resolved, re-render with live host capabilities so polling & thread actions activate immediately!
+    if (uiState.payload) {
+      render();
+      if (uiState.canServerTools && getLaunchSyncState(uiState.payload).autoSyncing) {
+        scheduleImmediateAutoSyncCheck();
+      }
+    }
 
     // Give the host's owning-thread `ontoolresult` a brief head start before falling back to `bs_get_state({})`
     if (!receivedInitialToolResult && !uiState.payload && uiState.canServerTools) {

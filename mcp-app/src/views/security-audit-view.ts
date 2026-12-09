@@ -463,7 +463,8 @@ function renderNoReportPlaceholder(
   tabName: string,
   canMessage: boolean,
   guard: ActionGuardState,
-  lastSentNote: string
+  lastSentNote: string,
+  launchSync: { autoSyncing?: boolean; refreshMisses?: number } = {}
 ): string {
   const actForSec = payload.activity?.active && payload.activity.tool === "security-audit" ? payload.activity : null;
   const doneForSec = payload.lastCompletedActivity?.tool === "security-audit" ? payload.lastCompletedActivity : null;
@@ -488,6 +489,8 @@ function renderNoReportPlaceholder(
       etaText: actForSec?.etaText,
       steps: actForSec?.steps,
       completedBrief: doneForSec,
+      autoSyncing: launchSync.autoSyncing,
+      refreshMisses: launchSync.refreshMisses,
     });
   }
 
@@ -1128,7 +1131,8 @@ export function renderSecurityAuditWorkspace(
   ui: SecUiState,
   canMessage: boolean,
   guard: ActionGuardState = EMPTY_GUARD,
-  lastSentNote = ""
+  lastSentNote = "",
+  launchSync: { autoSyncing?: boolean; refreshMisses?: number } = {}
 ): string {
   // Strictly Web Apps Only!
   if (payload.project.platform !== "web" || payload.securityAudit?.supported === false) {
@@ -1152,7 +1156,7 @@ export function renderSecurityAuditWorkspace(
           : ui.view === "posture"
             ? "4. Posture"
             : "5. Hardening Plan";
-    bodyHtml = renderNoReportPlaceholder(payload, tabTitle, canMessage, guard, lastSentNote);
+    bodyHtml = renderNoReportPlaceholder(payload, tabTitle, canMessage, guard, lastSentNote, launchSync);
   } else if (ui.view === "findings") {
     bodyHtml = renderFindingsTab(payload, ui, canMessage, guard);
   } else if (ui.view === "surface") {

@@ -514,30 +514,40 @@ export function renderLaunchingCard(opts: {
     detail?: string;
     steps?: Array<{ label: string; status: string }>;
   } | null;
+  autoSyncing?: boolean;
+  refreshMisses?: number;
 }): string {
+  const refreshMisses = Math.max(0, Number(opts.refreshMisses || 0));
+  const hasDoneBrief = Boolean(opts.completedBrief);
+  const isAutoSyncingDone = Boolean(hasDoneBrief && opts.autoSyncing && refreshMisses === 0);
+  const isDoneReloadRequired = Boolean(hasDoneBrief && refreshMisses >= 1);
+  const isIdleStale = Boolean(opts.stale && !hasDoneBrief);
+  const isActivelyRunning = !hasDoneBrief && !isIdleStale;
+
   const refreshBtn = guardedBtn("refresh-launch", opts.guard, `${ICONS.refresh} Refresh Now`, {
     busyText: "Refreshing…",
-    sentText: "Refreshed",
+    sentText: "Checked",
   });
   const resendBtn = guardedBtn(
     opts.resendBtnId,
     opts.guard,
-    opts.completedBrief ? "Ask Gemini to Reload Results" : "Re-send Prompt to Thread",
+    hasDoneBrief ? "Ask Gemini to Reload Results" : "Re-send Prompt to Thread",
     {
       busyText: "Sending…",
       sentText: "Sent to Thread",
       sendsPrompt: true,
     }
   );
-  const hasDoneBrief = Boolean(opts.completedBrief);
-  const isIdleStale = Boolean(opts.stale && !hasDoneBrief);
-  const isActivelyRunning = !hasDoneBrief && !isIdleStale;
 
-  const statusPillHtml = hasDoneBrief
-    ? `<span class="mf-status-pill mf-pill-warning">Agent Finished · Sync Needed</span>`
-    : isIdleStale
-      ? `<span class="mf-status-pill mf-pill-warning">Waiting · No live update (${esc(opts.elapsed)})</span>`
-      : `<span class="mf-status-pill mf-pill-success" data-live-elapsed="true" data-elapsed-prefix="Running · ">Running · ${esc(opts.elapsed)}</span>`;
+  const statusPillHtml = isAutoSyncingDone
+    ? `<span class="mf-status-pill mf-pill-royal">Agent Finished · Auto-Syncing…</span>`
+    : isDoneReloadRequired
+      ? `<span class="mf-status-pill mf-pill-warning">Sync Needed · Reload Required</span>`
+      : hasDoneBrief
+        ? `<span class="mf-status-pill mf-pill-warning">Agent Finished · Sync Needed</span>`
+        : isIdleStale
+          ? `<span class="mf-status-pill mf-pill-warning">Waiting · No live update (${esc(opts.elapsed)})</span>`
+          : `<span class="mf-status-pill mf-pill-success" data-live-elapsed="true" data-elapsed-prefix="Running · ">Running · ${esc(opts.elapsed)}</span>`;
 
   const headline = hasDoneBrief
     ? opts.completedBrief?.title || `${opts.toolBadge} Finished on ${opts.projectName}`
@@ -552,21 +562,34 @@ export function renderLaunchingCard(opts: {
       : opts.detail;
 
   const actionTone =
-    !opts.canMessage || hasDoneBrief || isIdleStale ? "mf-action-now-box--warning" : "mf-action-now-box--royal";
+    !opts.canMessage || (hasDoneBrief && !isAutoSyncingDone) || isIdleStale
+      ? "mf-action-now-box--warning"
+      : "mf-action-now-box--royal";
   const actionTitle = !opts.canMessage
     ? "Copy & paste the launch prompt into a chat thread"
-    : hasDoneBrief
-      ? "Gemini reported finishing — click Refresh Now to load saved results"
-      : isIdleStale
-        ? "Check your chat thread or click Refresh Now"
-        : "Nothing needed from you right now — Gemini is working";
+    : isAutoSyncingDone
+      ? "Gemini finished — loading saved results automatically…"
+      : isDoneReloadRequired
+        ? "Saved results didn't attach automatically after refresh"
+        : hasDoneBrief
+          ? "Gemini reported finishing — sync saved results"
+          : isIdleStale
+            ? "Check your chat thread or click Refresh Now"
+            : "Nothing needed from you right now — Gemini is working";
   const actionText = !opts.canMessage
     ? "Builder Suite was opened from the global sidebar without an attached chat thread. Click 'Copy Launch Prompt for Chat' below and paste it into any Antigravity thread."
-    : hasDoneBrief
-      ? "Gemini already completed this phase, but the saved workspace artifact hasn't loaded into this pane yet. Click 'Refresh Now' above — or click 'Ask Gemini to Reload Results' below to re-attach it automatically."
-      : isIdleStale
-        ? "Auto-polling paused after inactivity so this screen doesn't falsely look busy forever. Click 'Refresh Now' to pull the latest state, or click 'Re-send Prompt to Thread' to resume."
-        : "Your confirmed workflow is already running in your chat thread. Sit tight — this panel auto-refreshes every few seconds and will alert you if your input is needed.";
+    : isAutoSyncingDone
+      ? "No click needed. This panel is automatically syncing the saved workspace artifact and will open your results as soon as they load."
+      : isDoneReloadRequired
+        ? "Refresh checked disk state and found no newly attached artifact for this project yet. Click 'Ask Gemini to Reload Results' below so Gemini re-attaches its saved output folder without re-running work."
+        : hasDoneBrief
+          ? "Gemini already completed this phase, but the saved workspace artifact hasn't loaded into this pane yet. Click 'Refresh Now' once to check disk state, or click 'Ask Gemini to Reload Results' below to re-attach it."
+          : isIdleStale
+            ? "Auto-polling paused after inactivity so this screen doesn't falsely look busy forever. Click 'Refresh Now' to pull the latest state, or click 'Re-send Prompt to Thread' to resume."
+            : "Your confirmed workflow is already running in your chat thread. Sit tight — this panel auto-refreshes every few seconds and will alert you if your input is needed.";
+
+  const refreshPrimary = Boolean((hasDoneBrief && !isAutoSyncingDone && !isDoneReloadRequired) || isIdleStale);
+  const resendPrimary = Boolean(isDoneReloadRequired);
 
   const completedSteps = Array.isArray(opts.completedBrief?.steps) ? opts.completedBrief!.steps! : [];
 
@@ -574,12 +597,12 @@ export function renderLaunchingCard(opts: {
     <div class="mf-launch-card">
       <div class="mf-section-head">
         <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
-          ${isActivelyRunning ? `<span class="mf-pulse-dot" aria-hidden="true" role="presentation"></span>` : ""}
+          ${isActivelyRunning || isAutoSyncingDone ? `<span class="mf-pulse-dot" aria-hidden="true" role="presentation"></span>` : ""}
           <span class="mf-status-pill mf-pill-royal">${esc(opts.toolBadge)}</span>
           <span class="mf-status-pill">${esc(opts.scopeLabel)}</span>
           ${statusPillHtml}
         </div>
-        <button type="button" class="mf-btn ${hasDoneBrief || isIdleStale ? "mf-btn-primary" : "mf-btn-frosted"} ${refreshBtn.extraCls}" id="btn-launch-refresh" ${refreshBtn.attrs}>
+        <button type="button" class="mf-btn ${refreshPrimary ? "mf-btn-primary" : "mf-btn-frosted"} ${refreshBtn.extraCls}" id="btn-launch-refresh" ${refreshBtn.attrs}>
           ${refreshBtn.html}
         </button>
       </div>
@@ -603,7 +626,13 @@ export function renderLaunchingCard(opts: {
               etaText: opts.etaText,
               steps: opts.steps,
             })
-          : ""
+          : isAutoSyncingDone
+            ? renderLiveProgressBar({
+                label: "Syncing saved results into this pane automatically…",
+                indeterminate: true,
+                compact: true,
+              })
+            : ""
       }
 
       <div class="mf-action-now-box ${actionTone}">
@@ -643,7 +672,11 @@ export function renderLaunchingCard(opts: {
                 ${
                   isActivelyRunning
                     ? `<span class="mf-spinner" style="color:var(--mf-royal-500);margin:3px;"></span><span>Auto-polling live — results, checks, and evidence will appear here automatically as the agent runs</span>`
-                    : `<span class="mf-check-glyph mf-check-glyph-parked" style="width:20px;height:20px;font-size:11px;">!</span><span>Auto-polling paused after inactivity — click <strong>Refresh Now</strong> or check your Antigravity thread</span>`
+                    : isAutoSyncingDone
+                      ? `<span class="mf-spinner" style="color:var(--mf-royal-500);margin:3px;"></span><span>Auto-syncing saved results now — this panel will switch automatically as soon as they load</span>`
+                      : hasDoneBrief
+                        ? `<span class="mf-check-glyph mf-check-glyph-parked" style="width:20px;height:20px;font-size:11px;">!</span><span>Disk check complete — click <strong>Ask Gemini to Reload Results</strong> below to re-attach the output folder</span>`
+                        : `<span class="mf-check-glyph mf-check-glyph-parked" style="width:20px;height:20px;font-size:11px;">!</span><span>Auto-polling paused after inactivity — click <strong>Refresh Now</strong> or check your Antigravity thread</span>`
                 }
               </div>
             `
@@ -657,7 +690,7 @@ export function renderLaunchingCard(opts: {
         <div class="mf-action-grid">
           ${
             opts.canMessage
-              ? `<button type="button" class="mf-btn mf-btn-frosted ${resendBtn.extraCls}" id="${esc(opts.resendBtnId)}" ${resendBtn.attrs}>
+              ? `<button type="button" class="mf-btn ${resendPrimary ? "mf-btn-primary" : "mf-btn-frosted"} ${resendBtn.extraCls}" id="${esc(opts.resendBtnId)}" ${resendBtn.attrs}>
                   ${resendBtn.html}
                 </button>`
               : `<button type="button" class="mf-btn mf-btn-primary" id="${esc(opts.copyBtnId)}">

@@ -3109,6 +3109,31 @@ def cmd_record_criteria(args: argparse.Namespace) -> int:
     return 0
 
 
+def _resolve_campaign_repo_root(cdir: Path, explicit_repo_root: str = "") -> str:
+    """Resolve owning repository root from explicit flag or sibling campaign metadata files."""
+    if explicit_repo_root and str(explicit_repo_root).strip():
+        try:
+            return str(Path(str(explicit_repo_root).strip()).expanduser().resolve())
+        except Exception:
+            return str(explicit_repo_root).strip()
+    for fname in (
+        "custom_benchmark.json",
+        "contract.json",
+        "campaign_meta.json",
+        "research_dossier.json",
+        "discovery_catalog.json",
+    ):
+        data = load_json(cdir / fname, default=None)
+        if isinstance(data, dict):
+            cand = str(data.get("repo_root") or data.get("project_path") or "").strip()
+            if cand:
+                try:
+                    return str(Path(cand).expanduser().resolve())
+                except Exception:
+                    return cand
+    return ""
+
+
 def cmd_record_research(args: argparse.Namespace) -> int:
     cdir = Path(args.campaign_dir).resolve()
     paths = campaign_paths(cdir)
@@ -3130,6 +3155,9 @@ def cmd_record_research(args: argparse.Namespace) -> int:
         return 2
 
     dossier["platform"] = args.platform
+    repo_root = _resolve_campaign_repo_root(cdir, getattr(args, "repo_root", ""))
+    if repo_root:
+        dossier["repo_root"] = repo_root
     dossier["notes"] = args.notes or ""
     save_json(paths["research_dossier"], dossier)
     print(json.dumps(dossier, indent=2))
@@ -3268,6 +3296,7 @@ def cmd_record_discovery(args: argparse.Namespace) -> int:
         }
 
     all_est = estimate_neon_budget(total_hours, fleet_size=fleet_size, cache_hit_rate=args.cache_hit_rate)
+    repo_root = _resolve_campaign_repo_root(cdir, getattr(args, "repo_root", ""))
     catalog = {
         "captured_at": utc_now(),
         "platform": args.platform,
@@ -3284,6 +3313,8 @@ def cmd_record_discovery(args: argparse.Namespace) -> int:
         "optimize_everything_estimate": all_est,
         "notes": args.notes or "",
     }
+    if repo_root:
+        catalog["repo_root"] = repo_root
     save_json(paths["discovery"], catalog)
     print(json.dumps(catalog, indent=2))
     return 0
@@ -4237,6 +4268,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sp.add_argument("--campaign-dir", required=True)
     sp.add_argument("--platform", choices=["core", "macos", "windows", "ios", "web", "backend", "linux"], default="core")
+    sp.add_argument("--repo-root", default="", help="Optional path to the owning repository root (auto-inherited from campaign metadata when omitted).")
     sp.add_argument("--scope", choices=["entire-app", "task-area"], default="entire-app")
     sp.add_argument(
         "--codebase-survey",
@@ -4260,6 +4292,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("record-discovery", help="Validate & save Phase 00C benchmarkable optimization menu (machine-gated on record-research) + tiered Option A/B/C Ultra 5x/20x cost estimates")
     sp.add_argument("--campaign-dir", required=True)
     sp.add_argument("--platform", choices=["core", "macos", "windows", "ios", "web", "backend", "linux"], default="core")
+    sp.add_argument("--repo-root", default="", help="Optional path to the owning repository root (auto-inherited from campaign metadata when omitted).")
     sp.add_argument(
         "--items",
         required=True,

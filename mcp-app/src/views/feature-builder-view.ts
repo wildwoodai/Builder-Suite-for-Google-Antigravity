@@ -993,7 +993,8 @@ export function renderFeatureBuilderWorkspace(
   ui: FbUiState,
   canMessage: boolean,
   guard: ActionGuardState = EMPTY_GUARD,
-  lastSentNote = ""
+  lastSentNote = "",
+  launchSync: { autoSyncing?: boolean; refreshMisses?: number } = {}
 ): string {
   const fb = payload.featureBuilder;
   const wf = payload.workflow;
@@ -1065,6 +1066,8 @@ export function renderFeatureBuilderWorkspace(
           etaText: actForFb?.etaText,
           steps: actForFb?.steps,
           completedBrief: doneForFb,
+          autoSyncing: launchSync.autoSyncing,
+          refreshMisses: launchSync.refreshMisses,
         })}
       `;
     }

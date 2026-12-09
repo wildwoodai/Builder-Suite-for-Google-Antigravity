@@ -2497,7 +2497,8 @@ export function renderOptimizerWorkspace(
   ui: OptUiState,
   canMessage: boolean,
   guard: ActionGuardState = EMPTY_GUARD,
-  lastSentNote = ""
+  lastSentNote = "",
+  launchSync: { autoSyncing?: boolean; refreshMisses?: number } = {}
 ): string {
   const opt = payload.optimizer;
   const wf = payload.workflow;
@@ -2592,6 +2593,8 @@ export function renderOptimizerWorkspace(
           etaText: actForOpt?.etaText,
           steps: actForOpt?.steps,
           completedBrief: doneForOpt,
+          autoSyncing: launchSync.autoSyncing,
+          refreshMisses: launchSync.refreshMisses,
         })}
       `;
     }
