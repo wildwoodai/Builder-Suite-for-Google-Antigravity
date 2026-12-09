@@ -1781,16 +1781,88 @@ async function ensureEcMediaLoaded(causeId: string): Promise<void> {
   }
 }
 
+function isStageCompletedForCurrentRun(
+  p: SuitePayload,
+  stage: "feature-builder" | "optimizer" | "error-checker" | "security-audit"
+): boolean {
+  const wf = p.workflow;
+  const isDemo = p.project.sourceType === "demo";
+  // Before Tools & Scope is confirmed (fresh run or after Reset / Start Over),
+  // NO downstream tool stage has completed in this session yet!
+  if (!wf.confirmed) return false;
+  const wfStartTs = Date.parse(wf.confirmedAt || "");
+  const hasWfStart = !isDemo && !Number.isNaN(wfStartTs);
+  const isOlderThanCurrentRun = (iso: unknown): boolean => {
+    if (!hasWfStart) return false;
+    const ts = Date.parse(typeof iso === "string" ? iso : "");
+    return !Number.isNaN(ts) && ts < wfStartTs - 5000;
+  };
+
+  if (stage === "feature-builder") {
+    if (!p.featureBuilder?.evaluation?.passed) return false;
+    if (wf.stageStatus?.["feature-builder"] === "queued") return false;
+    const fbTs = p.featureBuilder?.ledger?.updatedAt || p.featureBuilder?.ledger?.createdAt;
+    if (isOlderThanCurrentRun(fbTs)) return false;
+    return true;
+  }
+  if (stage === "optimizer") {
+    if ((p.optimizer?.wins || []).length === 0) return false;
+    if (p.optimizer?.is_previous_assessment) return false;
+    if (wf.stageStatus?.optimizer === "queued") return false;
+    if (wf.assessmentDecision !== "reuse") {
+      const optTs = p.optimizer?.assessment_recorded_at || p.optimizer?.updated_at;
+      if (isOlderThanCurrentRun(optTs)) return false;
+    }
+    return true;
+  }
+  if (stage === "error-checker") {
+    const hs = p.errorChecker?.humanSummary;
+    const ecClean = hs?.truthfulStatus?.state === "completed_clean";
+    if (!ecClean) return false;
+    if (wf.stageStatus?.["error-checker"] === "queued") return false;
+    const ecTs =
+      hs?.loopExit?.ts ||
+      (p.lastCompletedActivity?.tool === "error-checker"
+        ? p.lastCompletedActivity.completedAt || p.lastCompletedActivity.updatedAt
+        : "") ||
+      p.errorChecker?.state?.status?.updated_at;
+    if (isOlderThanCurrentRun(ecTs)) return false;
+    if (hasWfStart && !ecTs && wf.stageStatus?.["error-checker"] !== "done") return false;
+    return true;
+  }
+  if (!p.securityAudit?.hasReport || !p.securityAudit.report) return false;
+  if (wf.stageStatus?.["security-audit"] === "queued") return false;
+  const openCritHigh = (p.securityAudit.report.findings || []).filter(
+    (f) => f.status !== "fixed" && f.status !== "false-positive" && (f.severity === "CRITICAL" || f.severity === "HIGH")
+  ).length;
+  if (openCritHigh > 0) return false;
+  if (isOlderThanCurrentRun(p.securityAudit.report.timestamp_utc)) return false;
+  return true;
+}
+
 function toolNavBadge(
   id: "feature-builder" | "optimizer" | "error-checker" | "security-audit"
 ): { text: string; cls: string; title?: string } {
   const p = uiState.payload;
   if (!p) return { text: "", cls: "" };
   const wf = p.workflow;
+  const defaultNum = id === "feature-builder" ? "1" : id === "optimizer" ? "2" : id === "error-checker" ? "3" : "4";
+  // On a fresh / restarted setup (before workflow is confirmed), never display stale historical ✓ badges
+  if (!wf.confirmed) {
+    return { text: defaultNum, cls: "" };
+  }
+  const wfStartTs = Date.parse(wf.confirmedAt || "");
+  const isDemo = p.project.sourceType === "demo";
+  const isStaleHistory = (iso: unknown): boolean => {
+    if (isDemo || Number.isNaN(wfStartTs)) return false;
+    const ts = Date.parse(typeof iso === "string" ? iso : "");
+    return !Number.isNaN(ts) && ts < wfStartTs - 5000;
+  };
   if (id === "feature-builder") {
     if (!wf.tools.featureBuilder && wf.confirmed) return { text: "Off", cls: "mf-nav-badge-off" };
     const ev = p.featureBuilder?.evaluation;
-    if (ev) return { text: `${ev.passedReqs}/${ev.totalReqs}`, cls: ev.passed ? "mf-nav-badge-ok" : "" };
+    const fbTs = p.featureBuilder?.ledger?.updatedAt || p.featureBuilder?.ledger?.createdAt;
+    if (ev && !isStaleHistory(fbTs)) return { text: `${ev.passedReqs}/${ev.totalReqs}`, cls: ev.passed ? "mf-nav-badge-ok" : "" };
     const refStatus = p.featureBuilder?.refinement?.status || "idle";
     if (refStatus === "spec-ready") return { text: "Spec", cls: "mf-nav-badge-warn" };
     if (refStatus === "interviewing") return { text: "Refine", cls: "" };
@@ -1799,7 +1871,10 @@ function toolNavBadge(
   if (id === "optimizer") {
     if (!wf.tools.optimizer && wf.confirmed) return { text: "Off", cls: "mf-nav-badge-off" };
     const wins = p.optimizer?.wins?.length || 0;
-    if (wins > 0) return { text: `${wins} win${wins === 1 ? "" : "s"}`, cls: "mf-nav-badge-ok" };
+    const optTs = p.optimizer?.assessment_recorded_at || p.optimizer?.updated_at;
+    if (wins > 0 && !p.optimizer?.is_previous_assessment && (wf.assessmentDecision === "reuse" || !isStaleHistory(optTs))) {
+      return { text: `${wins} win${wins === 1 ? "" : "s"}`, cls: "mf-nav-badge-ok" };
+    }
     return { text: "2", cls: "" };
   }
   if (id === "security-audit") {
@@ -1807,7 +1882,7 @@ function toolNavBadge(
       return { text: "Off", cls: "mf-nav-badge-off" };
     }
     const rep = p.securityAudit?.report;
-    if (p.securityAudit?.hasReport && rep) {
+    if (p.securityAudit?.hasReport && rep && !isStaleHistory(rep.timestamp_utc)) {
       const openCritHigh = (rep.findings || []).filter(
         (f) => f.status !== "fixed" && f.status !== "false-positive" && (f.severity === "CRITICAL" || f.severity === "HIGH")
       ).length;
@@ -1825,7 +1900,13 @@ function toolNavBadge(
   }
   if (!wf.tools.errorChecker && wf.confirmed) return { text: "Off", cls: "mf-nav-badge-off" };
   const hs = p.errorChecker?.humanSummary;
-  if (hs) {
+  const ecTs =
+    hs?.loopExit?.ts ||
+    (p.lastCompletedActivity?.tool === "error-checker"
+      ? p.lastCompletedActivity.completedAt || p.lastCompletedActivity.updatedAt
+      : "") ||
+    p.errorChecker?.state?.status?.updated_at;
+  if (hs && !isStaleHistory(ecTs) && wf.stageStatus?.["error-checker"] !== "queued") {
     const decCount = (hs.decisionsNeeded || []).length;
     const fixCount = (hs.fixedClusters || []).length;
     if (decCount > 0) return { text: `${decCount}`, cls: "mf-nav-badge-warn" };
@@ -1833,7 +1914,7 @@ function toolNavBadge(
     if (fixCount > 0) return { text: `${fixCount}✓`, cls: "mf-nav-badge-ok" };
   }
   const k = p.errorChecker?.state?.kpis;
-  if (k) {
+  if (k && !isStaleHistory(ecTs) && wf.stageStatus?.["error-checker"] !== "queued") {
     const total = Math.max(0, (k.issues_total || 0) - (k.issues_dismissed || 0));
     return {
       text: `${k.issues_checked_off}/${total}`,
@@ -2326,46 +2407,30 @@ function renderJourneyStrip(): string {
       ]
     : wf.order.filter((id) => isWeb || id !== "security-audit");
 
-  const secDone = Boolean(
-    p.securityAudit?.hasReport &&
-      (p.securityAudit.report?.findings || []).filter(
-        (f) => f.status !== "fixed" && f.status !== "false-positive" && (f.severity === "CRITICAL" || f.severity === "HIGH")
-      ).length === 0
-  );
-
   for (const id of enabledOrder) {
     if (id === "feature-builder") {
       toolSteps.push({
         screen: "feature-builder",
         label: "Feature Builder",
-        done: Boolean(p.featureBuilder?.evaluation?.passed),
+        done: isStageCompletedForCurrentRun(p, "feature-builder"),
       });
     } else if (id === "optimizer") {
       toolSteps.push({
         screen: "optimizer",
         label: "Optimizer",
-        done: (p.optimizer?.wins || []).length > 0,
+        done: isStageCompletedForCurrentRun(p, "optimizer"),
       });
     } else if (id === "error-checker") {
-      const ecClean = p.errorChecker?.humanSummary?.truthfulStatus?.state === "completed_clean";
-      const ecExitTs = Date.parse(p.errorChecker?.humanSummary?.loopExit?.ts || "");
-      const wfStartTs = Date.parse(wf.confirmedAt || "");
-      const isQueuedFromPriorRun =
-        wf.confirmed &&
-        wf.stageStatus?.["error-checker"] === "queued" &&
-        !Number.isNaN(ecExitTs) &&
-        !Number.isNaN(wfStartTs) &&
-        ecExitTs < wfStartTs;
       toolSteps.push({
         screen: "error-checker",
         label: "Error Checker",
-        done: Boolean(ecClean && !isQueuedFromPriorRun),
+        done: isStageCompletedForCurrentRun(p, "error-checker"),
       });
     } else if (id === "security-audit" && isWeb) {
       toolSteps.push({
         screen: "security-audit",
         label: "Security Audit",
-        done: secDone,
+        done: isStageCompletedForCurrentRun(p, "security-audit"),
       });
     }
   }
@@ -2387,14 +2452,7 @@ function renderJourneyStrip(): string {
             : uiState.screen === "security-audit"
               ? "Security Audit"
               : "Error Checker",
-      done:
-        uiState.screen === "feature-builder"
-          ? Boolean(p.featureBuilder?.evaluation?.passed)
-          : uiState.screen === "optimizer"
-            ? (p.optimizer?.wins || []).length > 0
-            : uiState.screen === "security-audit"
-              ? secDone
-              : p.errorChecker?.humanSummary?.truthfulStatus?.state === "completed_clean",
+      done: isStageCompletedForCurrentRun(p, uiState.screen),
     });
     const canonicalOrder: Record<string, number> = {
       "feature-builder": 1,
