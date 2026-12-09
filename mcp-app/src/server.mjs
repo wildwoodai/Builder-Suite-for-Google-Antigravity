@@ -247,6 +247,11 @@ function summarizeSuite(payload, prefix = "") {
         : "1. Feature Builder, 2. Optimizer, 3. Error Checker";
     return `${head}Builder Suite — ${projDesc}. Ready for tool selection (${toolList}).`;
   }
+  if (payload.resumePrompt) {
+    const rp = payload.resumePrompt;
+    const pipe = rp.pipelineLabels?.length ? rp.pipelineLabels.join(" -> ") : rp.resumeStageLabel;
+    return `${head}Builder Suite — Previous session found for ${projDesc} (last stage: ${rp.resumeStageLabel}; saved pipeline: ${pipe}). Builder Suite is asking the user in the Side Pane whether to continue in ${rp.resumeStageLabel} or start over from Screen 1. Do NOT auto-run old stages yet — ask the user whether they want to continue or start over (if they reply to start over in chat, call open_builder_suite with freshStart: true).`;
+  }
   const names = wf.order.map((id) =>
     id === "feature-builder"
       ? "1. Feature Builder"
@@ -463,6 +468,12 @@ async function main() {
           .describe(
             "Optional concise bulleted summary shown in the Builder Suite UI. MUST be 2–4 short newline-separated bullets ('- ...', max ~100 chars each, direct to the point — never a dense prose paragraph)."
           ),
+        freshStart: z
+          .boolean()
+          .optional()
+          .describe(
+            "Set true when the user explicitly asks to start over from the beginning (Screen 1 · Project & Platform). Safely resets setup and workflow state for this project without deleting code, git branches, or saved campaign/QA history."
+          ),
       },
       _meta: {
         ui: { resourceUri: APP_URI },
@@ -474,7 +485,7 @@ async function main() {
         },
       },
     },
-    async ({ screen, subview, projectPath, project, session, campaignDir, githubUrl, focusId, note } = {}, extra) => {
+    async ({ screen, subview, projectPath, project, session, campaignDir, githubUrl, focusId, note, freshStart } = {}, extra) => {
       try {
         const attachedRoots = await listAttachedRoots(server);
         const resolvedFolder = projectPath || project || "";
@@ -491,8 +502,8 @@ async function main() {
           folderPath: resolvedFolder || (priorSessionScope && fs.existsSync(priorSessionScope) ? priorSessionScope : ""),
           githubUrl: githubUrl || (!resolvedFolder && priorSessionScope && priorSessionScope.startsWith("http") ? priorSessionScope : ""),
           attachedRoots,
-          preserveConfirmed: true,
-          autoConfirm: Boolean(isToolScreen && (resolvedFolder || githubUrl || session || campaignDir)),
+          preserveConfirmed: !freshStart,
+          autoConfirm: Boolean(!freshStart && isToolScreen && (resolvedFolder || githubUrl || session || campaignDir)),
         });
         const projectScope =
           resolveEffectiveScope(
@@ -501,6 +512,15 @@ async function main() {
             attachedRoots,
             { allowSwitchProject: !isToolScreen }
           ) || "";
+        if (freshStart) {
+          const resetPayload = boundPayloadForTrajectory(
+            manager.resetSession(projectScope || resolvedFolder || null, { attachedRoots })
+          );
+          return {
+            content: [{ type: "text", text: summarizeSuite(resetPayload, "Started fresh on Screen 1 (Project & Platform).") }],
+            structuredContent: resetPayload,
+          };
+        }
         if (campaignDir) {
           try {
             manager.optSetActiveCampaign(campaignDir, { projectPath: projectScope, setActive: true });
@@ -533,6 +553,7 @@ async function main() {
             focusId: focusId || null,
             optOpts: { campaignDir: campaignDir || undefined },
             ecOpts: { project: projectScope || resolvedFolder || undefined, session: session || undefined },
+            promptResumeIfConfirmed: !screen,
           })
         );
         return {
@@ -861,6 +882,7 @@ async function main() {
           focusScreen: focusScreen || null,
           optOpts: { campaignDir: campaignDir || undefined },
           ecOpts: { project: projectScope || undefined, session: session || undefined },
+          promptResumeIfConfirmed: !focusScreen,
         });
         return {
           content: [{ type: "text", text: summarizeSuite(payload) }],

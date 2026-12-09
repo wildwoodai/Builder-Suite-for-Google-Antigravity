@@ -8026,6 +8026,7 @@ export class BuilderSuiteManager {
     optOpts = {},
     ecOpts = {},
     reset = false,
+    promptResumeIfConfirmed = false,
   } = {}) {
     const validRoots = (attachedRoots || []).filter((r) => isDir(r));
     const effectiveScope =
@@ -8147,6 +8148,97 @@ export class BuilderSuiteManager {
       recommendedScreen = workflow.activeStage || workflow.order[0] || "feature-builder";
     }
 
+    // Build a non-intrusive "Continue or Start Over?" prompt when opening Builder Suite fresh
+    // on a project that already has a confirmed prior workflow (and nothing is actively running).
+    let resumePrompt = null;
+    if (
+      promptResumeIfConfirmed &&
+      !focusScreen &&
+      !reset &&
+      project.detected &&
+      project.sourceType !== "demo" &&
+      project.confirmed &&
+      workflow.confirmed &&
+      !activity?.active
+    ) {
+      const stageLabelFor = (id) =>
+        id === "feature-builder"
+          ? "1. Feature Builder"
+          : id === "optimizer"
+            ? "2. Optimizer"
+            : id === "error-checker"
+              ? "3. Error Checker"
+              : id === "security-audit"
+                ? "4. Security Audit"
+                : id === "setup-tools"
+                  ? "Tools & Scope"
+                  : "Project & Platform";
+      const scopeLabelFor = (sc) => (sc === "entire-app" ? "Entire App" : "Task Area");
+      const pipelineLabels = (Array.isArray(workflow.order) ? workflow.order : []).map((id) => {
+        if (id === "feature-builder") return "1. Feature Builder";
+        if (id === "optimizer") return `2. Optimizer (${scopeLabelFor(workflow.optimizerScope)})`;
+        if (id === "error-checker") return `3. Error Checker (${scopeLabelFor(workflow.errorCheckerScope)})`;
+        if (id === "security-audit") return "4. Security Audit";
+        return stageLabelFor(id);
+      });
+      const candidateTimestamps = [
+        workflow.updatedAt,
+        workflow.confirmedAt,
+        lastCompletedActivity?.completedAt,
+        lastCompletedActivity?.updatedAt,
+        agentNote?.updatedAt,
+        optimizer?.assessment_recorded_at,
+        errorChecker?.humanSummary?.loopExit?.ts,
+      ]
+        .filter((t) => typeof t === "string" && !Number.isNaN(Date.parse(t)))
+        .sort((a, b) => Date.parse(b) - Date.parse(a));
+      const highlights = [];
+      if (featureBuilder?.hasContract) {
+        const reqs = Array.isArray(featureBuilder.ledger?.requirements) ? featureBuilder.ledger.requirements : [];
+        const doneReqs = reqs.filter((r) => r.status === "verified" || r.status === "done").length;
+        highlights.push(
+          `Feature Builder: ${featureBuilder.ledger?.title || "Active contract"}${reqs.length > 0 ? ` (${doneReqs}/${reqs.length} verified)` : ""}`
+        );
+      }
+      if (optimizer?.has_campaign) {
+        const winsCount = (optimizer.wins || []).length;
+        const targetsCount = (optimizer.discovery?.items || []).length;
+        highlights.push(
+          `Optimizer: ${winsCount > 0 ? `${winsCount} verified win${winsCount === 1 ? "" : "s"}` : `${targetsCount} target${targetsCount === 1 ? "" : "s"} discovered`}`
+        );
+      } else if (optimizer?.criteria?.confirmed) {
+        const g = optimizer.criteria.goals || {};
+        const picked = [g.performance && "Performance", g.efficiency && "Efficiency", g.cost && "Lower Costs"].filter(Boolean);
+        if (picked.length > 0) highlights.push(`Optimizer goals saved: ${picked.join(", ")}`);
+      }
+      if (errorChecker?.hasSession) {
+        const hs = errorChecker.humanSummary;
+        const openN = hs?.openRealIssues?.length ?? 0;
+        const fixedN = hs?.fixedClusters?.length ?? 0;
+        const decN = hs?.decisionsNeeded?.length ?? 0;
+        const bits = [`Round ${hs?.latestRound ?? errorChecker.state?.status?.round ?? 0}`];
+        if (fixedN > 0) bits.push(`${fixedN} fixed`);
+        if (openN > 0) bits.push(`${openN} open`);
+        if (decN > 0) bits.push(`${decN} decision${decN === 1 ? "" : "s"}`);
+        highlights.push(`Error Checker: ${bits.join(" · ")}`);
+      }
+      if (securityAudit?.hasReport && securityAudit.report) {
+        highlights.push(
+          `Security Audit: Grade ${securityAudit.report.overall_grade || "—"} (${securityAudit.report.overall_score ?? 0}/100)`
+        );
+      }
+      resumePrompt = {
+        token: `resume:${Date.now()}:${Math.random().toString(36).slice(2, 8)}`,
+        projectName: project.projectName,
+        platformLabel: project.platformLabel,
+        resumeScreen: recommendedScreen,
+        resumeStageLabel: stageLabelFor(recommendedScreen),
+        pipelineLabels,
+        lastActiveAt: candidateTimestamps[0] || null,
+        highlights: highlights.slice(0, 3),
+      };
+    }
+
     // Build cross-tool handoff summary (Feature Builder -> Optimizer -> Error Checker)
     const handoffFiles = Array.from(
       new Set([
@@ -8193,6 +8285,7 @@ export class BuilderSuiteManager {
       activity,
       lastCompletedActivity,
       agentNote,
+      resumePrompt,
       focusScreen: focusScreen || recommendedScreen,
       focusSubview: focusSubview || null,
       focusId: focusId || null,

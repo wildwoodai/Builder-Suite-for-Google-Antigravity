@@ -3,6 +3,7 @@ import type {
   ErrorCheckerMode,
   OrchestrationMode,
   PlatformId,
+  ResumePromptState,
   ScopeChoice,
   SecScopeMode,
   SuitePayload,
@@ -1129,6 +1130,104 @@ export function renderSetupToolsScreen(
         <button type="button" class="mf-btn mf-btn-primary ${confirmWfBtn.extraCls}" id="btn-confirm-workflow" ${confirmWfBtn.attrs}>
           ${confirmWfBtn.html}
         </button>
+      </div>
+    </div>
+  `;
+}
+
+function fmtRelativeSessionAge(iso: string | null | undefined): string {
+  if (!iso) return "";
+  const ts = Date.parse(iso);
+  if (Number.isNaN(ts)) return "";
+  const diffMin = Math.max(0, Math.round((Date.now() - ts) / 60000));
+  if (diffMin < 2) return "Active just now";
+  if (diffMin < 60) return `Last active ${diffMin}m ago`;
+  const diffHr = Math.round(diffMin / 60);
+  if (diffHr < 24) return `Last active ${diffHr}h ago`;
+  const diffDays = Math.round(diffHr / 24);
+  return `Last active ${diffDays}d ago`;
+}
+
+export function renderResumeSessionPrompt(
+  payload: SuitePayload,
+  rp: ResumePromptState,
+  _canMessage: boolean,
+  guard: ActionGuardState = EMPTY_GUARD
+): string {
+  const startOverBtn = guardedBtn("resume-start-over", guard, `${ICONS.reset} Start Over from Beginning`, {
+    busyText: "Resetting to Screen 1…",
+  });
+  const ageLabel = fmtRelativeSessionAge(rp.lastActiveAt);
+  const pipeline = Array.isArray(rp.pipelineLabels) && rp.pipelineLabels.length > 0 ? rp.pipelineLabels : [rp.resumeStageLabel];
+  const highlights = Array.isArray(rp.highlights) ? rp.highlights.filter(Boolean) : [];
+  const p = payload.project;
+
+  return `
+    <div class="mf-resume-wrap">
+      <div class="mf-card mf-resume-card" id="bs-resume-prompt-card">
+        <div class="mf-section-head" style="flex-wrap:wrap;gap:8px;">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <span class="mf-status-pill mf-pill-warning">Previous Session Found</span>
+            <span class="mf-status-pill mf-pill-royal">${esc(rp.projectName)} · ${esc(rp.platformLabel)}</span>
+            ${ageLabel ? `<span class="mf-status-pill">${esc(ageLabel)}</span>` : ""}
+          </div>
+        </div>
+
+        <div class="mf-resume-heading-block">
+          <h2 class="mf-hero-headline" style="font-size:19px;">
+            Continue in ${esc(rp.resumeStageLabel)}, or start over?
+          </h2>
+          <p class="mf-hero-subtext" style="margin-top:6px;">
+            Builder Suite picked up an earlier session for <strong>${esc(rp.projectName)}</strong>. Choose how you'd like to proceed before any tool runs.
+          </p>
+        </div>
+
+        <div class="mf-resume-summary-box">
+          <div class="mf-resume-summary-row">
+            <span class="mf-resume-summary-label">Saved Pipeline</span>
+            <div class="mf-resume-pipeline-chips">
+              ${pipeline
+                .map(
+                  (lbl, i) => `
+                  ${i > 0 ? `<span class="mf-journey-arrow" aria-hidden="true">→</span>` : ""}
+                  <span class="mf-status-pill ${i === 0 || lbl.startsWith(rp.resumeStageLabel) ? "mf-pill-royal" : ""}">${esc(lbl)}</span>
+                `
+                )
+                .join("")}
+            </div>
+          </div>
+          ${
+            p.localPath
+              ? `<div class="mf-resume-summary-row">
+                  <span class="mf-resume-summary-label">Workspace</span>
+                  <span class="mf-mono mf-resume-path">${esc(p.localPath)}</span>
+                </div>`
+              : ""
+          }
+          ${
+            highlights.length > 0
+              ? `<div class="mf-resume-highlights">
+                  <span class="mf-resume-summary-label">Saved Progress</span>
+                  <ul class="mf-agent-note-list">
+                    ${highlights.map((h) => `<li>${esc(h)}</li>`).join("")}
+                  </ul>
+                </div>`
+              : ""
+          }
+        </div>
+
+        <div class="mf-resume-actions">
+          <button type="button" class="mf-btn mf-btn-primary mf-resume-choice-btn" id="btn-resume-continue">
+            Continue in ${esc(rp.resumeStageLabel)} →
+          </button>
+          <button type="button" class="mf-btn mf-btn-frosted mf-resume-choice-btn ${startOverBtn.extraCls}" id="btn-resume-start-over" ${startOverBtn.attrs}>
+            ${startOverBtn.html}
+          </button>
+        </div>
+
+        <p class="mf-resume-safe-note">
+          Starting over resets setup back to <strong>Screen 1 (Project &amp; Platform)</strong> so you can pick tools and scope fresh — it never deletes your repository files, git branches, or past campaign/QA logs.
+        </p>
       </div>
     </div>
   `;

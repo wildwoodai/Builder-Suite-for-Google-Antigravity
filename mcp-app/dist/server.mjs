@@ -49981,7 +49981,8 @@ var BuilderSuiteManager = class {
     focusId = null,
     optOpts = {},
     ecOpts = {},
-    reset = false
+    reset = false,
+    promptResumeIfConfirmed = false
   } = {}) {
     const validRoots = (attachedRoots || []).filter((r2) => isDir(r2));
     const effectiveScope = (projectScope && String(projectScope).trim() ? String(projectScope).trim() : "") || validRoots[0] || null;
@@ -50061,6 +50062,72 @@ var BuilderSuiteManager = class {
     } else if (project.confirmed && workflow.confirmed) {
       recommendedScreen = workflow.activeStage || workflow.order[0] || "feature-builder";
     }
+    let resumePrompt = null;
+    if (promptResumeIfConfirmed && !focusScreen && !reset && project.detected && project.sourceType !== "demo" && project.confirmed && workflow.confirmed && !activity?.active) {
+      const stageLabelFor = (id) => id === "feature-builder" ? "1. Feature Builder" : id === "optimizer" ? "2. Optimizer" : id === "error-checker" ? "3. Error Checker" : id === "security-audit" ? "4. Security Audit" : id === "setup-tools" ? "Tools & Scope" : "Project & Platform";
+      const scopeLabelFor = (sc) => sc === "entire-app" ? "Entire App" : "Task Area";
+      const pipelineLabels = (Array.isArray(workflow.order) ? workflow.order : []).map((id) => {
+        if (id === "feature-builder") return "1. Feature Builder";
+        if (id === "optimizer") return `2. Optimizer (${scopeLabelFor(workflow.optimizerScope)})`;
+        if (id === "error-checker") return `3. Error Checker (${scopeLabelFor(workflow.errorCheckerScope)})`;
+        if (id === "security-audit") return "4. Security Audit";
+        return stageLabelFor(id);
+      });
+      const candidateTimestamps = [
+        workflow.updatedAt,
+        workflow.confirmedAt,
+        lastCompletedActivity?.completedAt,
+        lastCompletedActivity?.updatedAt,
+        agentNote?.updatedAt,
+        optimizer?.assessment_recorded_at,
+        errorChecker?.humanSummary?.loopExit?.ts
+      ].filter((t) => typeof t === "string" && !Number.isNaN(Date.parse(t))).sort((a, b) => Date.parse(b) - Date.parse(a));
+      const highlights = [];
+      if (featureBuilder?.hasContract) {
+        const reqs = Array.isArray(featureBuilder.ledger?.requirements) ? featureBuilder.ledger.requirements : [];
+        const doneReqs = reqs.filter((r2) => r2.status === "verified" || r2.status === "done").length;
+        highlights.push(
+          `Feature Builder: ${featureBuilder.ledger?.title || "Active contract"}${reqs.length > 0 ? ` (${doneReqs}/${reqs.length} verified)` : ""}`
+        );
+      }
+      if (optimizer?.has_campaign) {
+        const winsCount = (optimizer.wins || []).length;
+        const targetsCount = (optimizer.discovery?.items || []).length;
+        highlights.push(
+          `Optimizer: ${winsCount > 0 ? `${winsCount} verified win${winsCount === 1 ? "" : "s"}` : `${targetsCount} target${targetsCount === 1 ? "" : "s"} discovered`}`
+        );
+      } else if (optimizer?.criteria?.confirmed) {
+        const g = optimizer.criteria.goals || {};
+        const picked = [g.performance && "Performance", g.efficiency && "Efficiency", g.cost && "Lower Costs"].filter(Boolean);
+        if (picked.length > 0) highlights.push(`Optimizer goals saved: ${picked.join(", ")}`);
+      }
+      if (errorChecker?.hasSession) {
+        const hs = errorChecker.humanSummary;
+        const openN = hs?.openRealIssues?.length ?? 0;
+        const fixedN = hs?.fixedClusters?.length ?? 0;
+        const decN = hs?.decisionsNeeded?.length ?? 0;
+        const bits = [`Round ${hs?.latestRound ?? errorChecker.state?.status?.round ?? 0}`];
+        if (fixedN > 0) bits.push(`${fixedN} fixed`);
+        if (openN > 0) bits.push(`${openN} open`);
+        if (decN > 0) bits.push(`${decN} decision${decN === 1 ? "" : "s"}`);
+        highlights.push(`Error Checker: ${bits.join(" \xB7 ")}`);
+      }
+      if (securityAudit?.hasReport && securityAudit.report) {
+        highlights.push(
+          `Security Audit: Grade ${securityAudit.report.overall_grade || "\u2014"} (${securityAudit.report.overall_score ?? 0}/100)`
+        );
+      }
+      resumePrompt = {
+        token: `resume:${Date.now()}:${Math.random().toString(36).slice(2, 8)}`,
+        projectName: project.projectName,
+        platformLabel: project.platformLabel,
+        resumeScreen: recommendedScreen,
+        resumeStageLabel: stageLabelFor(recommendedScreen),
+        pipelineLabels,
+        lastActiveAt: candidateTimestamps[0] || null,
+        highlights: highlights.slice(0, 3)
+      };
+    }
     const handoffFiles = Array.from(
       /* @__PURE__ */ new Set([
         ...featureBuilder.touchedFiles || [],
@@ -50094,6 +50161,7 @@ var BuilderSuiteManager = class {
       activity,
       lastCompletedActivity,
       agentNote,
+      resumePrompt,
       focusScreen: focusScreen || recommendedScreen,
       focusSubview: focusSubview || null,
       focusId: focusId || null,
@@ -50282,6 +50350,11 @@ function summarizeSuite(payload, prefix = "") {
     const toolList = p2.platform === "web" ? "1. Feature Builder, 2. Optimizer, 3. Error Checker, 4. Security Audit (Web Apps Only)" : "1. Feature Builder, 2. Optimizer, 3. Error Checker";
     return `${head}Builder Suite \u2014 ${projDesc}. Ready for tool selection (${toolList}).`;
   }
+  if (payload.resumePrompt) {
+    const rp = payload.resumePrompt;
+    const pipe2 = rp.pipelineLabels?.length ? rp.pipelineLabels.join(" -> ") : rp.resumeStageLabel;
+    return `${head}Builder Suite \u2014 Previous session found for ${projDesc} (last stage: ${rp.resumeStageLabel}; saved pipeline: ${pipe2}). Builder Suite is asking the user in the Side Pane whether to continue in ${rp.resumeStageLabel} or start over from Screen 1. Do NOT auto-run old stages yet \u2014 ask the user whether they want to continue or start over (if they reply to start over in chat, call open_builder_suite with freshStart: true).`;
+  }
   const names = wf.order.map(
     (id) => id === "feature-builder" ? "1. Feature Builder" : id === "optimizer" ? `2. Optimizer (${wf.optimizerScope})` : id === "error-checker" ? `3. Error Checker (${wf.errorCheckerScope})` : `4. Security Audit (${wf.securityAuditScope || "repo-only"})`
   );
@@ -50429,6 +50502,9 @@ async function main() {
         focusId: external_exports.string().optional().describe("Optional item ID (e.g. REQ-01 or Error Checker cause ID) to open in the inspector drawer."),
         note: external_exports.string().optional().describe(
           "Optional concise bulleted summary shown in the Builder Suite UI. MUST be 2\u20134 short newline-separated bullets ('- ...', max ~100 chars each, direct to the point \u2014 never a dense prose paragraph)."
+        ),
+        freshStart: external_exports.boolean().optional().describe(
+          "Set true when the user explicitly asks to start over from the beginning (Screen 1 \xB7 Project & Platform). Safely resets setup and workflow state for this project without deleting code, git branches, or saved campaign/QA history."
         )
       },
       _meta: {
@@ -50441,7 +50517,7 @@ async function main() {
         }
       }
     },
-    async ({ screen, subview, projectPath, project, session, campaignDir, githubUrl, focusId, note } = {}, extra) => {
+    async ({ screen, subview, projectPath, project, session, campaignDir, githubUrl, focusId, note, freshStart } = {}, extra) => {
       try {
         const attachedRoots = await listAttachedRoots(server);
         const resolvedFolder = projectPath || project || "";
@@ -50454,8 +50530,8 @@ async function main() {
           folderPath: resolvedFolder || (priorSessionScope && fs8.existsSync(priorSessionScope) ? priorSessionScope : ""),
           githubUrl: githubUrl || (!resolvedFolder && priorSessionScope && priorSessionScope.startsWith("http") ? priorSessionScope : ""),
           attachedRoots,
-          preserveConfirmed: true,
-          autoConfirm: Boolean(isToolScreen && (resolvedFolder || githubUrl || session || campaignDir))
+          preserveConfirmed: !freshStart,
+          autoConfirm: Boolean(!freshStart && isToolScreen && (resolvedFolder || githubUrl || session || campaignDir))
         });
         const projectScope = resolveEffectiveScope(
           extra,
@@ -50463,6 +50539,15 @@ async function main() {
           attachedRoots,
           { allowSwitchProject: !isToolScreen }
         ) || "";
+        if (freshStart) {
+          const resetPayload = boundPayloadForTrajectory(
+            manager.resetSession(projectScope || resolvedFolder || null, { attachedRoots })
+          );
+          return {
+            content: [{ type: "text", text: summarizeSuite(resetPayload, "Started fresh on Screen 1 (Project & Platform).") }],
+            structuredContent: resetPayload
+          };
+        }
         if (campaignDir) {
           try {
             manager.optSetActiveCampaign(campaignDir, { projectPath: projectScope, setActive: true });
@@ -50492,7 +50577,8 @@ async function main() {
             focusSubview: normalizedSubview,
             focusId: focusId || null,
             optOpts: { campaignDir: campaignDir || void 0 },
-            ecOpts: { project: projectScope || resolvedFolder || void 0, session: session || void 0 }
+            ecOpts: { project: projectScope || resolvedFolder || void 0, session: session || void 0 },
+            promptResumeIfConfirmed: !screen
           })
         );
         return {
@@ -50778,7 +50864,8 @@ ${res.markdown}`
           projectScope,
           focusScreen: focusScreen || null,
           optOpts: { campaignDir: campaignDir || void 0 },
-          ecOpts: { project: projectScope || void 0, session: session || void 0 }
+          ecOpts: { project: projectScope || void 0, session: session || void 0 },
+          promptResumeIfConfirmed: !focusScreen
         });
         return {
           content: [{ type: "text", text: summarizeSuite(payload) }],

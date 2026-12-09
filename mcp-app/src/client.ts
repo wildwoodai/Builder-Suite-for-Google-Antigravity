@@ -23,6 +23,7 @@ import type {
   OrchestrationMode,
   PlatformId,
   RefractMode,
+  ResumePromptState,
   SecScopeMode,
   SecView,
   SecurityFinding,
@@ -34,6 +35,7 @@ import type {
 import { type ActionGuardState, esc, fmtElapsed, guardedBtn, ICONS, renderLiveProgressBar, showToast } from "./ui-helpers";
 import {
   isReadOnlyWorkflowDraft,
+  renderResumeSessionPrompt,
   renderSetupProjectScreen,
   renderSetupToolsScreen,
   suggestDefaultBranchName,
@@ -252,6 +254,7 @@ const uiState = {
   mobileDrawerOpen: false,
   modal: null as SuiteModal,
   modalError: "",
+  activeResumePrompt: null as ResumePromptState | null,
 
   setup: {
     sourceTab: "folder",
@@ -343,6 +346,7 @@ const uiState = {
 
 let projectPinEpoch = 0;
 let receivedInitialToolResult = false;
+const dismissedResumeTokens = new Set<string>();
 
 const PROJECT_SCOPED_TOOLS = new Set([
   "bs_get_state",
@@ -775,6 +779,7 @@ function computePayloadFingerprint(payload: SuitePayload | null): string {
       activity: payload.activity,
       lastCompletedActivity: payload.lastCompletedActivity,
       agentNote: payload.agentNote,
+      resumePromptToken: payload.resumePrompt?.token || "",
       featureBuilder: payload.featureBuilder,
       optimizer: payload.optimizer
         ? {
@@ -807,6 +812,7 @@ let scrollTopRaf1: number | null = null;
 let scrollTopRaf2: number | null = null;
 
 function getActivePageKey(): string {
+  if (uiState.activeResumePrompt) return "resume-prompt";
   const s = uiState.screen;
   if (s === "feature-builder") {
     if (uiState.fb.view === "refine") {
@@ -885,22 +891,10 @@ function scheduleScrollViewportToTop(): void {
 }
 
 function navigateToScreen(nextScreen: TopScreen): void {
-  if (projectChanged) {
-    uiState.ec.decisionSelections = {};
-  } else if (payload.errorChecker?.hasSession) {
-    const activeDecs: any[] = payload.errorChecker?.humanSummary?.decisionsNeeded || [];
-    const nextSel: Record<string, string> = {};
-    for (const dec of activeDecs) {
-      const picked = uiState.ec.decisionSelections[dec.id];
-      if (!picked) continue;
-      const opts = normalizeEcDecisionOptions(dec);
-      if (opts.some((o) => o.id === picked)) {
-        nextSel[dec.id] = picked;
-      }
-    }
-    uiState.ec.decisionSelections = nextSel;
+  if (uiState.activeResumePrompt) {
+    dismissedResumeTokens.add(uiState.activeResumePrompt.token);
+    uiState.activeResumePrompt = null;
   }
-
   const prevScreen = uiState.screen;
   uiState.screen = nextScreen;
   if (nextScreen !== prevScreen) {
@@ -1309,6 +1303,18 @@ function syncDraftsFromPayload(payload: SuitePayload, forceScreen = false, pinPr
     if (uiState.screen === "error-checker") uiState.ec.drawerCauseId = payload.focusId;
     if (uiState.screen === "security-audit") uiState.sec.drawerFingerprint = payload.focusId;
   }
+
+  // Handle "Continue previous session or Start Over?" prompt cleanly
+  if (payload.reset || payload.activity?.active) {
+    if (uiState.activeResumePrompt) dismissedResumeTokens.add(uiState.activeResumePrompt.token);
+    uiState.activeResumePrompt = null;
+  } else if (payload.resumePrompt && !dismissedResumeTokens.has(payload.resumePrompt.token)) {
+    uiState.activeResumePrompt = payload.resumePrompt;
+  } else if (forceScreen && explicitFocusScreen && !payload.resumePrompt) {
+    if (uiState.activeResumePrompt) dismissedResumeTokens.add(uiState.activeResumePrompt.token);
+    uiState.activeResumePrompt = null;
+  }
+
   reconcileFeedbackBannerWithPayload(payload);
 }
 
@@ -1838,6 +1844,7 @@ function toolNavBadge(
 }
 
 function screenTitle(): string {
+  if (uiState.activeResumePrompt) return "Resume or Start Over";
   switch (uiState.screen) {
     case "setup-project": return "Project & Platform Setup";
     case "setup-tools": return "Choose Tools & Pipeline Scope";
@@ -1944,7 +1951,7 @@ function renderNavContent(isMobileDrawer = false): string {
 
 function renderFloatingDock(guard: ActionGuardState): string {
   const p = uiState.payload;
-  if (!p) return "";
+  if (!p || uiState.activeResumePrompt) return "";
 
   let statText = "";
   let ctaId = "";
@@ -2718,7 +2725,9 @@ function render(): void {
   const topResetBtn = guardedBtn("reset-suite", guard, `${ICONS.reset} Reset`, { busyText: "Restarting…" });
   const topDemoBtn = guardedBtn("load-demo", guard, "Demo", { busyText: "Loading…" });
   let mainContent = "";
-  if (uiState.screen === "setup-project") {
+  if (uiState.activeResumePrompt) {
+    mainContent = renderResumeSessionPrompt(p, uiState.activeResumePrompt, uiState.canMessage, guard);
+  } else if (uiState.screen === "setup-project") {
     mainContent = renderSetupProjectScreen(p, uiState.setup, uiState.canMessage, guard);
   } else if (uiState.screen === "setup-tools") {
     mainContent = renderSetupToolsScreen(p, uiState.setup, guard);
@@ -4637,111 +4646,136 @@ function bindEvents(): void {
   document.getElementById("modal-backdrop")?.addEventListener("click", (e) => {
     if (e.target === e.currentTarget) closeModal();
   });
+  const executeResetSessionToScreen1 = async (toastMsg: string): Promise<boolean> => {
+    const projectPath = uiState.pinnedProjectPath || uiState.payload?.project.localPath || undefined;
+    let serverPayload: SuitePayload | null = null;
+    if (uiState.canServerTools) {
+      try {
+        const res = await callServer("bs_reset_session", projectPath ? { projectPath } : {});
+        if (res && typeof res === "object") {
+          serverPayload = res as SuitePayload;
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        uiState.modalError = msg || "Could not restart Builder Suite session.";
+        showToast(uiState.modalError, "error");
+        return false;
+      }
+    }
+
+    // Invalidate any in-flight background poll so stale responses cannot overwrite Screen 1
+    projectPinEpoch++;
+    if (uiState.activeResumePrompt) dismissedResumeTokens.add(uiState.activeResumePrompt.token);
+    uiState.activeResumePrompt = null;
+    uiState.modal = null;
+    uiState.modalError = "";
+    uiState.mobileDrawerOpen = false;
+    uiState.feedbackBanner = null;
+    uiState.lastLaunchPrompt = "";
+    uiState.lastSentNote = "";
+    uiState.fb.drawerReqId = null;
+    uiState.fb.composerDraft = "";
+    uiState.fb.alignFeedbackDraft = "";
+    uiState.fb.initializedRefineScopeKey = "";
+    resetLocalFbRefinementDrafts();
+    uiState.ec.drawerCauseId = null;
+    uiState.ec.decisionSelections = {};
+    uiState.sec.drawerFingerprint = null;
+    uiState.sec.configDirty = false;
+    uiState.sec.errorMessage = "";
+    uiState.sec.scanning = false;
+    uiState.sec.allowLocalDev = false;
+    uiState.opt.steeringDraft = "";
+    uiState.opt.criteriaDirty = false;
+    uiState.opt.cloudDirty = false;
+    uiState.opt.scopeDirtyForRerun = false;
+    uiState.opt.freshAssessmentPending = false;
+    resetLocalOptBenchmarkDrafts();
+    uiState.setup.blockerMessage = "";
+    uiState.setup.branchTouched = false;
+    uiState.setup.sourceExpanded = null;
+    uiState.setup.platformExpanded = null;
+    uiState.setup.taskBrief = "";
+    uiState.setup.customFocusArea = "";
+    recentSentPrompts.clear();
+    recentSentGroups.clear();
+    actionCooldownUntil.clear();
+
+    if (serverPayload) {
+      syncDraftsFromPayload(serverPayload, true, true);
+    } else if (!uiState.canServerTools && uiState.payload) {
+      uiState.payload = {
+        ...uiState.payload,
+        project: {
+          ...uiState.payload.project,
+          confirmed: false,
+          confirmedAt: null,
+        },
+        workflow: {
+          ...uiState.payload.workflow,
+          confirmed: false,
+          confirmedAt: null,
+          taskBrief: "",
+          customFocusArea: "",
+          stageStatus: {},
+        },
+        activity: null,
+        lastCompletedActivity: null,
+        agentNote: null,
+        resumePrompt: null,
+        focusScreen: "setup-project",
+        featureBuilder: {
+          ...(uiState.payload.featureBuilder || { hasContract: false }),
+          refinement: {
+            status: "idle",
+            mode: "quick",
+            taskBrief: "",
+            branches: [],
+            codebaseFacts: [],
+            pendingQuestion: null,
+            history: [],
+            spec: null,
+            userNotes: "",
+            awaitingAgent: false,
+            awaitingMessage: "",
+            startedAt: null,
+            updatedAt: null,
+            approvedAt: null,
+          },
+        },
+      };
+      lastPollFingerprint = computePayloadFingerprint(uiState.payload);
+    }
+
+    uiState.screen = "setup-project";
+    pendingScrollToTop = true;
+    showToast(toastMsg, "success");
+    return true;
+  };
+
+  document.getElementById("btn-resume-continue")?.addEventListener("click", () => {
+    const rp = uiState.activeResumePrompt;
+    if (!rp) return;
+    dismissedResumeTokens.add(rp.token);
+    uiState.activeResumePrompt = null;
+    uiState.screen = rp.resumeScreen;
+    pendingScrollToTop = true;
+    render();
+    showToast(`Resumed in ${rp.resumeStageLabel} ✓`, "success");
+  });
+
+  document.getElementById("btn-resume-start-over")?.addEventListener("click", () =>
+    runGuardedAction(
+      "resume-start-over",
+      () => executeResetSessionToScreen1("Started fresh at Screen 1 ✓"),
+      { cooldownMs: 1200, setGlobalBusy: true }
+    )
+  );
+
   document.getElementById("btn-confirm-reset-suite")?.addEventListener("click", () =>
     runGuardedAction(
       "confirm-reset-suite",
-      async () => {
-        const projectPath = uiState.pinnedProjectPath || uiState.payload?.project.localPath || undefined;
-        let serverPayload: SuitePayload | null = null;
-        if (uiState.canServerTools) {
-          try {
-            const res = await callServer("bs_reset_session", projectPath ? { projectPath } : {});
-            if (res && typeof res === "object") {
-              serverPayload = res as SuitePayload;
-            }
-          } catch (err) {
-            const msg = err instanceof Error ? err.message : String(err);
-            uiState.modalError = msg || "Could not restart Builder Suite session.";
-            showToast(uiState.modalError, "error");
-            return false;
-          }
-        }
-
-        // Invalidate any in-flight background poll so stale responses cannot overwrite Screen 1
-        projectPinEpoch++;
-        uiState.modal = null;
-        uiState.modalError = "";
-        uiState.mobileDrawerOpen = false;
-        uiState.feedbackBanner = null;
-        uiState.lastLaunchPrompt = "";
-        uiState.lastSentNote = "";
-        uiState.fb.drawerReqId = null;
-        uiState.fb.composerDraft = "";
-        uiState.fb.alignFeedbackDraft = "";
-        uiState.fb.initializedRefineScopeKey = "";
-        resetLocalFbRefinementDrafts();
-        uiState.ec.drawerCauseId = null;
-        uiState.ec.decisionSelections = {};
-        uiState.sec.drawerFingerprint = null;
-        uiState.sec.configDirty = false;
-        uiState.sec.errorMessage = "";
-        uiState.sec.scanning = false;
-        uiState.sec.allowLocalDev = false;
-        uiState.opt.steeringDraft = "";
-        uiState.opt.criteriaDirty = false;
-        uiState.opt.cloudDirty = false;
-        uiState.opt.scopeDirtyForRerun = false;
-        uiState.opt.freshAssessmentPending = false;
-        resetLocalOptBenchmarkDrafts();
-        uiState.setup.blockerMessage = "";
-        uiState.setup.branchTouched = false;
-        uiState.setup.sourceExpanded = null;
-        uiState.setup.platformExpanded = null;
-        uiState.setup.taskBrief = "";
-        uiState.setup.customFocusArea = "";
-        recentSentPrompts.clear();
-        recentSentGroups.clear();
-        actionCooldownUntil.clear();
-
-        if (serverPayload) {
-          syncDraftsFromPayload(serverPayload, true, true);
-        } else if (!uiState.canServerTools && uiState.payload) {
-          uiState.payload = {
-            ...uiState.payload,
-            project: {
-              ...uiState.payload.project,
-              confirmed: false,
-              confirmedAt: null,
-            },
-            workflow: {
-              ...uiState.payload.workflow,
-              confirmed: false,
-              confirmedAt: null,
-              taskBrief: "",
-              customFocusArea: "",
-              stageStatus: {},
-            },
-            activity: null,
-            lastCompletedActivity: null,
-            agentNote: null,
-            focusScreen: "setup-project",
-            featureBuilder: {
-              ...(uiState.payload.featureBuilder || { hasContract: false }),
-              refinement: {
-                status: "idle",
-                mode: "quick",
-                taskBrief: "",
-                branches: [],
-                codebaseFacts: [],
-                pendingQuestion: null,
-                history: [],
-                spec: null,
-                userNotes: "",
-                awaitingAgent: false,
-                awaitingMessage: "",
-                startedAt: null,
-                updatedAt: null,
-                approvedAt: null,
-              },
-            },
-          };
-          lastPollFingerprint = computePayloadFingerprint(uiState.payload);
-        }
-
-        uiState.screen = "setup-project";
-        showToast("Restarted Builder Suite from Screen 1 ✓", "success");
-        return true;
-      },
+      () => executeResetSessionToScreen1("Restarted Builder Suite from Screen 1 ✓"),
       { cooldownMs: 1200, setGlobalBusy: true }
     )
   );

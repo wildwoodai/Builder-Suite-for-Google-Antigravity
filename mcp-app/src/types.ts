@@ -488,6 +488,17 @@ export interface AgentNoteState {
   updatedAt: string;
 }
 
+export interface ResumePromptState {
+  token: string;
+  projectName: string;
+  platformLabel: string;
+  resumeScreen: TopScreen;
+  resumeStageLabel: string;
+  pipelineLabels: string[];
+  lastActiveAt: string | null;
+  highlights: string[];
+}
+
 export interface SuitePayload {
   version: string;
   serverTime: string;
@@ -499,6 +510,7 @@ export interface SuitePayload {
   activity: ActivityState | null;
   lastCompletedActivity: ActivityState | null;
   agentNote: AgentNoteState | null;
+  resumePrompt?: ResumePromptState | null;
   focusScreen: TopScreen;
   focusSubview: string | null;
   focusId: string | null;
