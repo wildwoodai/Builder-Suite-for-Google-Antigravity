@@ -347,18 +347,30 @@ export interface RecommendedBenchmarkTrack {
   id: string;
   title: string;
   summary: string;
+  measurementBoundary?: "end-to-end" | "engine-diagnostic";
+}
+
+export interface BenchmarkUserWaitMoment {
+  moment: string;
+  trigger: string;
+  doneWhen: string;
+  measurementBoundary: "end-to-end" | "engine-diagnostic";
+  trackId?: string;
 }
 
 export interface RecommendedBenchmarkConcept {
   id: string;
   name: string;
   packageSlug: string;
+  appDomain?: string;
+  appDomainLabel?: string;
   tagline: string;
   whatItTests: string;
   howItTests: string;
   bullets: string[];
   combinedMetrics: string[];
   tracks: RecommendedBenchmarkTrack[];
+  userWaitMoments?: BenchmarkUserWaitMoment[];
   absorbsDetectedCount: number;
   absorbsDetectedLabels: string[];
   bestPractices: string[];
@@ -394,6 +406,7 @@ export interface CustomBenchmarkState {
   useRecommendedPackage: boolean;
   includeCustom: boolean;
   externalRepos: ExternalBenchmarkRepo[];
+  userWaitMoments?: BenchmarkUserWaitMoment[];
   publishToGithubAtEnd: boolean;
   githubPublishRepoName: string;
   githubPublishVisibility: "public" | "private";

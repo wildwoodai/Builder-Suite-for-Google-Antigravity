@@ -1,129 +1,128 @@
-# Benchmark Architect Methodology (Publication-Grade, Anti-Cheat Harnesses)
+# Benchmark Architect Methodology (User-Wait First, End-to-End, Anti-Cheat)
 
-This reference defines the benchmark engineering methodology used by **Builder Suite → 2. Optimizer** and the `opt-benchmark-architect` specialist agent when designing cohesive unified benchmark packages, translating non-technical custom descriptions into concrete harnesses, integrating external GitHub benchmark repos, and packaging standalone open-source benchmarks.
-
----
-
-## Why One Cohesive Benchmark Package Beats 20 Scattered Micro-Benchmarks
-
-Running 15–20 unrelated or auto-scraped benchmark scripts during autonomous optimization creates four severe failure modes:
-
-1. **Diluted Signal & Reward Hacking:** Optimizing one narrow micro-benchmark often shifts work elsewhere or degrades real end-to-end latency.
-2. **Slow, Noisy Evaluation Loops:** Running dozens of uncalibrated scripts multiplies wall time and variance (`CV%`), wasting weekly model quota chasing noise.
-3. **Helper/Doc Misclassification:** Naively scanning `benchmarks/` picks up helper utilities, corpus generators, reports, and unit tests that are not runnable end-to-end benchmarks.
-4. **Missing Parity Checks:** Isolated micro-benchmarks rarely verify that the real shipping app still produces identical output quality, visual fidelity, and stability.
-
-**Default Strategy:** Synthesize **one cohesive, modular multi-track benchmark package** that combines the user's confirmed goals (`Speed`, `Efficiency`, `Lower Costs`) and key repo signals — while allowing users to **mix and match** it with curated existing repo benchmarks, pasted GitHub benchmark repositories, and plain-English custom descriptions.
+This reference defines the benchmark engineering methodology used by **Builder Suite → 2. Optimizer** and the `opt-benchmark-architect` specialist agent across **all types of applications** (Desktop GUI, Video/Media, Creative/Document, Web/SPA/SaaS, Mobile, CLI/DevTools, and Backend/API/AI Services).
 
 ---
 
-## The 10 Pillars of Publication-Grade Benchmark Design
+## Core Philosophy: Anything That Makes the User Wait Must Be Benchmarked End-to-End
 
-### 1. Strict Black-Box Measurement Boundary
-- Measure the **real shipping artifact** (compiled binary, app bundle, local production build, HTTP API server, or CLI entrypoint) through uniform external instrumentation.
-- Never trust self-reported internal timers, debug-only shortcuts, or flags that disable real user work (for example, muting audio decoding, skipping response serialization, bypassing GPU compositing, or disabling database durability).
-- Record exact software versions, build flags, and launch invocations in every raw result JSON.
+A benchmark is only useful if improving its score makes the real app tangibly faster, leaner, or cheaper for a real person.
+
+Before designing tracks or writing code, **study the actual app** (`README.md`, UI views/routes, entrypoints, file/media/data/export/API handlers) and complete a **Phase 0 User-Wait Discovery Audit**:
+
+1. **Understand the Product First:** What does a human open this app to do?
+2. **Walk the Full User Journey & Capture Every Non-Trivial Wait:** Anywhere a user clicks, launches, opens a file, types, scrolls, seeks, saves, exports, submits, or sends a request — and has to wait a noticeable amount of time — is a **mandatory benchmark candidate**.
+3. **Measure From User Trigger → User-Visible Completion:** Always time the *entire* real stack the human sits through (launcher + runtime boot + UI framework + file/network I/O + decode/compute + on-screen render/audio/output flush), **not** just an isolated internal C function or helper class.
+
+---
+
+## Phase 0: Universal User-Wait Taxonomy (All App Types)
+
+Every application — regardless of stack — exhibits a subset of **6 Universal User-Wait Moments**. Identify every one that is non-trivial in the target app:
+
+| App Type | 1. Cold & Warm Launch | 2. Open File / Load Content → Ready | 3. Interactive Action → Settled Response | 4. Heavy Work / Export / Build → Done | 5. Sustained Use & Stability | 6. Cloud / API / Metered Cost |
+|---|---|---|---|---|---|---|
+| **Video / Audio / Media Player or Editor** | App launch → usable window (cold & warm) | **Click/Open media file → live moving frames (frame #2+) & active audio on screen** | Seek/scrub/switch clip → clean landed frame; scroll media bin | Export/transcode/render clip → verified output file on disk | 30–60s playback FPS retention, `>250 ms` freeze count, memory-leak slope, GPU/battery Watts | Cloud proxy/transcode/CDN egress per session |
+| **Photo / Design / CAD / Document App** | Launch → ready workspace | Open large photo/canvas/doc → fully painted & interactive | Pan/zoom, apply filter/adjustment, undo/redo → painted frame | Export/save high-res/PDF → verified file on disk | Multi-edit memory growth, GPU/thermal steadiness | Cloud sync/storage/AI filter API calls |
+| **Web App / SPA / SaaS / E-Commerce** | First navigation → interactive UI (TTFB, FCP, LCP, INP) | Open key screen/dashboard/record → real data painted (not spinner) | Search/filter/sort/tab-switch/add-to-cart → updated DOM | Checkout, report export, file upload/import, AI generation → complete | Multi-route session JS heap growth, layout shift (CLS), frame drops | DB reads/writes, edge/serverless invocations, AI tokens, CDN egress |
+| **Mobile (iOS / Android)** | Tap icon → interactive home screen (cold & warm) | Tap item/media/document → loaded/playing on screen | Scroll feed, switch tab, gesture/search → settled 60/120 Hz UI | Upload/export/offline sync → complete | Sustained scroll/playback thermal state, battery/memory slope | Mobile API calls, payload bytes, push/storage usage |
+| **Developer Tool / IDE / CLI / Compiler** | Cold invocation → prompt/ready | Open/index repo or large file → symbols/UI ready | Search/autocomplete/jump/lint → results displayed | Full & incremental build/test/bundle/migrate → exit 0 + verified artifacts | Watch-mode memory leak & incremental latency drift | Remote cache/CI minutes/registry bandwidth |
+| **Backend / API / Data / AI Pipeline** | Cold container/worker boot → first healthy response | Load model/cache/connection pool → first real query served | End-to-end HTTP/RPC request → verified response (`p50`/`p95`/`p99`, TTFT for streaming) | Batch/ETL/training/inference job → verified output table/file | Sustained RPS soak, tail-latency drift, GC/RSS leak slope | Compute instance-hours, DB read units, LLM tokens, network egress |
+
+### Mandatory Rule for Selecting Tracks from the User-Wait Inventory
+- Every **High** or **Medium** wait moment discovered in Phase 0 MUST be covered by a real **`end-to-end`** track in the unified benchmark package.
+- If a wait moment only takes `< 1 ms` in real usage, skip it and focus on the waits users actually feel.
+- Publish the **User-Wait Coverage Matrix** (`moment`, `trigger`, `doneWhen`, `measurementBoundary`) in `README.md`, `METHODOLOGY.md`, and the `opt_save_benchmark_plan(status="ready-for-approval")` payload so the user can visually confirm every real wait moment is measured end-to-end **before** SHA-256 hash-locking.
+
+---
+
+## Explicitly Banned Shortcuts & Anti-Patterns
+
+The Benchmark Architect MUST NEVER take these shortcuts:
+
+| Banned Shortcut | Why It Misleads Users | Required Honest Practice |
+|---|---|---|
+| **Calling internal dylibs/modules (`dlopen`, private C ABI, direct service calls) and claiming "black-box shipping-app open/startup"** | Skips launcher, runtime startup (`.NET`/JVM/Electron/Node), UI framework mount, file-open permissions/events, window creation, and GPU/screen presentation — reporting e.g. `15 ms` when the user actually waits `150–450 ms`. | Launch the **real shipping `.app` / executable / browser / HTTP server / CLI** via standard OS mechanisms and observe externally from trigger to user-visible completion. Label any library-level micro-probe strictly as a secondary `engine-diagnostic` track. |
+| **Stopping an open-to-play test at an in-memory Frame-0 buffer copy** | Proves a decoder produced 1 buffer in RAM, NOT that the user saw live moving playback with audio in a window. | Wait for **visible on-screen presentation AND live motion** (at least 2 distinct advancing rendered frames, plus non-silent audio when audio is present). |
+| **Stopping a web load test at `DOMContentLoaded` or a loading skeleton** | Measures empty chrome while the user is still staring at a spinner waiting for real data. | Wait until real rendered content rows/elements are visible and interactive. |
+| **"Integrating" an attached GitHub benchmark repo by reading an old `summary.json` without executing it** | Measures a historical past version instead of the code currently being optimized! | Clone read-only into scratch and **execute** the external repo's runnable benchmark command against the current build (or explicitly report `not_executed_live` if blocked by missing permissions/tools). |
+| **Checking 15–20 scattered micro-scripts & docs into one run** | Noisy, slow, full of helper/doc files, encourages reward hacking. | Unify the discovered User-Wait moments into **one modular multi-track package** (`--preset smoke|standard|full`, `--tracks ...`). |
+
+---
+
+## The 10 Pillars of Publication-Grade Benchmark Architecture
+
+### 1. Strict End-to-End Black-Box Measurement Boundary
+- Primary User-Wait tracks observe the **unmodified shipping artifact** externally:
+  - **macOS Desktop:** Launch shipping `.app` (`open -a` / OS open event / `CGEvent`) + external optical/window/audio capture (`ScreenCaptureKit` / Accessibility / process-tree `proc_pid_rusage`) — zero internal self-reported timers or audio-muting/quality-lowering flags.
+  - **Windows Desktop:** Launch shipping executable + external DXGI/UIA3/ETW observation.
+  - **Web / SPA:** Real headless/headed browser (Playwright / CDP) against the real production build + external HTTP load probe.
+  - **iOS:** Shipping Simulator `.app` via `simctl` + XCUITest / screen capture.
+  - **Backend / CLI:** Real compiled binary or live HTTP server process tested over real stdio/sockets.
+- Optional `engine-diagnostic` sub-tracks (for fast inner-loop profiling of a specific codec, kernel, or SQL engine) may accompany the end-to-end tracks, **never replace them**.
 
 ### 2. Host & Environment Calibration First (`calibrate`)
-Before measuring candidates, run a deterministic calibration pass that captures:
-- **Hardware & OS Profile:** CPU core counts (performance/efficiency if applicable), RAM, GPU, OS/runtime version, power source (AC vs. battery), and initial thermal state.
-- **Probe & Idle Overhead Baselines:** Measure idle CPU, idle physical memory footprint, idle power/energy, and capture/timer quantization floor (`q_cal`) so active deltas subtract probe overhead uniformly.
-- **I/O & Dependency Ceilings:** Measure local storage read throughput (or baseline network RTT for API/cloud workloads) and emit a transparent environment warning if a host bottleneck could skew high-throughput tracks.
+Before running measurements, record:
+- Hardware/OS profile (CPU topology, RAM, GPU, OS/runtime version, AC power, initial thermal state).
+- Probe & idle baselines (idle CPU, idle physical memory footprint, idle power/energy, timer/capture quantization floor `q_cal`) so active deltas subtract probe overhead uniformly.
+- Local storage sequential read throughput (or network RTT for API workloads) with transparent warnings if a host ceiling could skew results.
 
 ### 3. Deterministic, Zero-Bloat Synthetic Workloads + External Manifest
-- **Zero Large Binaries Committed:** Never check giant media files, raw datasets, or proprietary customer data into the benchmark package.
-- **Seeded Generator (`generate_corpus` / `generate_fixtures`):** Generate deterministic, high-entropy synthetic workloads on demand using a fixed PRNG seed so anyone on any machine gets byte-identical test inputs.
-- **Optional Real-World Manifest:** When real third-party assets are useful (real documents, camera samples, public datasets), reference them strictly via original public URLs + `SHA-256` checksums in a manifest (`fixtures_manifest.json`) with a local verifier script.
+- Never commit giant media files, datasets, or private user data into the benchmark package.
+- Generate deterministic seeded synthetic inputs on demand (`generate_fixtures` / `generate_corpus`) with realistic complexity (e.g., high-entropy motion + embedded optical verification markers + active audio for media; realistic distributions for DB/API/UI).
+- Reference optional real-world third-party assets strictly via a SHA-256 URL manifest (`fixtures_manifest.json`) with a local verifier script.
 
-### 4. Cohesive Multi-Track Modular Design (`--preset` & `--tracks`)
-Organize the unified package into clear, composable tracks tailored to the confirmed platform and goals:
+### 4. Cohesive Modular Tracks (`--preset` & `--tracks`)
+Organize all discovered User-Wait moments cleanly under one CLI entrypoint:
+- `--preset smoke`: Fast representative subset covering every primary User-Wait moment (for crisp calibration & rapid RL iteration).
+- `--preset standard`: Full clean-room confirmation matrix.
+- `--preset full`: Deep stress/soak/edge-case matrix.
+- `--tracks ...`: Run any individual track cleanly.
 
-| Track | Purpose | Examples Across Platforms |
-|---|---|---|
-| **T1 — Core Steady-State Speed & Throughput** | Primary user-facing workload under realistic load | Rendering/playback fluency (FPS & pacing), API req/s & p50/p95 latency, query/build throughput |
-| **T2 — Cold & Warm Startup / Open Latency** | Time from user launch/request to first usable response | Cold/warm app launch to first painted frame, SSR TTFB/LCP, CLI cold start, serverless cold boot |
-| **T3 — Output Quality & Lossless Parity** | Objective proof that output did not degrade | Optical color/pixel diff (`ΔE2000` / SSIM), exact JSON/numerical tolerance, audio/media presence, schema parity |
-| **T4 — Real-World Edge Cases & Stress** | Hard inputs that expose shortcuts | High-concurrency bursts, malformed/large inputs, variable frame rates / complex layouts, cache misses |
-| **T5 — Interactive / Random-Access Tail Latency** | Responsiveness to live user actions | Seek/scrub latency, filter/search typing latency, p99 tail latency under load |
-| **T6 — Sustained Soak, Memory-Leak & Energy/Cost** | Stability over sustained runs | 30–60s soak FPS/throughput retention, physical memory slope (`MB/min`), stall events (`>250 ms`), CPU/GPU Watts or metered API/DB calls per operation |
+### 5. Built-In Anti-Cheat & Lossless Output Parity Gate
+Embed hard verification directly inside the scorer so any shortcut disqualifies the run (`status = "disqualified"`):
+- Exact output verification (checksum/MAD == 0 for lossless paths, objective optical colorimetry `ΔE2000` / SSIM for rendered visuals, exact JSON/schema/row parity for APIs/data, non-silent audio verification).
+- Live-motion / non-blank / non-spinner guards (proving real work rendered on screen).
+- Explicit stall/freeze/timeout penalties (never silently discarding slow outliers).
 
-Provide **`--preset smoke`** (fast 15–45 s loop for rapid RL iteration), **`--preset standard`** (full clean-room confirmation), and **`--tracks T1,T2,...`** selectors.
-
-### 5. Built-In Anti-Cheat & Content Verification
-Embed objective verification right inside the scorer so no candidate can game the number:
-- Verify the app actually completed the work (deterministic payload checksum, rendered frame/barcode/perceptual-hash progression, non-silent output, exact row counts, schema assertions).
-- Apply explicit **stall / freeze / timeout penalties** (never silently drop slow outliers or multi-second freezes).
-- Apply **degenerate-output guards** (if output fails parity, is empty, or completes suspiciously below physical I/O minimums, mark `unverified` / `disqualified`).
-
-### 6. Multi-Trial Cache, Warmup & Thermal Control
-- **Warm-Cache Trials:** Discard explicit warmup runs, then record `N >= 4` untouched measured trials (`CV% <= 15%` stability guard required before SHA-256 hash-locking).
-- **Cold-Start Trials:** When cold launch matters, run `N >= 2` clean restarts with full process exit and short thermal cooldown between runs.
-- **Interleaved Order:** When comparing baseline vs. candidate (or multiple targets), interleave trial order (`A, B, A, B, ...`) to neutralize thermal throttling and background OS drift.
+### 6. Multi-Trial Cache, Warmup & Thermal-Order Control
+- Separate **Cold-Start** trials (`N >= 2` clean quit + cooldown) from **Warm** trials (explicit discarded warmup + `N >= 4` timed runs with `CV% <= 15%`).
+- Interleave baseline vs. candidate trial order (`A, B, A, B, ...`) to cancel thermal throttling and cache drift.
 
 ### 7. Decoupled Multi-Lens Scoring (Never Hide Trade-Offs)
-Report distinct dimensions transparently rather than collapsing everything into one opaque score:
-- **Primary Speed / Quality Lens** (e.g., p95 latency, FPS/fluency score)
-- **Efficiency & Resource Lens** — use **hybrid absolute + incremental delta** memory/CPU/energy scoring (`50% peak footprint + 50% active delta over idle`) so full-featured apps are rewarded for lean memory without unfair idle-shell distortion
-- **Cost Lens** (when `Lower Costs` is active) — metered API tokens/calls, DB reads/writes, egress bytes, or estimated monthly spend per 1,000 operations
-- **Coverage & Parity Lens** — % of tracks/cases passed with lossless output parity
-- **Transparent Weighted Composite** — published *alongside* (never replacing) the individual lenses
+Publish independent lenses transparently alongside any composite score:
+- **User-Wait Speed Lens** (per wait moment: cold/warm open-to-ready, interactive latency, throughput/smoothness)
+- **Efficiency & Resource Lens** (hybrid `50% peak + 50% active delta over idle` physical memory, CPU/GPU/energy)
+- **Cost Lens** (when `Lower Costs` is active: metered API calls/tokens, DB reads, egress bytes, $/1k ops)
+- **Parity & Coverage Lens** (% of tracks passed with 100% lossless quality)
 
-### 8. Publication-Grade Statistics (Zero Heavy Dependencies)
-Implement statistics using the platform's standard library (Python `math`/`statistics`/`random`, Node `node:crypto`, etc.) so anyone can run the benchmark without fragile dependency chains:
-- **Location & Spread:** Median (primary anchor), arithmetic mean, sample stdev (`ddof=1`), p95/p99, and `CV%` (`stdev / |mean| * 100`).
-- **Confidence Intervals:** Seeded bootstrap 95% confidence intervals (e.g., 10,000 deterministic resamples) across trials/cases.
-- **Paired Hypothesis Testing:** Two-sided paired Wilcoxon signed-rank test (or Student-$t$ lower confidence bound in `dd_campaign.py`) on matched workloads.
-- **Weight Sensitivity:** Optional Dirichlet weight perturbation (`±25%`, 1,000 draws) to verify that winners remain stable (`rank_stability_pct`) and aren't artifacts of arbitrary weight choices.
+### 8. Publication-Grade Zero-Dependency Statistics
+Pure standard-library implementation (`math`, `statistics`, `random`):
+- Median (primary anchor), mean, sample stdev (`ddof=1`), p95/p99, `CV%` (`<= 15%` guard).
+- **Seeded Bootstrap 95% Confidence Intervals** (10,000 resamples).
+- **Paired Non-Parametric Significance** (two-sided paired Wilcoxon signed-rank test / Student-$t$ LCB).
+- **Weight Sensitivity** (1,000-draw Dirichlet perturbation `±25%` reporting `rank_stability_pct`).
 
-### 9. External GitHub Benchmark Repository Integration
-When a user pastes one or more external benchmark repo URLs (e.g., `https://github.com/org/benchmark-suite`):
-1. **Validate & Clone Read-Only to Scratch:** Only accept `https://` Git URLs without embedded credentials. Clone shallowly (`--depth 1`) into an isolated scratch folder outside the user's repository working tree (e.g., inside the campaign folder's `.external-benchmarks/`).
-2. **Audit Before Executing:** Read `README.md`, `METHODOLOGY.md`, and entry scripts first to confirm safe non-destructive execution and check prerequisites. Never execute uninspected shell commands or modify the external repo.
-3. **Wrap Cleanly into Unified Evaluation:** Capture structured JSON metrics from the external benchmark alongside any unified/custom/existing benchmarks so all active harness sources participate in untouched baselines and 5-stage clean-room verification.
+### 9. Live External GitHub Benchmark Repository Integration
+When the user attaches external GitHub benchmark URL(s):
+1. Validate `https://` URL (no credentials or shell metacharacters) and shallow-clone read-only into an isolated scratch folder outside the user's repo.
+2. Audit `README.md`, `METHODOLOGY.md`, and entry scripts before running.
+3. **Execute live** against the current app build (e.g., matching tracks/preset) and unify the newly measured metrics into the run output. Never pretend a static cached `summary.json` is a live measurement of the current build; if host prerequisites prevent live execution, report `status: "not_executed_live"` with exact missing prerequisites.
 
 ### 10. Standalone GitHub-Publishable Package Layout & Hygiene Gate
-When packaging a benchmark for reuse in `benchmarks/<package-slug>/` — and especially when the user opts to **Publish Benchmark to GitHub** at optimization conclusion — structure it as a clean, self-contained repository:
-
-```text
-<package-slug>/
-├── README.md                 # Plain-English overview, Quick Start, results table template
-├── METHODOLOGY.md            # Invariants, tracks, scoring math, anti-cheat & statistical rigor
-├── CONTRIBUTING.md           # How to add drivers/targets or reproduce runs
-├── LICENSE                   # MIT (default for public open-source release)
-├── .gitignore
-├── calibrate.<ext>           # Host hardware & idle-overhead calibration
-├── generate_fixtures.<ext>   # Deterministic zero-bloat synthetic workload generator
-├── run_benchmark.<ext>       # Modular CLI (--preset smoke|standard|full --tracks ...)
-├── scoring.<ext>             # Anti-cheat parity checks & decoupled multi-lens scorer
-├── stats.<ext>               # Zero-dep median, CV%, seeded bootstrap CI, paired significance
-├── report.<ext>              # Markdown + JSON + optional SVG Pareto/summary charts
-└── tests/
-    ├── test_scoring.<ext>    # Deterministic scoring & anti-cheat unit tests
-    └── test_repo_hygiene.<ext> # Fails if secrets, absolute local paths, or large binaries exist
-```
-
-**Mandatory Pre-Publish Hygiene Gate (Before Creating or Pushing Any GitHub Repo):**
-1. Run `test_scoring` and `test_repo_hygiene` — **0 failures required**.
-2. Scan every file in the export folder for:
-   - API keys, tokens, `.env` values, credentials, private emails
-   - Local usernames or absolute paths (`/Users/...`, `/Volumes/...`, `C:\Users\...`)
-   - Private company/app internals that the user did not explicitly choose to disclose
-   - Committed binary media/dataset bloat (`> 1 MB`)
-3. Show the user the sanitized file list, `README.md` preview, and exact target repo name + visibility (`public` vs `private`). **Never push or create a public GitHub repo without explicit user confirmation.**
+Structure `benchmarks/<package-slug>/` cleanly so it can be published standalone to GitHub when optimization concludes:
+- `README.md` (plain-English overview, **User-Wait Coverage Matrix**, Quick Start, results template)
+- `METHODOLOGY.md` (invariants, end-to-end boundaries, tracks, scoring math, statistical rigor)
+- `CONTRIBUTING.md`, `LICENSE` (MIT), `.gitignore`
+- Modular scripts (`calibrate`, `generate_fixtures`, `run_benchmark`, `scoring`, `stats`, `report`)
+- `tests/test_scoring` + `tests/test_repo_hygiene` (fails on any secret, credential, absolute local path, or committed binary `> 1 MB`)
+- **Explicit Owner Review Gate:** Always show the sanitized file list and README preview and wait for explicit user approval before creating or pushing any GitHub repository.
 
 ---
 
 ## Translating Plain-English User Descriptions (Non-Technical Mode)
 
-When a user writes a non-technical request in the custom benchmark box — for example:
-- *"Opening a big document feels sluggish and scrolling stutters on my laptop"*
-- *"Checkout takes way too long and our cloud database bill jumps during busy hours"*
-- *"Exporting a video heats up the fans and drains battery fast"*
-
-Translate it systematically into:
-1. **Plain-English Summary (≤ 4 bullets):**
-   - **What it tests:** Exact user action in everyday words
-   - **How it tests:** Exact repeatable measurement setup (synthetic workload, warm/cold trials)
-   - **What counts as better:** Primary metric + resource/cost lens
-   - **Quality safeguard:** Proof that visual/output quality stays 100% intact
-2. **Concrete Technical Spec:** Target workflow, primary metric, unit, direction (`minimize` / `maximize`), fixture generator, warmup/trial count (`>= 4` runs, `CV% <= 15%`), and lossless parity check.
+When a user describes what feels slow in everyday words (e.g., *"Opening a video takes too long"*, *"Checkout feels sluggish"*, *"Exporting heats up my laptop"*):
+1. Map their description directly into the **Phase 0 User-Wait Inventory** as a top-priority **`end-to-end`** wait moment.
+2. Explain **What it tests**, **How it tests**, **What counts as better**, and **How quality is protected** in **≤ 4 plain-English bullets**.
+3. Never downgrade their end-to-end wait request into an internal unit/library micro-benchmark.

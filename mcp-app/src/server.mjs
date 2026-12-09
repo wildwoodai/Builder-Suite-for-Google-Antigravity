@@ -2153,6 +2153,17 @@ async function main() {
             })
           )
           .optional(),
+        userWaitMoments: z
+          .array(
+            z.object({
+              moment: z.string(),
+              trigger: z.string().optional(),
+              doneWhen: z.string().optional(),
+              measurementBoundary: z.enum(["end-to-end", "engine-diagnostic"]).optional(),
+              trackId: z.string().optional(),
+            })
+          )
+          .optional(),
         publishToGithubAtEnd: z.boolean().optional(),
         githubPublishRepoName: z.string().optional(),
         githubPublishVisibility: z.enum(["public", "private"]).optional(),

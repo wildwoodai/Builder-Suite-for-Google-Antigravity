@@ -86,14 +86,21 @@ python3 "$OPT_CLI" --help
        --status <designing|ready> [--confirmed]
      ```
    - **Designing, Calibrating & Hash-Locking via `opt-benchmark-architect` (`build-custom` / `both` with `status === "designing"`):**
-     1. Delegate to **`opt-benchmark-architect`** (`invoke_subagent(TypeName="opt-benchmark-architect", Model="inherit", ...)`) following the 10-pillar methodology in [references/benchmark-architect.md](./references/benchmark-architect.md): black-box external measurement, host/idle calibration, deterministic zero-bloat synthetic workload generator, cohesive modular tracks (`--preset smoke|standard|full`), built-in anti-cheat output parity checks, zero-dep statistics, and standalone GitHub-publishable layout (`README.md`, `METHODOLOGY.md`, `CONTRIBUTING.md`, `LICENSE`, `tests/test_scoring`, `tests/test_repo_hygiene`).
+     1. Delegate to **`opt-benchmark-architect`** (`invoke_subagent(TypeName="opt-benchmark-architect", Model="inherit", ...)`) following the **Phase 0 User-Wait Discovery Framework** and 10-pillar methodology in [references/benchmark-architect.md](./references/benchmark-architect.md):
+        - **Study the app first & inventory every non-trivial User-Wait Moment** across all app types (launch/open-file-to-ready or live playback, interactive actions/search/seek, export/save/build, sustained stability, and metered cloud/API flows).
+        - **Measure primary user waits strictly end-to-end** through the real shipping app, browser, CLI, or live server — NEVER fake "black-box shipping-app open/startup" via `dlopen`/internal library micro-probes or stop a video open test at a static Frame-0 RAM copy without visible motion.
+        - **Execute attached external GitHub benchmark repos live** against the current build (never pretend parsing a stale cached `summary.json` is a live measurement).
+        - Structure with host/idle calibration, zero-bloat deterministic synthetic fixtures, modular `--preset smoke|standard|full`, built-in anti-cheat parity, zero-dep stats, and standalone GitHub-publishable layout (`README.md`, `METHODOLOGY.md`, `CONTRIBUTING.md`, `LICENSE`, `tests/test_scoring`, `tests/test_repo_hygiene`).
      2. Calibrate across **`>= 4` untouched runs** and verify **`CV% <= 15%`** (tune warmups/iterations to isolate noise before proposing).
-     3. Publish stats to the Side Pane via:
+     3. Publish stats AND the explicit `userWaitMoments` boundary matrix to the Side Pane via:
         ```json
         opt_save_benchmark_plan({
           "status": "ready-for-approval",
           "proposedCommand": "<exact repeatable command>",
           "proposedFiles": ["benchmarks/<slug>/run_benchmark.py", "benchmarks/<slug>/scoring.py"],
+          "userWaitMoments": [
+            { "trackId": "T1", "moment": "Open File to Live Playback", "trigger": "Open file in shipping app (cold & warm)", "doneWhen": "Live advancing frames + audio on screen", "measurementBoundary": "end-to-end" }
+          ],
           "calibration": { "count": 4, "runs": [r1, r2, r3, r4], "mean": ..., "median": ..., "stdev": ..., "cvPct": ..., "maxCvPct": 15.0, "stable": true }
         })
         ```

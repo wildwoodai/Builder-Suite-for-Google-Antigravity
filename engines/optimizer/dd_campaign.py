@@ -2802,6 +2802,17 @@ def cmd_record_benchmark_plan(args: argparse.Namespace) -> int:
         except Exception as exc:
             errors.append(f"Invalid JSON for --recommended-package: {exc}")
 
+    user_wait_moments = prev.get("user_wait_moments", [])
+    if getattr(args, "user_wait_moments", ""):
+        try:
+            raw_waits = _load_json_arg(args.user_wait_moments)
+            if isinstance(raw_waits, list):
+                user_wait_moments = raw_waits
+            else:
+                errors.append("--user-wait-moments must be a JSON array.")
+        except Exception as exc:
+            errors.append(f"Invalid JSON for --user-wait-moments: {exc}")
+
     if errors:
         print(json.dumps({"valid": False, "errors": errors}, indent=2), file=sys.stderr)
         return 2
@@ -2823,6 +2834,7 @@ def cmd_record_benchmark_plan(args: argparse.Namespace) -> int:
         "use_recommended_package": bool(use_rec_arg) if use_rec_arg is not None else bool(prev.get("use_recommended_package", mode != "existing")),
         "include_custom": bool(inc_custom_arg) if inc_custom_arg is not None else bool(prev.get("include_custom", False)),
         "external_repos": external_repos,
+        "user_wait_moments": user_wait_moments,
         "publish_to_github_at_end": bool(pub_gh_arg) if pub_gh_arg is not None else bool(prev.get("publish_to_github_at_end", True)),
         "github_publish_repo_name": str(getattr(args, "github_publish_repo_name", "") or prev.get("github_publish_repo_name") or "").strip(),
         "selected_existing": selected_existing,
@@ -4171,6 +4183,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--use-recommended-package", action="store_true", default=None, help="Include the Recommended Unified Benchmark Package")
     sp.add_argument("--include-custom", action="store_true", default=None, help="Include a plain-English custom benchmark")
     sp.add_argument("--external-repos", default="", help="JSON array (or @file or CSV of URLs) of external GitHub benchmark repositories")
+    sp.add_argument("--user-wait-moments", default="", help="JSON array (or @file) of user-wait moments and their end-to-end vs engine-diagnostic boundary")
     sp.add_argument("--publish-to-github-at-end", action="store_true", default=None, help="Offer to publish the standalone benchmark package to GitHub at conclusion")
     sp.add_argument("--github-publish-repo-name", default="", help="Proposed standalone GitHub repo name for post-optimization publishing")
     sp.add_argument("--selected-existing", default="", help="CSV or JSON array of selected existing benchmark commands/paths")

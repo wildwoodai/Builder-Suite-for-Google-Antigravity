@@ -922,6 +922,7 @@ function defaultCustomBenchmark() {
     useRecommendedPackage: true,
     includeCustom: false,
     externalRepos: [],
+    userWaitMoments: [],
     publishToGithubAtEnd: true,
     githubPublishRepoName: "",
     githubPublishVisibility: "public",
@@ -1002,6 +1003,31 @@ export function sanitizeExternalBenchmarkRepo(raw) {
   };
 }
 
+function normalizeUserWaitMoments(rawList) {
+  if (!Array.isArray(rawList)) return [];
+  return rawList
+    .filter((item) => item && typeof item === "object")
+    .slice(0, 10)
+    .map((item) => {
+      const moment = redactPotentialSecrets(String(item.moment || item.title || ""), 120);
+      if (!moment) return null;
+      const boundaryRaw = String(
+        item.measurementBoundary || item.measurement_boundary || item.boundary || "end-to-end"
+      )
+        .trim()
+        .toLowerCase();
+      const measurementBoundary = boundaryRaw === "engine-diagnostic" ? "engine-diagnostic" : "end-to-end";
+      return {
+        moment,
+        trigger: redactPotentialSecrets(String(item.trigger || ""), 200),
+        doneWhen: redactPotentialSecrets(String(item.doneWhen || item.done_when || ""), 240),
+        measurementBoundary,
+        trackId: String(item.trackId || item.track_id || "").trim().slice(0, 20) || undefined,
+      };
+    })
+    .filter(Boolean);
+}
+
 function normalizeRecommendedPackage(raw) {
   if (!raw || typeof raw !== "object") return null;
   const name = redactPotentialSecrets(String(raw.name || ""), 140);
@@ -1023,8 +1049,13 @@ function normalizeRecommendedPackage(raw) {
           id: String(t.id || `T${idx + 1}`).slice(0, 16),
           title: redactPotentialSecrets(String(t.title || `Track ${idx + 1}`), 90),
           summary: redactPotentialSecrets(String(t.summary || ""), 220),
+          measurementBoundary:
+            String(t.measurementBoundary || t.measurement_boundary || "").toLowerCase() === "engine-diagnostic"
+              ? "engine-diagnostic"
+              : "end-to-end",
         }))
     : [];
+  const userWaitMoments = normalizeUserWaitMoments(raw.userWaitMoments || raw.user_wait_moments);
   const absorbsLabels = Array.isArray(raw.absorbsDetectedLabels || raw.absorbs_detected_labels)
     ? (raw.absorbsDetectedLabels || raw.absorbs_detected_labels)
         .map((s) => redactPotentialSecrets(String(s || ""), 120))
@@ -1045,12 +1076,15 @@ function normalizeRecommendedPackage(raw) {
       .replace(/[^a-z0-9-]+/g, "-")
       .replace(/^-+|-+$/g, "")
       .slice(0, 80),
+    appDomain: String(raw.appDomain || raw.app_domain || "").slice(0, 40) || undefined,
+    appDomainLabel: redactPotentialSecrets(String(raw.appDomainLabel || raw.app_domain_label || ""), 64) || undefined,
     tagline: redactPotentialSecrets(String(raw.tagline || ""), 240),
     whatItTests: redactPotentialSecrets(String(raw.whatItTests || raw.what_it_tests || ""), 260),
     howItTests: redactPotentialSecrets(String(raw.howItTests || raw.how_it_tests || ""), 260),
     bullets,
     combinedMetrics,
     tracks,
+    userWaitMoments,
     absorbsDetectedCount: Math.max(
       0,
       Number(raw.absorbsDetectedCount ?? raw.absorbs_detected_count ?? absorbsLabels.length) || 0
@@ -1264,6 +1298,7 @@ function normalizeCustomBenchmark(raw) {
   const normalizedLockedAt = normalizedStatus === "locked" ? raw.lockedAt || raw.locked_at || null : null;
   const filteredOutCount = Math.max(0, Number(raw.filteredOutCount ?? raw.filtered_out_count ?? 0) || 0);
   const selectionGuidance = redactPotentialSecrets(String(raw.selectionGuidance || raw.selection_guidance || ""), 320);
+  const userWaitMoments = normalizeUserWaitMoments(raw.userWaitMoments || raw.user_wait_moments);
   return {
     checkedAt: raw.checkedAt || null,
     detectedBenchmarks,
@@ -1273,6 +1308,7 @@ function normalizeCustomBenchmark(raw) {
     useRecommendedPackage,
     includeCustom,
     externalRepos,
+    userWaitMoments,
     publishToGithubAtEnd,
     githubPublishRepoName,
     githubPublishVisibility,
@@ -1705,7 +1741,121 @@ function detectProjectBenchmarks(localPath) {
   };
 }
 
-function synthesizeRecommendedBenchmarkConcept(projState, criteria, detectedBenchmarks = []) {
+function readFirstBytesSafe(filePath, maxBytes = 3072) {
+  try {
+    if (!isFile(filePath)) return "";
+    const fd = fs.openSync(filePath, "r");
+    try {
+      const buf = Buffer.alloc(maxBytes);
+      const n = fs.readSync(fd, buf, 0, maxBytes, 0);
+      return buf.subarray(0, n).toString("utf8");
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return "";
+  }
+}
+
+function inferAppDomainAndUserWaits(localPath, projState, detectedBenchmarks = []) {
+  const platform = String(projState?.platform || "web").toLowerCase();
+  const parts = [
+    String(projState?.projectName || ""),
+    ...(Array.isArray(projState?.frameworks) ? projState.frameworks : []),
+    ...(Array.isArray(projState?.reasons) ? projState.reasons : []),
+    ...(Array.isArray(detectedBenchmarks)
+      ? detectedBenchmarks.map((d) => `${d.plainTitle || ""} ${d.label || ""} ${(d.metricHints || []).join(" ")}`)
+      : []),
+  ];
+
+  // Fast read-only codebase signal inspection (README + manifest + shallow top-level/src/native names)
+  if (localPath && isDir(localPath)) {
+    for (const docName of ["README.md", "readme.md", "package.json", "Cargo.toml", "pyproject.toml", "Package.swift"]) {
+      const snippet = readFirstBytesSafe(path.join(localPath, docName), 3072);
+      if (snippet) parts.push(snippet);
+    }
+    try {
+      const top = fs.readdirSync(localPath, { withFileTypes: true }).slice(0, 60);
+      for (const ent of top) {
+        if (ent.name.startsWith(".") || ent.name === "node_modules") continue;
+        parts.push(ent.name);
+        if (ent.isDirectory() && /^(?:src|app|apps|native|packages|Sources|cmd|lib)$/i.test(ent.name)) {
+          try {
+            const sub = fs.readdirSync(path.join(localPath, ent.name), { withFileTypes: true }).slice(0, 50);
+            for (const s of sub) {
+              parts.push(s.name);
+              if (s.isDirectory() && !s.name.startsWith(".")) {
+                try {
+                  const sub2 = fs.readdirSync(path.join(localPath, ent.name, s.name), { withFileTypes: true }).slice(0, 40);
+                  for (const s2 of sub2) parts.push(s2.name);
+                } catch {
+                  // ignore
+                }
+              }
+            }
+          } catch {
+            // ignore
+          }
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  const corpus = parts.join(" ").toLowerCase();
+  const countMatches = (re) => (corpus.match(re) || []).length;
+
+  const scores = {
+    "video-media": countMatches(/\b(?:video|playback|player|codec|ffmpeg|videotoolbox|avfoundation|prores|hevc|h\.?264|timeline|scrub|seek|cinema|audio|transcode|hdr|raw|color\s*grade|nle|frame\s*rate|fps|davinci|mpv)\b/g),
+    "creative-design": countMatches(/\b(?:photo|image\s*editor|canvas|drawing|paint|vector|svg\s*editor|3d|cad|shader|blender|filter|retouch|upscal|pdf\s*editor|document\s*editor|figma|sketch|studio)\b/g),
+    "ai-ml": countMatches(/\b(?:llm|inference|embedding|vector\s*db|rag|diffusion|whisper|pytorch|tensorflow|onnx|coreml|mlx|transformers|prompt|chat\s*completion|agentic|token\s*stream)\b/g),
+    "web-saas": countMatches(/\b(?:next\.js|nextjs|react|vue|svelte|astro|nuxt|dashboard|saas|ecommerce|e-commerce|checkout|storefront|landing\s*page|browser|playwright|lighthouse|tailwind|html|web\s*app)\b/g),
+    "cli-devtools": countMatches(/\b(?:cli|command[- ]line|compiler|bundler|linter|formatter|lsp|language\s*server|parser|static\s*analyzer|build\s*tool|terminal)\b/g),
+    "backend-api": countMatches(/\b(?:express|fastify|hono|fastapi|flask|django|graphql|grpc|rest\s*api|microservice|postgres|mysql|redis|mongodb|firestore|bigquery|worker|queue|webhook|api\s*server)\b/g),
+  };
+
+  if (platform === "web") scores["web-saas"] += 3;
+  if (platform === "backend") scores["backend-api"] += 3;
+
+  const hasExport = /\b(?:export|render|transcode|encode|download\s*pdf|generate\s*report|compile|bundle)\b/.test(corpus);
+  const hasSearch = /\b(?:search|filter|query|autocomplete|browse|grid|gallery|index)\b/.test(corpus);
+  const hasCheckout = /\b(?:checkout|cart|stripe|billing|payment|order)\b/.test(corpus);
+
+  let bestDomain = "general-app";
+  let bestScore = 2;
+  for (const [dom, sc] of Object.entries(scores)) {
+    if (sc > bestScore) {
+      bestScore = sc;
+      bestDomain = dom;
+    }
+  }
+
+  const labelMap = {
+    "video-media": "Video & Media App",
+    "creative-design": "Creative & Document App",
+    "ai-ml": "AI / ML Application",
+    "web-saas": hasCheckout ? "E-Commerce Web App" : "Web App / SaaS",
+    "cli-devtools": "Developer Tool / CLI",
+    "backend-api": "Backend API / Data Service",
+    "general-app":
+      platform === "macos" || platform === "windows"
+        ? "Desktop App"
+        : platform === "ios"
+          ? "Mobile App"
+          : "Software App",
+  };
+
+  return {
+    appDomain: bestDomain,
+    appDomainLabel: labelMap[bestDomain] || "Software App",
+    hasExport,
+    hasSearch,
+    hasCheckout,
+  };
+}
+
+function synthesizeRecommendedBenchmarkConcept(projState, criteria, detectedBenchmarks = [], localPath = "") {
   const projectName = String(projState?.projectName || "App").trim() || "App";
   const platform = String(projState?.platform || "web").toLowerCase();
   const frameworks = Array.isArray(projState?.frameworks) ? projState.frameworks : [];
@@ -1713,6 +1863,7 @@ function synthesizeRecommendedBenchmarkConcept(projState, criteria, detectedBenc
   const detected = Array.isArray(detectedBenchmarks) ? detectedBenchmarks : [];
   const projectSlug = slugify(projectName) || "app";
   const packageSlug = `${projectSlug}-benchmark`;
+  const domainInfo = inferAppDomainAndUserWaits(localPath, projState, detected);
 
   // Collect plain-English metric signals from detected benchmarks + active goals
   const detectedHints = [];
@@ -1722,118 +1873,234 @@ function synthesizeRecommendedBenchmarkConcept(projState, criteria, detectedBenc
     }
   }
 
+  const tracks = [];
+  const userWaitMoments = [];
   const combinedMetrics = [];
   const addMetric = (m) => {
     if (!combinedMetrics.includes(m)) combinedMetrics.push(m);
   };
-  for (const h of detectedHints.slice(0, 3)) addMetric(h);
-  if (goals.performance) {
-    if (platform === "macos" || platform === "windows" || platform === "ios") {
-      addMetric("App Startup Speed");
-      addMetric("Interactive & Frame Smoothness");
-    } else if (platform === "web") {
-      addMetric("Page Load & Interaction Speed");
-      addMetric("API Response Time");
-    } else {
-      addMetric("Core Throughput & Latency");
-      addMetric("Cold & Warm Startup Speed");
+  const addTrackWithWait = (title, summary, moment, trigger, doneWhen) => {
+    const id = `T${tracks.length + 1}`;
+    tracks.push({ id, title, summary, measurementBoundary: "end-to-end" });
+    userWaitMoments.push({ moment, trigger, doneWhen, measurementBoundary: "end-to-end", trackId: id });
+  };
+
+  if (domainInfo.appDomain === "video-media") {
+    addMetric("Click Open → Live Playback Wait");
+    addMetric("Playback Smoothness & Seek Wait");
+    addTrackWithWait(
+      "Click Open → Live Playback Wait (Cold & Warm)",
+      "Measures the full wait from opening a video file in the real shipping app until moving video frames and audio start playing on screen.",
+      "Open File to Live Playback",
+      "Launch or open a video file in the shipping app (cold & warm)",
+      "Window displays advancing live frames (frame #2+) with active audio on screen"
+    );
+    addTrackWithWait(
+      "Playback Smoothness & Interactive Seek Wait",
+      "Measures real-time frame pacing, freeze/stutter count (>250 ms), and how long scrubbing or seeking takes to land cleanly.",
+      "Active Playback & Seek/Scrub",
+      "Play full-quality video and jump/seek across the timeline",
+      "Target FPS sustained with zero >250 ms freezes and clean post-seek frames"
+    );
+    if (domainInfo.hasExport) {
+      addMetric("Export / Render Wait");
+      addTrackWithWait(
+        "Export & Render Completion Wait",
+        "Times how long exporting or rendering a test clip takes from clicking Export until the verified output file is ready on disk.",
+        "Video Export to Disk",
+        "Trigger a full-quality export/render job",
+        "Complete output file written on disk passing lossless/visual parity"
+      );
     }
+    addTrackWithWait(
+      "Lossless Visual, Color & Audio Parity",
+      "Verifies rendered pixels, color accuracy, and active audio so no speedup can cut visual or playback quality.",
+      "Rendered Output Quality Check",
+      "Inspect rendered frames and audio output externally",
+      "Exact lossless / colorimetric parity and active audio confirmed"
+    );
+  } else if (domainInfo.appDomain === "creative-design") {
+    addMetric("Open File → Interactive Canvas Wait");
+    addMetric("Edit / Filter Response Wait");
+    addTrackWithWait(
+      "Open Large File → Ready Canvas (Cold & Warm)",
+      "Measures the full wait from opening a large project or image in the shipping app until it is painted and ready to edit.",
+      "Open File to Ready Workspace",
+      "Launch or open a large project/file in the shipping app (cold & warm)",
+      "Full canvas/document painted on screen and responsive to input"
+    );
+    addTrackWithWait(
+      "Interactive Edit, Zoom & Filter Wait",
+      "Measures how quickly the app updates the screen after an edit, filter, pan/zoom, or view switch.",
+      "Apply Edit / Navigate View",
+      "Trigger common edits, filters, or viewport navigation in the live UI",
+      "Updated high-resolution result visibly rendered without stutters"
+    );
+    if (domainInfo.hasExport) {
+      addMetric("Save / Export Wait");
+      addTrackWithWait(
+        "Save & Export Completion Wait",
+        "Times saving or exporting a large file from user click until the verified output file is flushed to disk.",
+        "Save / Export to Disk",
+        "Trigger save or export from the app",
+        "Complete verified output file written on disk with zero quality loss"
+      );
+    }
+    addTrackWithWait(
+      "Lossless Visual & Output Parity",
+      "Checks rendered pixels and exported files against untouched baselines so quality stays 100% intact.",
+      "Visual & File Output Parity",
+      "Compare rendered and exported output against untouched baseline",
+      "Zero visual degradation or artifact drift"
+    );
+  } else if (domainInfo.appDomain === "web-saas") {
+    addMetric("Page Load → Usable Screen Wait");
+    addMetric("Click, Search & Action Wait");
+    addTrackWithWait(
+      "Page Load → Usable Screen Wait (Cold & Warm)",
+      "Measures the full wait in a real browser from navigating to key pages until real content paints and controls respond.",
+      "Open Page to Usable Screen",
+      "Navigate to key routes in a real browser (cold & warm cache)",
+      "Real data painted (not loading spinners) and page ready for clicks"
+    );
+    addTrackWithWait(
+      domainInfo.hasCheckout
+        ? "Search, Cart & Checkout Action Wait"
+        : domainInfo.hasSearch
+          ? "Search, Filter & Navigation Action Wait"
+          : "Interactive Click & Form Action Wait",
+      "Measures end-to-end user wait from typing, filtering, switching views, or submitting a form until real results render.",
+      "Interactive User Action to Result",
+      "Execute real browser clicks, searches, filters, or form submissions",
+      "Updated UI and backend response fully rendered without errors"
+    );
+    addTrackWithWait(
+      "Visual & Functional Parity Guard",
+      "Verifies rendered pages, UI layout, and API data match untouched baselines with zero broken screens.",
+      "Live UI & Data Parity",
+      "Verify live rendered screens and API payloads against baseline",
+      "Zero layout breakage or missing/altered data"
+    );
+  } else if (domainInfo.appDomain === "ai-ml") {
+    addMetric("Cold Load → Ready Wait");
+    addMetric("Prompt → First Token & Full Reply Wait");
+    addTrackWithWait(
+      "Cold Model / App Startup Wait",
+      "Measures the full wait from starting the app or loading models until it is ready to accept the first real request.",
+      "Startup to Ready State",
+      "Cold-start the shipping app or model service",
+      "Ready to serve the first real user request"
+    );
+    addTrackWithWait(
+      "User Input → First Visible Output & Full Completion",
+      "Measures both time-to-first-output and total wait until a complete, verified answer or generated artifact finishes.",
+      "Prompt / Job to Complete Output",
+      "Submit deterministic realistic user inputs through the real interface",
+      "First output streams promptly and full verified response completes"
+    );
+    addTrackWithWait(
+      "Output Quality & Accuracy Parity",
+      "Verifies output quality, schema validity, and accuracy stay equal or better than baseline.",
+      "Output Quality Verification",
+      "Validate generated outputs against baseline accuracy/schema checks",
+      "Zero quality or accuracy degradation"
+    );
+  } else if (domainInfo.appDomain === "cli-devtools") {
+    addMetric("Cold Command Startup Wait");
+    addMetric("Full & Incremental Run Wait");
+    addTrackWithWait(
+      "Cold Command Launch → Ready / First Output",
+      "Measures how long the real shipping CLI or tool takes to start and produce its first response from a cold launch.",
+      "Cold CLI Startup",
+      "Invoke the real shipping binary from a fresh process",
+      "First actionable output or ready state reached"
+    );
+    addTrackWithWait(
+      "Full & Incremental Workload Completion Wait",
+      "Times the full end-to-end wait for scanning, indexing, building, or processing a deterministic test project.",
+      "End-to-End Task Completion",
+      "Run the primary CLI command on a fixed deterministic repo/workload",
+      "Process exits 0 with all output files written and verified"
+    );
+    addTrackWithWait(
+      "Exact Output & Exit-Code Parity",
+      "Verifies stdout, exit codes, and generated artifacts match untouched baselines exactly.",
+      "Exact Output Parity",
+      "Diff generated outputs and exit codes against baseline",
+      "Byte-exact or schema-exact match with zero regressions"
+    );
+  } else if (domainInfo.appDomain === "backend-api") {
+    addMetric("Cold Service Boot Wait");
+    addMetric("End-to-End Request Wait (p50/p95)");
+    addTrackWithWait(
+      "Cold Server Boot → First Healthy Response",
+      "Measures how long the real service takes to boot from scratch and answer its first real request.",
+      "Cold Service Startup",
+      "Start the real server/worker process from cold state",
+      "First real endpoint returns a valid 200 response"
+    );
+    addTrackWithWait(
+      "End-to-End Request & Heavy Query Wait (p50/p95)",
+      "Measures typical and worst-case response wait over real HTTP/RPC calls under realistic concurrency.",
+      "Live API / Query Round-Trip",
+      "Send concurrent deterministic requests to the running server",
+      "Complete verified responses returned within tail-latency budget"
+    );
+    addTrackWithWait(
+      "Exact Response & Data Parity",
+      "Verifies response payloads, status codes, and side effects stay 100% faithful to baseline.",
+      "Response & Schema Parity",
+      "Compare response schemas and deterministic values against baseline",
+      "Zero altered results or dropped records"
+    );
+  } else {
+    addMetric("Launch & Open Content Wait");
+    addMetric("Primary Interaction Wait");
+    addTrackWithWait(
+      "App Launch & Open Content Wait (Cold & Warm)",
+      "Measures the full wait from launching the shipping app or opening content until it is ready on screen.",
+      "Launch & Open to Ready",
+      "Launch the real shipping app and open primary content (cold & warm)",
+      "Real content rendered on screen and ready for user input"
+    );
+    addTrackWithWait(
+      "Core User Action & Responsiveness Wait",
+      "Measures end-to-end wait for the app's main user interactions and screen transitions.",
+      "Primary User Action Wait",
+      "Perform core user actions in the live app",
+      "Visible completed result with zero freezes >250 ms"
+    );
+    addTrackWithWait(
+      "Lossless Visual & Functional Parity",
+      "Verifies rendered UI and output accuracy stay 100% intact with zero regressions.",
+      "Visual & Functional Parity",
+      "Compare live outputs against untouched baseline",
+      "Zero visual or functional regressions"
+    );
   }
+
+  for (const h of detectedHints.slice(0, 2)) addMetric(h);
   if (goals.efficiency) {
-    addMetric("Memory & CPU Footprint");
-    if (platform === "macos" || platform === "ios" || platform === "windows") {
-      addMetric("Sustained Thermal & Battery Stability");
-    } else {
-      addMetric("Sustained Load Stability");
-    }
+    addMetric("Sustained Memory, CPU & Battery Efficiency");
+    addTrackWithWait(
+      "Sustained Use, Memory-Leak & Energy Stability",
+      "Measures memory growth, processor/battery draw, and freeze stability during sustained real-world use.",
+      "Sustained Session Stability",
+      "Run continuous realistic usage for 30–60s",
+      "Steady speed, bounded memory slope, and lower resource/battery delta"
+    );
   }
   if (goals.cost) {
-    addMetric("Cloud & API Call Efficiency");
+    addMetric("Cloud & Metered API Cost per Flow");
+    addTrackWithWait(
+      "Cloud & Metered API Cost Efficiency",
+      "Counts external API calls, database reads, tokens, and egress bytes per user action to prove real bill savings.",
+      "Metered Cloud Usage per User Flow",
+      "Run full end-to-end user journeys while metering external calls",
+      "Lower metered cloud/API cost with identical output quality"
+    );
   }
   addMetric("Lossless Output Quality Parity");
-
-  const tracks = [];
-  if (platform === "macos" || platform === "windows" || platform === "ios") {
-    tracks.push({
-      id: "T1",
-      title: "Core Smoothness & Speed",
-      summary: "Measures real-world responsiveness, throughput, and stutter-free pacing under repeatable workloads.",
-    });
-    tracks.push({
-      id: "T2",
-      title: "Cold & Warm Launch Latency",
-      summary: "Times how quickly the shipping app opens and renders its first usable view from both cold and warm starts.",
-    });
-    tracks.push({
-      id: "T3",
-      title: "Lossless Visual & Output Parity",
-      summary: "Checks rendered output against untouched baselines so no optimization can degrade visual or data quality.",
-    });
-    if (goals.efficiency) {
-      tracks.push({
-        id: "T4",
-        title: "Sustained Soak, Memory & Energy",
-        summary: "Tracks memory-leak slope, freeze events, and processor/battery delta across sustained playback or work.",
-      });
-    }
-    if (goals.cost) {
-      tracks.push({
-        id: `T${tracks.length + 1}`,
-        title: "Cloud & Metered API Efficiency",
-        summary: "Counts external API/cloud calls and payload transfer per user action to prove real cost savings.",
-      });
-    }
-  } else if (platform === "web") {
-    tracks.push({
-      id: "T1",
-      title: "Page Load & Real-User Responsiveness",
-      summary: "Measures real browser load time, layout stability, and click/search responsiveness on key pages.",
-    });
-    tracks.push({
-      id: "T2",
-      title: "Backend & Data Response Speed",
-      summary: "Tests typical and worst-case (p95) API and query latency using deterministic replay inputs.",
-    });
-    tracks.push({
-      id: "T3",
-      title: "Visual & Functional Parity Guard",
-      summary: "Verifies rendered pages, UI controls, and API payloads stay 100% accurate and regression-free.",
-    });
-    if (goals.efficiency || goals.cost) {
-      tracks.push({
-        id: "T4",
-        title: goals.cost ? "Cloud Spend, Egress & Memory Efficiency" : "Browser & Server Resource Efficiency",
-        summary: goals.cost
-          ? "Measures database reads, paid API calls, egress bytes, and memory footprint per user flow."
-          : "Tracks JavaScript heap growth, CPU work, and bundle payload across sustained user journeys.",
-      });
-    }
-  } else {
-    tracks.push({
-      id: "T1",
-      title: "Steady-State Throughput & Tail Latency",
-      summary: "Measures typical (median) and worst-case (p95/p99) processing speed across deterministic test inputs.",
-    });
-    tracks.push({
-      id: "T2",
-      title: "Cold & Warm Startup Speed",
-      summary: "Times clean startup and first-request readiness separately from warm-cache runs.",
-    });
-    tracks.push({
-      id: "T3",
-      title: "Exact Output & Schema Parity",
-      summary: "Verifies byte-exact or tolerance-checked results so speedups can never skip real computation.",
-    });
-    if (goals.efficiency || goals.cost) {
-      tracks.push({
-        id: "T4",
-        title: goals.cost ? "Resource, Memory & Metered Cost Efficiency" : "Sustained Soak & Memory Stability",
-        summary: goals.cost
-          ? "Tracks memory/CPU footprint alongside metered external API calls, queries, and transfer volume."
-          : "Monitors peak memory, leak slope, and throughput retention under sustained load.",
-      });
-    }
-  }
 
   const goalPhraseParts = [];
   if (goals.performance) goalPhraseParts.push("speed");
@@ -1850,21 +2117,25 @@ function synthesizeRecommendedBenchmarkConcept(projState, criteria, detectedBenc
 
   const platformObserveDesc =
     platform === "macos" || platform === "windows" || platform === "ios"
-      ? "Measures the real shipping app from the outside with deterministic synthetic inputs, warmups, and 4+ timed passes."
+      ? "Launches the real shipping app from the outside — timing every major user wait from trigger to visible on-screen completion across 4+ warm and cold runs."
       : platform === "web"
-        ? "Drives your real web app and APIs from the outside with deterministic test data, warmups, and 4+ timed passes."
-        : "Runs your real compiled binary, CLI, or service from the outside on deterministic inputs with warmups and 4+ timed passes.";
+        ? "Drives your real web app in a browser and over real HTTP — timing every user wait from navigation or click to rendered results across 4+ runs."
+        : "Runs your real shipping binary or live service from the outside — timing every user wait from invocation or request to verified completion across 4+ runs.";
 
   const absorbsLabels = detected.map((d) => d.plainTitle || d.label).slice(0, 6);
+  const keyWaitsPhrase = userWaitMoments
+    .slice(0, 2)
+    .map((m) => m.moment)
+    .join(" and ");
   const whatItTests =
     detected.length > 0
-      ? `Combines the key metrics from ${detected.length === 1 ? `your "${absorbsLabels[0]}" benchmark` : `your ${detected.length} detected benchmarks`} plus your ${goalPhrase} goals into one clean, unified suite for ${projectName}.`
-      : `Measures ${goalPhrase} across ${projectName}'s core user workflows in one cohesive, repeatable benchmark suite.`;
+      ? `Studies ${projectName} as a ${domainInfo.appDomainLabel} and tests every non-trivial user wait (${keyWaitsPhrase}) plus your ${goalPhrase} goals — unifying signals from ${detected.length === 1 ? `your "${absorbsLabels[0]}" benchmark` : `your ${detected.length} detected benchmarks`}.`
+      : `Studies ${projectName} as a ${domainInfo.appDomainLabel} and tests every non-trivial user wait (${keyWaitsPhrase}) aligned with your ${goalPhrase} goals.`;
 
   const bullets = [
     `What it tests: ${whatItTests}`,
     `How it tests: ${platformObserveDesc}`,
-    "Prevents shortcuts: Verifies exact output quality and functionality on every run so speedups cannot cut corners.",
+    "No fake shortcuts: Measures real end-to-end user waits (not internal library micro-timers alone) and verifies 100% lossless output quality on every run.",
     "Shareable by design: Zero large binaries or private data, built-in confidence-interval stats, and ready to publish to GitHub when you finish.",
   ];
 
@@ -1873,20 +2144,23 @@ function synthesizeRecommendedBenchmarkConcept(projState, criteria, detectedBenc
     id: `unified-${projectSlug}`,
     name: `${projectName} Unified Benchmark Suite`,
     packageSlug,
-    tagline: `One cohesive, anti-cheat benchmark package${stackHint} combining ${combinedMetrics.slice(0, 3).join(", ")} — instead of juggling separate noisy scripts.`,
+    appDomain: domainInfo.appDomain,
+    appDomainLabel: domainInfo.appDomainLabel,
+    tagline: `Tailored for a ${domainInfo.appDomainLabel}${stackHint} — benchmarks every non-trivial moment that makes the user wait (${combinedMetrics.slice(0, 3).join(", ")}).`,
     whatItTests,
     howItTests: platformObserveDesc,
     bullets,
     combinedMetrics: combinedMetrics.slice(0, 6),
     tracks: tracks.slice(0, 5),
+    userWaitMoments: userWaitMoments.slice(0, 6),
     absorbsDetectedCount: detected.length,
     absorbsDetectedLabels: absorbsLabels,
     bestPractices: [
-      "Black-box measurement",
+      "Real end-to-end user waits",
+      "Shipping-app black-box boundary",
       "Host calibration",
       "4+ warm & cold trials",
       "Lossless quality guard",
-      "95% confidence stats",
       "GitHub-ready package",
     ],
     publishableReady: true,
@@ -5003,7 +5277,7 @@ export class BuilderSuiteManager {
     if (!saved.checkedAt && !saved.confirmed) {
       if (folder && projState.sourceType !== "demo") {
         const scan = detectProjectBenchmarks(folder);
-        const recPkg = synthesizeRecommendedBenchmarkConcept(projState, criteria, scan.items);
+        const recPkg = synthesizeRecommendedBenchmarkConcept(projState, criteria, scan.items, folder);
         return {
           ...saved,
           checkedAt: utcNow(),
@@ -5021,7 +5295,7 @@ export class BuilderSuiteManager {
       }
     }
     if (!saved.confirmed && saved.status !== "locked") {
-      const recPkg = synthesizeRecommendedBenchmarkConcept(projState, criteria, saved.detectedBenchmarks);
+      const recPkg = synthesizeRecommendedBenchmarkConcept(projState, criteria, saved.detectedBenchmarks, folder);
       const enrichedDetected = (saved.detectedBenchmarks || []).map((d) =>
         Array.isArray(d.bullets) && d.bullets.length > 0
           ? d
@@ -5035,7 +5309,7 @@ export class BuilderSuiteManager {
       };
     }
     if (!saved.recommendedPackage) {
-      const recPkg = synthesizeRecommendedBenchmarkConcept(projState, criteria, saved.detectedBenchmarks);
+      const recPkg = synthesizeRecommendedBenchmarkConcept(projState, criteria, saved.detectedBenchmarks, folder);
       return {
         ...saved,
         recommendedPackage: recPkg,
@@ -5080,7 +5354,7 @@ export class BuilderSuiteManager {
     const scan = folder
       ? detectProjectBenchmarks(folder)
       : { items: [], filteredOutCount: 0, selectionGuidance: "" };
-    const recPkg = synthesizeRecommendedBenchmarkConcept(projState, criteria, scan.items);
+    const recPkg = synthesizeRecommendedBenchmarkConcept(projState, criteria, scan.items, folder);
     const now = utcNow();
     const validKeySet = new Set(scan.items.map((d) => d.command || d.path || d.id).filter(Boolean));
     // Never blindly pre-check 20 detected scripts! Preserve user picks if already confirmed, otherwise default to Recommended Unified Package
@@ -5168,6 +5442,9 @@ export class BuilderSuiteManager {
       recommendedPackage:
         input?.recommendedPackage !== undefined ? input.recommendedPackage : prev.recommendedPackage,
       externalRepos: Array.isArray(input?.externalRepos) ? input.externalRepos : prev.externalRepos,
+      userWaitMoments: Array.isArray(input?.userWaitMoments)
+        ? input.userWaitMoments
+        : prev.userWaitMoments,
       selectedExisting: Array.isArray(input?.selectedExisting)
         ? input.selectedExisting
         : prev.selectedExisting,
@@ -5238,6 +5515,7 @@ export class BuilderSuiteManager {
         use_recommended_package: merged.useRecommendedPackage,
         include_custom: merged.includeCustom,
         external_repos: merged.externalRepos,
+        user_wait_moments: merged.userWaitMoments,
         publish_to_github_at_end: merged.publishToGithubAtEnd,
         github_publish_repo_name: merged.githubPublishRepoName,
         github_publish_visibility: merged.githubPublishVisibility,

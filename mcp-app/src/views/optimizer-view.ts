@@ -1,6 +1,7 @@
 import type {
   BenchmarkSaveLocation,
   BenchmarkSetupMode,
+  BenchmarkUserWaitMoment,
   CloudAuthStatus,
   CloudBaselineMode,
   CustomBenchmarkState,
@@ -1192,6 +1193,59 @@ function renderExternalRepoChips(repos: ExternalBenchmarkRepo[] | undefined): st
   `;
 }
 
+function renderUserWaitMomentsBlock(
+  moments: BenchmarkUserWaitMoment[] | undefined,
+  opts: { isReview?: boolean } = {}
+): string {
+  const list = Array.isArray(moments) ? moments.filter((m) => m && m.moment) : [];
+  if (list.length === 0) return "";
+  const e2eCount = list.filter((m) => m.measurementBoundary !== "engine-diagnostic").length;
+  const onlyDiagnostic = e2eCount === 0;
+  return `
+    <div class="mf-bench-kv-block" id="opt-bench-user-waits-block">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+        <span class="mf-kpi-label" style="margin:0;">User-Wait Moments Verified (${list.length})</span>
+        <span class="mf-status-pill ${onlyDiagnostic ? "mf-pill-warning" : "mf-pill-success"}">
+          ${onlyDiagnostic ? "Engine-Only · No Real App E2E Wait Yet" : `${e2eCount} End-to-End Real App ✓`}
+        </span>
+      </div>
+      ${
+        opts.isReview && onlyDiagnostic
+          ? `<div class="mf-bench-inline-warn">
+              Heads up: every listed track is currently an internal engine micro-probe rather than a real end-to-end user-wait test in the shipping app. Click <strong>Request Changes</strong> below if you want real end-to-end user wait timing (e.g., launching/clicking Open in the actual app) added before hash-locking.
+            </div>`
+          : ""
+      }
+      <div class="mf-bench-wait-list">
+        ${list
+          .map((m) => {
+            const isE2e = m.measurementBoundary !== "engine-diagnostic";
+            return `
+              <div class="mf-bench-wait-row">
+                <div class="mf-bench-detected-top">
+                  ${m.trackId ? `<span class="mf-status-pill mf-pill-royal">${esc(m.trackId)}</span>` : ""}
+                  <strong class="mf-bench-wait-title">${esc(m.moment)}</strong>
+                  <span class="mf-status-pill ${isE2e ? "mf-pill-success" : "mf-pill-warning"}">
+                    ${isE2e ? "End-to-End Real App ✓" : "Engine Diagnostic Only"}
+                  </span>
+                </div>
+                ${
+                  m.trigger || m.doneWhen
+                    ? `<div class="mf-bench-wait-meta">
+                        ${m.trigger ? `<span><strong>Trigger:</strong> ${esc(m.trigger)}</span>` : ""}
+                        ${m.doneWhen ? `<span><strong>Done when:</strong> ${esc(m.doneWhen)}</span>` : ""}
+                      </div>`
+                    : ""
+                }
+              </div>
+            `;
+          })
+          .join("")}
+      </div>
+    </div>
+  `;
+}
+
 function renderBenchmarkSetupScreen(
   payload: SuitePayload,
   ui: OptUiState,
@@ -1395,6 +1449,7 @@ function renderBenchmarkSetupScreen(
               : ""
           }
           ${renderExternalRepoChips(cb.externalRepos)}
+          ${renderUserWaitMomentsBlock(cb.userWaitMoments, { isReview: true })}
         </div>
 
         <div class="mf-bench-cal-card ${cal ? (cal.stable ? "mf-bench-cal-card--stable" : "mf-bench-cal-card--warn") : ""}" id="opt-bench-calibration-card">
@@ -1558,6 +1613,7 @@ function renderBenchmarkSetupScreen(
               : ""
           }
           ${renderExternalRepoChips(cb.externalRepos)}
+          ${renderUserWaitMomentsBlock(cb.userWaitMoments, { isReview: false })}
           ${
             cb.publishToGithubAtEnd && !isExistingOnly
               ? `
@@ -1657,6 +1713,11 @@ function renderBenchmarkSetupScreen(
                 <strong class="mf-bench-source-title">${esc(recPkg.name)}</strong>
                 <span class="mf-status-pill mf-pill-royal">★ Recommended</span>
                 ${
+                  recPkg.appDomainLabel
+                    ? `<span class="mf-status-pill">${esc(recPkg.appDomainLabel)}</span>`
+                    : ""
+                }
+                ${
                   ui.benchUseRecommended
                     ? `<span class="mf-status-pill mf-pill-success">Included ✓</span>`
                     : `<span class="mf-status-pill">Optional</span>`
@@ -1674,7 +1735,7 @@ function renderBenchmarkSetupScreen(
           recPkg.tracks && recPkg.tracks.length > 0
             ? `
               <div class="mf-bench-tracks-wrap">
-                <div class="mf-kpi-label">Combined Tracks in One Package</div>
+                <div class="mf-kpi-label">Key User-Wait Tracks Included (End-to-End)</div>
                 <div class="mf-bench-tracks-grid">
                   ${recPkg.tracks
                     .map(
