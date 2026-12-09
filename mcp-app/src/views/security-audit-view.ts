@@ -1098,8 +1098,22 @@ function renderPlanTab(
     byPhase[normalizePhase(f.hardening_phase)].push(f);
   }
   const openP0Count = byPhase.P0.filter(isFindingOpen).length;
+  const openActionableCount = findings.filter((f) => {
+    const sev = String(f.severity || "").toUpperCase();
+    return isFindingOpen(f) && (sev === "CRITICAL" || sev === "HIGH" || sev === "MEDIUM" || sev === "LOW");
+  }).length;
   const openAnyCount = findings.filter(isFindingOpen).length;
-  const fixPlanBtn = guardedBtn("sec-fix-p0-plan", guard, "Implement Phase 0 Fixes in Thread →", {
+  const fixAllPlanBtn = guardedBtn(
+    "sec-fix-all",
+    guard,
+    openActionableCount > 0 ? `Fix All ${openActionableCount} Flaws →` : "Fix All Security Flaws →",
+    {
+      busyText: "Sending…",
+      sentText: "Sent to Thread",
+      sendsPrompt: true,
+    }
+  );
+  const fixPlanBtn = guardedBtn("sec-fix-p0-plan", guard, "Implement Phase 0 Fixes →", {
     busyText: "Sending…",
     sentText: "Sent to Thread",
     sendsPrompt: true,
@@ -1116,9 +1130,18 @@ function renderPlanTab(
         </div>
         ${
           canMessage
-            ? `<button type="button" class="mf-btn mf-btn-primary ${fixPlanBtn.extraCls}" id="btn-sec-fix-p0-plan" ${openAnyCount === 0 ? "disabled" : fixPlanBtn.attrs}>
-                ${fixPlanBtn.html}
-              </button>`
+            ? `<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                ${
+                  openP0Count > 0
+                    ? `<button type="button" class="mf-btn mf-btn-frosted ${fixPlanBtn.extraCls}" id="btn-sec-fix-p0-plan" ${fixPlanBtn.attrs}>
+                        ${fixPlanBtn.html}
+                      </button>`
+                    : ""
+                }
+                <button type="button" class="mf-btn mf-btn-primary ${fixAllPlanBtn.extraCls}" id="btn-sec-fix-all-plan" ${openAnyCount === 0 ? "disabled" : fixAllPlanBtn.attrs}>
+                  ${fixAllPlanBtn.html}
+                </button>
+              </div>`
             : ""
         }
       </div>

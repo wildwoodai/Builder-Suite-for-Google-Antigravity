@@ -2236,6 +2236,7 @@ function renderFloatingDock(guard: ActionGuardState): string {
   let sendsPrompt = false;
   let ctaToneCls = "mf-btn-primary";
   let ctaExtraAttrs = "";
+  let secondaryBtnHtml = "";
 
   if (uiState.screen === "setup-project") {
     statText = `Step 1 of 2 · ${uiState.setup.projectName || "Pick a project"} · ${p.platforms.find((x) => x.id === uiState.setup.platform)?.shortLabel || uiState.setup.platform}`;
@@ -2498,21 +2499,35 @@ function renderFloatingDock(guard: ActionGuardState): string {
       sentText = "Scan Complete";
     } else if (sec?.hasReport && rep) {
       const isIncomplete = Boolean(rep.scan_incomplete || String(rep.overall_grade || "").toUpperCase() === "INCOMPLETE");
-      const openCritHigh = (rep.findings || []).filter(
-        (f) => f.status !== "fixed" && f.status !== "false-positive" && (f.severity === "CRITICAL" || f.severity === "HIGH")
+      const openActionableFindings = (rep.findings || []).filter((f) => {
+        const st = String(f.status || "open").toLowerCase();
+        const sev = String(f.severity || "").toUpperCase();
+        return st !== "fixed" && st !== "false-positive" && (sev === "CRITICAL" || sev === "HIGH" || sev === "MEDIUM" || sev === "LOW");
+      });
+      const openActionable = openActionableFindings.length;
+      const openCritHigh = openActionableFindings.filter(
+        (f) => f.severity === "CRITICAL" || f.severity === "HIGH"
       ).length;
       if (isIncomplete) {
         statText = `Scan Incomplete (${rep.overall_score ?? 0}/100) · Target unverified`;
         ctaId = "dock-sec-configure-scope";
         ctaLabel = "Configure 1. Scope →";
-      } else if (openCritHigh > 0 && uiState.canMessage) {
-        statText = `Grade ${rep.overall_grade} (${rep.overall_score}/100) · ${openCritHigh} Critical/High open`;
-        ctaId = "dock-sec-fix-p0";
-        ctaLabel = "Fix Critical/High in Thread →";
-        actionKey = "sec-fix-p0";
+      } else if (openActionable > 0 && uiState.canMessage) {
+        statText = `Grade ${rep.overall_grade} (${rep.overall_score}/100) · ${openActionable} open`;
+        ctaId = "dock-sec-fix-all";
+        ctaLabel = openActionable === 1 ? "Fix Security Flaw →" : `Fix All ${openActionable} Flaws →`;
+        actionKey = "sec-fix-all";
         busyText = "Sending…";
         sentText = "Sent to Thread";
         sendsPrompt = true;
+        if (openCritHigh > 0 && openCritHigh < openActionable) {
+          const secBtn = guardedBtn("sec-fix-p0", guard, `Fix Critical/High (${openCritHigh})`, {
+            busyText: "Sending…",
+            sentText: "Sent",
+            sendsPrompt: true,
+          });
+          secondaryBtnHtml = `<button type="button" class="mf-btn mf-btn-frosted ${secBtn.extraCls}" id="dock-sec-fix-p0" ${secBtn.attrs}>${secBtn.html}</button>`;
+        }
       } else if (!sec.hasBaseline) {
         statText = `Grade ${rep.overall_grade} (${rep.overall_score}/100) · Ready to lock baseline`;
         ctaId = "dock-sec-save-baseline";
@@ -2542,6 +2557,7 @@ function renderFloatingDock(guard: ActionGuardState): string {
           ? `<div class="mf-floating-dock" data-soft-refract="true" data-radius="9999" data-blur="20" data-disp="7">
               <span class="mf-dock-stat mf-hide-xs">${esc(statText)}</span>
               <span class="mf-dock-divider"></span>
+              ${secondaryBtnHtml}
               <button type="button" class="mf-btn ${ctaToneCls} ${btn ? btn.extraCls : ""}" id="${ctaId}" ${ctaExtraAttrs} ${btn ? btn.attrs : ""}>
                 ${btn ? btn.html : ctaLabel}
               </button>
@@ -7889,48 +7905,70 @@ function bindEvents(): void {
     render();
   });
 
-  const sendSecFixGroup = (actionKey: string, mode: "crit-high" | "phase-0") =>
+  const sendSecFixGroup = (actionKey: string, mode: "crit-high" | "all" | "phase-0") =>
     runGuardedAction(
       actionKey,
       async () => {
         const p = uiState.payload!;
         const allFindings: SecurityFinding[] = p.securityAudit?.report?.findings || [];
-        const openFindings = allFindings.filter((f) => f.status !== "fixed" && f.status !== "false-positive");
+        const sevRank: Record<string, number> = { CRITICAL: 0, HIGH: 1, MEDIUM: 2, LOW: 3, INFO: 4 };
+        const openFindings = allFindings
+          .filter((f) => f.status !== "fixed" && f.status !== "false-positive")
+          .sort((a, b) => (sevRank[String(a.severity || "").toUpperCase()] ?? 9) - (sevRank[String(b.severity || "").toUpperCase()] ?? 9));
         let targets =
-          mode === "phase-0"
-            ? openFindings.filter((f) => String(f.hardening_phase || "").toUpperCase() === "P0")
-            : openFindings.filter(
-                (f) =>
-                  String(f.severity || "").toUpperCase() === "CRITICAL" ||
-                  String(f.severity || "").toUpperCase() === "HIGH"
-              );
-        if (targets.length === 0) targets = openFindings.slice(0, 8);
+          mode === "all"
+            ? openFindings.filter((f) => {
+                const sev = String(f.severity || "").toUpperCase();
+                return sev === "CRITICAL" || sev === "HIGH" || sev === "MEDIUM" || sev === "LOW";
+              })
+            : mode === "phase-0"
+              ? openFindings.filter((f) => String(f.hardening_phase || "").toUpperCase() === "P0")
+              : openFindings.filter(
+                  (f) =>
+                    String(f.severity || "").toUpperCase() === "CRITICAL" ||
+                    String(f.severity || "").toUpperCase() === "HIGH"
+                );
+        if (targets.length === 0) targets = openFindings.slice(0, mode === "all" ? openFindings.length : 8);
         if (targets.length === 0) {
           showToast("No open findings remain to remediate ✓", "success");
           return false;
         }
+        const maxListed = mode === "all" ? 20 : 12;
         const summaryLines = targets
-          .slice(0, 12)
+          .slice(0, maxListed)
           .map(
             (f, i) =>
               `${i + 1}. [${f.severity} · ${f.hardening_phase || "P1"} · ${f.rule_id}] **${f.title}** at \`${f.location}\` (${[f.owasp_2025, f.asvs_5, f.cwe].filter(Boolean).join(" / ")})`
           )
           .join("\n");
+        const remainingNote =
+          targets.length > maxListed
+            ? `\n...and ${targets.length - maxListed} additional open finding${targets.length - maxListed === 1 ? "" : "s"} in the Security Audit report — fix ALL ${targets.length} open findings systematically (Critical/High first, then Medium, then Low).`
+            : "";
+        const countsBySev = (["CRITICAL", "HIGH", "MEDIUM", "LOW"] as const)
+          .map((sev) => {
+            const n = targets.filter((f) => String(f.severity || "").toUpperCase() === sev).length;
+            return n > 0 ? `${n} ${sev[0] + sev.slice(1).toLowerCase()}` : "";
+          })
+          .filter(Boolean)
+          .join(" · ");
         const heading =
-          mode === "phase-0"
-            ? `Implement **Phase 0** defensive security fixes (${targets.length} item${targets.length === 1 ? "" : "s"})`
-            : `Remediate all **${targets.length} open Critical/High** security finding${targets.length === 1 ? "" : "s"}`;
-        const prompt = `${heading} in **4. Security Audit** on **${p.project.projectName}**:\n${summaryLines}\n\nApply minimal, defensive fixes (strictly preserving functionality, UI, auth/login, cookies, CORS, and zero CSP violations). Before marking ANY item fixed, run \`sec_verify_remediation\` (with the project's build/test commands and live local preview URL/routes via \`allowLocalDev: true\` when available to prove 0 CSP/console/network/asset breakage and 0 new security findings), then mark verified items via \`sec_update_finding(status="fixed")\` and re-run \`sec_run_audit\`.`;
+          mode === "all"
+            ? `Remediate **all ${targets.length} open security flaw${targets.length === 1 ? "" : "s"}** (${countsBySev || "Critical/High/Medium/Low"})`
+            : mode === "phase-0"
+              ? `Implement **Phase 0** defensive security fixes (${targets.length} item${targets.length === 1 ? "" : "s"})`
+              : `Remediate all **${targets.length} open Critical/High** security finding${targets.length === 1 ? "" : "s"}`;
+        const prompt = `${heading} in **4. Security Audit** on **${p.project.projectName}**:\n${summaryLines}${remainingNote}\n\nWork through every open flaw in priority order (Critical → High → Medium → Low), applying minimal, defensive fixes that strictly preserve functionality, UI, auth/login, cookies, CORS, and zero CSP violations. Before marking ANY item fixed, run \`sec_verify_remediation\` (with the project's build/test commands and live local preview URL/routes via \`allowLocalDev: true\` when available to prove 0 CSP/console/network/asset breakage and 0 new security findings), then mark verified items via \`sec_update_finding(status="fixed")\` and re-run \`sec_run_audit\`.`;
         const outcome = await sendThreadMessage(prompt);
         if (outcome === "sent") {
           setFeedbackBanner(
             "success",
             "Remediation Sent ✓",
-            `Asked Gemini to implement ${targets.length} defensive security fix${targets.length === 1 ? "" : "es"}`,
-            "Gemini is applying surgical hardening patches and will re-scan to verify the updated security grade.",
+            `Asked Gemini to fix ${mode === "all" ? `all ${targets.length}` : targets.length} security flaw${targets.length === 1 ? "" : "s"} (${countsBySev || "defensive fixes"})`,
+            "Gemini is applying surgical hardening patches (Critical → High → Medium → Low) with zero-breakage verification.",
             true
           );
-          showToast(`Sent ${targets.length} security fix(es) to thread ✓`, "success");
+          showToast(`Sent ${targets.length} security flaw fix(es) to thread ✓`, "success");
         }
         return outcome === "sent" || outcome === "deduped";
       },
@@ -7939,6 +7977,8 @@ function bindEvents(): void {
 
   document.getElementById("btn-sec-fix-p0")?.addEventListener("click", () => sendSecFixGroup("sec-fix-p0", "crit-high"));
   document.getElementById("dock-sec-fix-p0")?.addEventListener("click", () => sendSecFixGroup("sec-fix-p0", "crit-high"));
+  document.getElementById("dock-sec-fix-all")?.addEventListener("click", () => sendSecFixGroup("sec-fix-all", "all"));
+  document.getElementById("btn-sec-fix-all-plan")?.addEventListener("click", () => sendSecFixGroup("sec-fix-all", "all"));
   document.getElementById("btn-sec-fix-p0-plan")?.addEventListener("click", () => sendSecFixGroup("sec-fix-p0-plan", "phase-0"));
 
   document.getElementById("btn-sec-verify-in-ec")?.addEventListener("click", () => {
