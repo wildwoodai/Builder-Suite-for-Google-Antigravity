@@ -4517,6 +4517,282 @@ details:not([open]) > summary .mf-collapsible-cue-open,
   overflow-wrap: anywhere;
 }
 
+/* Mix-and-Match Benchmark Harness Cards, Plain-English Bullets & GitHub Publish */
+.mf-bench-source-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 16px 18px;
+  border-radius: var(--mf-r-pane);
+  border: 1px solid var(--mf-border-control);
+  background: var(--mf-surface-solid);
+  color: var(--mf-ink-strong);
+  min-width: 0;
+  max-width: 100%;
+  transition: border-color 140ms ease, box-shadow 140ms ease, background-color 140ms ease;
+}
+
+.mf-bench-source-card--featured {
+  background: linear-gradient(180deg, rgba(247, 250, 255, 0.98) 0%, rgba(235, 243, 253, 0.72) 100%);
+  border-color: rgba(31, 86, 152, 0.34);
+  border-left: 4px solid var(--mf-royal-500);
+}
+
+.mf-bench-source-card--selected {
+  border-color: var(--mf-royal-500);
+  box-shadow: 0 0 0 1px rgba(31, 86, 152, 0.22), 0 8px 20px -12px rgba(21, 61, 114, 0.22);
+}
+
+.mf-bench-source-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.mf-bench-source-check {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  cursor: pointer;
+  min-width: 0;
+  flex: 1;
+}
+
+.mf-bench-source-check .mf-checkbox {
+  margin-top: 2px;
+  flex-shrink: 0;
+}
+
+.mf-bench-source-title-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  flex: 1;
+}
+
+.mf-bench-source-title {
+  font-family: var(--mf-font-display);
+  font-size: 14.5px;
+  font-weight: 700;
+  color: var(--mf-ink-strong);
+  line-height: 1.3;
+  overflow-wrap: anywhere;
+}
+
+.mf-bench-source-sub {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--mf-ink-secondary);
+  line-height: 1.48;
+  overflow-wrap: anywhere;
+}
+
+.mf-bench-plain-bullets {
+  margin: 2px 0 0;
+  padding: 0 0 0 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 12.5px;
+  line-height: 1.48;
+  color: var(--mf-ink-primary);
+}
+
+.mf-bench-plain-bullets li {
+  overflow-wrap: anywhere;
+}
+
+.mf-bench-plain-bullets strong {
+  color: var(--mf-ink-strong);
+}
+
+.mf-bench-tracks-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 2px;
+}
+
+.mf-bench-tracks-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.mf-bench-track-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 12px;
+  border-radius: var(--mf-r-control);
+  border: 1px solid var(--mf-border-hairline);
+  background: rgba(255, 255, 255, 0.86);
+  min-width: 0;
+}
+
+.mf-bench-track-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 12.5px;
+  color: var(--mf-ink-strong);
+}
+
+.mf-bench-track-desc {
+  font-size: 11.5px;
+  color: var(--mf-ink-secondary);
+  line-height: 1.42;
+}
+
+.mf-bench-publish-opt {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: var(--mf-r-control);
+  border: 1px solid rgba(4, 120, 87, 0.24);
+  background: rgba(236, 253, 245, 0.65);
+  cursor: pointer;
+}
+
+.mf-bench-publish-opt .mf-checkbox {
+  margin-top: 2px;
+  flex-shrink: 0;
+}
+
+.mf-bench-ext-input-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.55fr) minmax(0, 1fr) auto;
+  gap: 8px;
+  align-items: center;
+}
+
+.mf-bench-inline-err {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--mf-danger);
+  padding: 8px 10px;
+  border-radius: var(--mf-r-control);
+  background: var(--mf-danger-soft);
+  border: 1px solid rgba(185, 28, 28, 0.24);
+}
+
+.mf-bench-ext-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.mf-bench-ext-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: var(--mf-r-control);
+  border: 1px solid var(--mf-border-control);
+  background: var(--mf-alabaster-50);
+  min-width: 0;
+}
+
+.mf-bench-ext-row--selected {
+  border-color: var(--mf-royal-500);
+  background: var(--mf-accent-soft);
+}
+
+.mf-bench-ext-row-main {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-width: 0;
+  flex: 1;
+  cursor: pointer;
+}
+
+.mf-bench-ext-row-main .mf-checkbox {
+  margin-top: 2px;
+  flex-shrink: 0;
+}
+
+.mf-bench-detected-check-hit {
+  display: inline-flex;
+  align-items: flex-start;
+  padding-top: 2px;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.mf-bench-advanced-details,
+.mf-bench-tech-details {
+  border-radius: var(--mf-r-control);
+  border: 1px solid var(--mf-border-hairline);
+  background: var(--mf-alabaster-50);
+  padding: 8px 12px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.mf-bench-advanced-summary,
+.mf-bench-tech-summary {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--mf-royal-600);
+  cursor: pointer;
+  list-style-position: inside;
+  user-select: none;
+  line-height: 1.4;
+}
+
+.mf-bench-advanced-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--mf-border-hairline);
+}
+
+.mf-bench-save-section {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.mf-bench-stack-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 12px 14px;
+  border-radius: var(--mf-r-control);
+  border: 1px solid rgba(31, 86, 152, 0.25);
+  background: linear-gradient(180deg, rgba(247, 250, 255, 0.95) 0%, rgba(235, 243, 253, 0.72) 100%);
+  min-width: 0;
+}
+
+.mf-bench-publish-card {
+  border-color: rgba(4, 120, 87, 0.30);
+  border-left: 4px solid var(--mf-success);
+  background: linear-gradient(180deg, rgba(248, 254, 251, 0.98) 0%, rgba(236, 253, 245, 0.65) 100%);
+}
+
+.mf-bench-publish-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.mf-btn-xs {
+  padding: 5px 10px;
+  min-height: 30px;
+  font-size: 11.5px;
+}
+
 /* Active Goals & Cloud Summary Strip (Top of Targets & ROI) */
 .mf-goals-strip {
   display: flex;
@@ -5983,7 +6259,8 @@ details:not([open]) > summary .mf-collapsible-cue-open,
   .mf-bench-spec-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
-  .mf-bench-mode-grid {
+  .mf-bench-mode-grid,
+  .mf-bench-ext-input-grid {
     grid-template-columns: minmax(0, 1fr);
   }
 }
@@ -6006,7 +6283,10 @@ details:not([open]) > summary .mf-collapsible-cue-open,
   .mf-bench-mode-grid,
   .mf-bench-spec-grid,
   .mf-bench-save-grid,
-  .mf-bench-summary-grid {
+  .mf-bench-summary-grid,
+  .mf-bench-tracks-grid,
+  .mf-bench-ext-input-grid,
+  .mf-bench-publish-grid {
     grid-template-columns: minmax(0, 1fr);
   }
   .mf-bench-cal-grid {
@@ -6014,6 +6294,16 @@ details:not([open]) > summary .mf-collapsible-cue-open,
   }
   .mf-bench-mode-card {
     min-height: var(--mf-h-touch);
+  }
+  .mf-bench-source-card {
+    padding: 14px;
+  }
+  .mf-bench-ext-row {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .mf-bench-ext-row > .mf-btn {
+    width: 100%;
   }
   .mf-bench-detected-row {
     min-height: var(--mf-h-touch);
@@ -6024,6 +6314,13 @@ details:not([open]) > summary .mf-collapsible-cue-open,
   .mf-bench-cal-card,
   .mf-bench-locked-banner {
     padding: 14px;
+  }
+  #card-opt-publish-benchmark .mf-card-footer {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  #card-opt-publish-benchmark .mf-card-footer > .mf-btn {
+    width: 100%;
   }
   #opt-benchmark-setup-screen .mf-card-footer {
     flex-direction: column;

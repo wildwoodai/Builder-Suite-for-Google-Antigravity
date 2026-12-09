@@ -916,6 +916,15 @@ function defaultCustomBenchmark() {
   return {
     checkedAt: null,
     detectedBenchmarks: [],
+    filteredOutCount: 0,
+    selectionGuidance: "",
+    recommendedPackage: null,
+    useRecommendedPackage: true,
+    includeCustom: false,
+    externalRepos: [],
+    publishToGithubAtEnd: true,
+    githubPublishRepoName: "",
+    githubPublishVisibility: "public",
     mode: "build-custom",
     selectedExisting: [],
     customName: "",
@@ -938,10 +947,134 @@ function defaultCustomBenchmark() {
   };
 }
 
+export function sanitizeExternalBenchmarkRepo(raw) {
+  if (!raw) return null;
+  const rawUrl = typeof raw === "string" ? raw : String(raw.url || "").trim();
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+  // Support shorthand owner/repo or https://... Git repository URLs; reject unsafe schemes or shell chars
+  let candidate = trimmed;
+  if (/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(candidate)) {
+    candidate = `https://github.com/${candidate}`;
+  }
+  if (!/^https?:\/\//i.test(candidate)) return null;
+  if (/[\s"'`$&;|<>\\]/.test(candidate)) return null;
+  let parsed;
+  try {
+    parsed = new URL(candidate);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return null;
+  // Strip credentials, query, and hash for safety
+  parsed.username = "";
+  parsed.password = "";
+  parsed.search = "";
+  parsed.hash = "";
+  const cleanPath = parsed.pathname.replace(/\/+$/, "").replace(/\.git$/i, "");
+  if (!cleanPath || cleanPath === "/") return null;
+  const parts = cleanPath.split("/").filter(Boolean);
+  if (parts.length < 2) return null;
+  const normalizedUrl = `${parsed.protocol}//${parsed.host}${cleanPath}`;
+  const slug =
+    parsed.host.toLowerCase() === "github.com"
+      ? `${parts[0]}/${parts[1]}`
+      : `${parsed.host}/${parts.slice(0, 2).join("/")}`;
+  const notes =
+    typeof raw === "object" && raw !== null
+      ? redactPotentialSecrets(String(raw.notes || ""), 240)
+      : "";
+  const branch =
+    typeof raw === "object" && raw !== null
+      ? String(raw.branch || "")
+          .trim()
+          .replace(/[^A-Za-z0-9._/-]/g, "")
+          .slice(0, 80)
+      : "";
+  const enabled = typeof raw === "object" && raw !== null && raw.enabled !== undefined ? Boolean(raw.enabled) : true;
+  return {
+    id: (typeof raw === "object" && raw?.id ? String(raw.id) : slugify(`ext-${slug}`)).slice(0, 80),
+    url: normalizedUrl.slice(0, 300),
+    slug: slug.slice(0, 120),
+    branch,
+    notes,
+    enabled,
+  };
+}
+
+function normalizeRecommendedPackage(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const name = redactPotentialSecrets(String(raw.name || ""), 140);
+  if (!name) return null;
+  const bullets = Array.isArray(raw.bullets)
+    ? raw.bullets.map((b) => redactPotentialSecrets(String(b || ""), 220)).filter(Boolean).slice(0, 4)
+    : [];
+  const combinedMetrics = Array.isArray(raw.combinedMetrics || raw.combined_metrics)
+    ? (raw.combinedMetrics || raw.combined_metrics)
+        .map((m) => redactPotentialSecrets(String(m || ""), 80))
+        .filter(Boolean)
+        .slice(0, 8)
+    : [];
+  const tracks = Array.isArray(raw.tracks)
+    ? raw.tracks
+        .filter((t) => t && typeof t === "object")
+        .slice(0, 6)
+        .map((t, idx) => ({
+          id: String(t.id || `T${idx + 1}`).slice(0, 16),
+          title: redactPotentialSecrets(String(t.title || `Track ${idx + 1}`), 90),
+          summary: redactPotentialSecrets(String(t.summary || ""), 220),
+        }))
+    : [];
+  const absorbsLabels = Array.isArray(raw.absorbsDetectedLabels || raw.absorbs_detected_labels)
+    ? (raw.absorbsDetectedLabels || raw.absorbs_detected_labels)
+        .map((s) => redactPotentialSecrets(String(s || ""), 120))
+        .filter(Boolean)
+        .slice(0, 12)
+    : [];
+  const bestPractices = Array.isArray(raw.bestPractices || raw.best_practices)
+    ? (raw.bestPractices || raw.best_practices)
+        .map((s) => redactPotentialSecrets(String(s || ""), 60))
+        .filter(Boolean)
+        .slice(0, 8)
+    : [];
+  return {
+    id: String(raw.id || slugify(name)).slice(0, 80),
+    name,
+    packageSlug: String(raw.packageSlug || raw.package_slug || slugify(name) || "app-benchmark")
+      .toLowerCase()
+      .replace(/[^a-z0-9-]+/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 80),
+    tagline: redactPotentialSecrets(String(raw.tagline || ""), 240),
+    whatItTests: redactPotentialSecrets(String(raw.whatItTests || raw.what_it_tests || ""), 260),
+    howItTests: redactPotentialSecrets(String(raw.howItTests || raw.how_it_tests || ""), 260),
+    bullets,
+    combinedMetrics,
+    tracks,
+    absorbsDetectedCount: Math.max(
+      0,
+      Number(raw.absorbsDetectedCount ?? raw.absorbs_detected_count ?? absorbsLabels.length) || 0
+    ),
+    absorbsDetectedLabels: absorbsLabels,
+    bestPractices,
+    publishableReady: raw.publishableReady !== false && raw.publishable_ready !== false,
+  };
+}
+
+function deriveBenchmarkModeFromMix({ useRecommendedPackage, includeCustom, selectedExisting, externalRepos, fallbackMode }) {
+  const buildsHarness = Boolean(useRecommendedPackage || includeCustom);
+  const hasExternalEnabled = Array.isArray(externalRepos) && externalRepos.some((r) => r && r.enabled !== false);
+  const usesExistingOrExternal = (Array.isArray(selectedExisting) && selectedExisting.length > 0) || hasExternalEnabled;
+  if (buildsHarness && usesExistingOrExternal) return "both";
+  if (buildsHarness) return "build-custom";
+  if (usesExistingOrExternal) return "existing";
+  return VALID_BENCH_MODES.has(fallbackMode) ? fallbackMode : "build-custom";
+}
+
 function normalizeCustomBenchmark(raw) {
   const base = defaultCustomBenchmark();
   if (!raw || typeof raw !== "object") return base;
-  const mode = VALID_BENCH_MODES.has(String(raw.mode || "").toLowerCase())
+  const rawMode = VALID_BENCH_MODES.has(String(raw.mode || "").toLowerCase())
     ? String(raw.mode).toLowerCase()
     : base.mode;
   const saveLocation = VALID_BENCH_SAVE_LOCATIONS.has(String(raw.saveLocation || raw.save_location || "").toLowerCase())
@@ -960,18 +1093,95 @@ function normalizeCustomBenchmark(raw) {
       : [];
   const detectedBenchmarks = detectedRaw
     .filter((d) => d && typeof d === "object")
-    .slice(0, 24)
-    .map((d) => ({
-      id: String(d.id || slugify(d.path || d.command || "bench")),
-      label: String(d.label || d.path || d.command || "Benchmark").slice(0, 140),
-      kind: String(d.kind || "script").slice(0, 40),
-      path: String(d.path || "").slice(0, 240),
-      command: String(d.command || "").slice(0, 260),
-      framework: String(d.framework || "").slice(0, 60),
-    }));
+    .slice(0, 12)
+    .map((d) => {
+      const bullets = Array.isArray(d.bullets)
+        ? d.bullets.map((b) => redactPotentialSecrets(String(b || ""), 220)).filter(Boolean).slice(0, 4)
+        : [];
+      const metricHints = Array.isArray(d.metricHints || d.metric_hints)
+        ? (d.metricHints || d.metric_hints).map((m) => String(m || "").trim().slice(0, 60)).filter(Boolean).slice(0, 6)
+        : [];
+      return {
+        id: String(d.id || slugify(d.path || d.command || "bench")),
+        label: String(d.label || d.path || d.command || "Benchmark").slice(0, 140),
+        plainTitle: redactPotentialSecrets(String(d.plainTitle || d.plain_title || ""), 120) || undefined,
+        whatItTests: redactPotentialSecrets(String(d.whatItTests || d.what_it_tests || ""), 240) || undefined,
+        howItTests: redactPotentialSecrets(String(d.howItTests || d.how_it_tests || ""), 240) || undefined,
+        bullets: bullets.length > 0 ? bullets : undefined,
+        metricHints: metricHints.length > 0 ? metricHints : undefined,
+        category: String(d.category || "").slice(0, 48) || undefined,
+        priority: d.priority === "primary" || d.priority === "secondary" ? d.priority : undefined,
+        recommended: typeof d.recommended === "boolean" ? d.recommended : undefined,
+        kind: String(d.kind || "script").slice(0, 40),
+        path: String(d.path || "").slice(0, 240),
+        command: String(d.command || "").slice(0, 260),
+        framework: String(d.framework || "").slice(0, 60),
+      };
+    });
   const selectedExisting = Array.isArray(raw.selectedExisting || raw.selected_existing)
-    ? (raw.selectedExisting || raw.selected_existing).map((s) => String(s || "").trim()).filter(Boolean).slice(0, 24)
+    ? (raw.selectedExisting || raw.selected_existing).map((s) => String(s || "").trim()).filter(Boolean).slice(0, 12)
     : [];
+  const rawExt = Array.isArray(raw.externalRepos)
+    ? raw.externalRepos
+    : Array.isArray(raw.external_repos)
+      ? raw.external_repos
+      : [];
+  const seenExt = new Set();
+  const externalRepos = [];
+  for (const item of rawExt) {
+    const clean = sanitizeExternalBenchmarkRepo(item);
+    if (!clean) continue;
+    const key = clean.url.toLowerCase();
+    if (seenExt.has(key) || externalRepos.length >= 12) continue;
+    seenExt.add(key);
+    externalRepos.push(clean);
+  }
+  const recommendedPackage = normalizeRecommendedPackage(raw.recommendedPackage || raw.recommended_package || null);
+  const customWorkflow = redactPotentialSecrets(raw.customWorkflow || raw.custom_workflow || "", 1200);
+  const hasExplicitMixFlags =
+    raw.useRecommendedPackage !== undefined ||
+    raw.use_recommended_package !== undefined ||
+    raw.includeCustom !== undefined ||
+    raw.include_custom !== undefined;
+  const useRecommendedPackage =
+    raw.useRecommendedPackage !== undefined
+      ? Boolean(raw.useRecommendedPackage)
+      : raw.use_recommended_package !== undefined
+        ? Boolean(raw.use_recommended_package)
+        : rawMode === "existing"
+          ? false
+          : !customWorkflow;
+  const includeCustom =
+    raw.includeCustom !== undefined
+      ? Boolean(raw.includeCustom)
+      : raw.include_custom !== undefined
+        ? Boolean(raw.include_custom)
+        : Boolean(customWorkflow) || (rawMode !== "existing" && !useRecommendedPackage);
+  const mode = hasExplicitMixFlags || externalRepos.length > 0
+    ? deriveBenchmarkModeFromMix({
+        useRecommendedPackage,
+        includeCustom,
+        selectedExisting,
+        externalRepos,
+        fallbackMode: rawMode,
+      })
+    : rawMode;
+  const publishToGithubAtEnd =
+    raw.publishToGithubAtEnd !== undefined
+      ? Boolean(raw.publishToGithubAtEnd)
+      : raw.publish_to_github_at_end !== undefined
+        ? Boolean(raw.publish_to_github_at_end)
+        : base.publishToGithubAtEnd;
+  const githubPublishRepoName = String(raw.githubPublishRepoName || raw.github_publish_repo_name || "")
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 80);
+  const githubPublishVisibility =
+    String(raw.githubPublishVisibility || raw.github_publish_visibility || "public").toLowerCase() === "private"
+      ? "private"
+      : "public";
   const proposedFiles = Array.isArray(raw.proposedFiles || raw.custom_files)
     ? (raw.proposedFiles || raw.custom_files)
         .map((s) => String(s || "").trim().replace(/\\/g, "/").replace(/^\.\/+/, ""))
@@ -1052,13 +1262,24 @@ function normalizeCustomBenchmark(raw) {
   const normalizedStatus = mode === "existing" && status === "locked" && !hasLockedFiles ? "ready" : status;
   const normalizedConfirmed = normalizedStatus === "ready" ? true : Boolean(raw.confirmed);
   const normalizedLockedAt = normalizedStatus === "locked" ? raw.lockedAt || raw.locked_at || null : null;
+  const filteredOutCount = Math.max(0, Number(raw.filteredOutCount ?? raw.filtered_out_count ?? 0) || 0);
+  const selectionGuidance = redactPotentialSecrets(String(raw.selectionGuidance || raw.selection_guidance || ""), 320);
   return {
     checkedAt: raw.checkedAt || null,
     detectedBenchmarks,
+    filteredOutCount,
+    selectionGuidance,
+    recommendedPackage,
+    useRecommendedPackage,
+    includeCustom,
+    externalRepos,
+    publishToGithubAtEnd,
+    githubPublishRepoName,
+    githubPublishVisibility,
     mode,
     selectedExisting,
     customName: redactPotentialSecrets(raw.customName || raw.custom_name || "", 140),
-    customWorkflow: redactPotentialSecrets(raw.customWorkflow || raw.custom_workflow || "", 600),
+    customWorkflow,
     customMetric: redactPotentialSecrets(raw.customMetric || raw.custom_metric || "", 100),
     customUnit: redactPotentialSecrets(raw.customUnit || raw.custom_unit || "", 40),
     customDirection: direction,
@@ -1077,13 +1298,129 @@ function normalizeCustomBenchmark(raw) {
   };
 }
 
+function humanizeBenchmarkTitle(rawLabel, relPath, kind) {
+  const preferLabel = kind === "npm-script" || kind === "cargo-bench" || kind === "python-bench";
+  const baseSource = String((preferLabel ? rawLabel : relPath || rawLabel) || "Benchmark")
+    .replace(/^npm run\s+/i, "")
+    .replace(/^(?:benchmarks?|benches|perf|tests?|src|scripts|tools)\//i, "")
+    .replace(/\/(?:run[_-]?(?:[a-z0-9]+[_-])?benchmark(?:[_-]v\d+)?|benchmark[_-]?main|bench[_-]?main|main|index)\.[^.]+$/i, "")
+    .replace(/\.(?:bench|benchmark)\.[^.]+$/i, "")
+    .replace(/\.[^.]+$/, "");
+  const cleanTokens = baseSource
+    .replace(/([a-z])([A-Z])/g, "$1 $2")
+    .replace(/[/_.:-]+/g, " ")
+    .replace(/\b(?:bench|benchmark|benchmarks|v\d+bench|v\d+|script|runner|run|main|hil|mactests|tests|test|otp)\b/gi, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  const titleCore = cleanTokens
+    ? cleanTokens
+        .split(" ")
+        .map((w) => {
+          if (/^(?:api|cpu|gpu|ram|sql|db|io|ui|ux|hdr|fps|av|ssr|lcp|cls|ttfb|http|json|wasm|ai|ml|cdn|seo|ios|macos)$/i.test(w)) {
+            return w.toUpperCase();
+          }
+          return w.charAt(0).toUpperCase() + w.slice(1).toLowerCase();
+        })
+        .join(" ")
+    : kind === "cargo-bench"
+      ? "Core Engine Speed"
+      : kind === "python-bench"
+        ? "Python Workload Speed"
+        : "Project Speed";
+  return /benchmark|suite|test/i.test(titleCore) ? titleCore : `${titleCore} Benchmark`;
+}
+
+function explainDetectedBenchmarkPlainEnglish(item, sampleText = "", siblingReadmeText = "") {
+  const pathTitleCorpus = `${item.label || ""} ${item.path || ""} ${item.command || ""}`.toLowerCase();
+  const corpus = `${pathTitleCorpus} ${item.framework || ""} ${sampleText} ${siblingReadmeText}`.toLowerCase();
+  const plainTitle = humanizeBenchmarkTitle(item.label, item.path, item.kind);
+
+  const metricHints = [];
+  const addHint = (h) => {
+    if (!metricHints.includes(h)) metricHints.push(h);
+  };
+  if (/fps|frame|jitter|drop|playback|smooth|render|scrub|timeline|60hz|120hz/.test(corpus)) addHint("Frame Smoothness");
+  if (/cold|warm|open[_ -]?to[_ -]?play|startup|launch|boot|first[_ -]?frame|ttfb|lcp/.test(corpus)) addHint("Startup & Launch Speed");
+  if (/seek|scroll|input|interactive|responsiveness|typing|click/.test(corpus)) addHint("Interactive Responsiveness");
+  if (/latency|p95|p99|ms\b|duration|elapsed|response[_ -]?time|throughput|req\/s|ops\/s/.test(corpus)) addHint("Response Speed");
+  if (/color|delta[_ -]?e|ciede|ssim|psnr|upscal|quality|accuracy|fidelity|parity|lossless/.test(corpus)) addHint("Output Quality");
+  if (/mem|memory|footprint|rss|leak|heap|alloc/.test(corpus)) addHint("Memory Usage");
+  if (/cpu|gpu|watt|energy|power|battery|thermal|soak/.test(corpus)) addHint("CPU, GPU & Battery Efficiency");
+  if (/cost|billing|token|egress|quota|api[_ -]?call|query[_ -]?count|firestore|database/.test(corpus)) addHint("Cloud & API Usage Cost");
+  if (/bundle|lighthouse|web[_ -]?vitals|cls|fcp|page[_ -]?load/.test(corpus)) addHint("Page Load Speed");
+  if (metricHints.length === 0) addHint("Overall Speed");
+
+  let category = "General Speed";
+  let whatItTests = "Measures how fast and consistently this part of your app completes a repeatable test task.";
+  if (/open[_ -]?to[_ -]?play|startup|cold[_ -]?start|launch|boot|first[_ -]?frame/.test(pathTitleCorpus)) {
+    category = "Startup & Open Speed";
+    whatItTests = "Measures how fast the app opens a file or starts up until it is ready for the user.";
+  } else if (/playback|video|codec|frame|render|gpu|metal|scrub|timeline/.test(corpus)) {
+    category = "Playback & Rendering";
+    whatItTests = "Measures how smoothly your app plays or renders visuals without stutters, freezes, or dropped frames.";
+  } else if (/open[_ -]?to[_ -]?play|startup|cold[_ -]?start|launch|boot|first[_ -]?frame/.test(corpus)) {
+    category = "Startup & Open Speed";
+    whatItTests = "Measures how fast the app opens a file or starts up until it is ready for the user.";
+  } else if (/upscal|color|delta[_ -]?e|image|vision|audio|quality|fidelity/.test(corpus)) {
+    category = "Quality & Processing";
+    whatItTests = "Measures processing speed while checking that visual, audio, or output quality does not drop.";
+  } else if (/lighthouse|page[_ -]?load|lcp|cls|browser|playwright|frontend|web/.test(corpus)) {
+    category = "Web Page Experience";
+    whatItTests = "Measures how quickly pages load, paint, and respond to clicks in a real browser.";
+  } else if (/api|http|server|route|endpoint|autocannon|k6|loadtest|query|sql|db|database/.test(corpus)) {
+    category = "API & Data Speed";
+    whatItTests = "Measures how quickly your backend or database answers requests under realistic traffic.";
+  } else if (/seek|scrub|search|filter|scroll|interactive/.test(corpus)) {
+    category = "Interactive Speed";
+    whatItTests = "Measures how immediately the app responds when a user searches, jumps, or interacts with it.";
+  } else if (/soak|leak|memory|energy|battery|power|thermal/.test(corpus)) {
+    category = "Stability & Efficiency";
+    whatItTests = "Measures whether the app stays steady on memory, processor, and battery during sustained use.";
+  }
+
+  let howItTests = "Runs a fixed test workload automatically and times how long each run takes.";
+  if (/screencapture|optical|black[_ -]?box|playwright|puppeteer|lighthouse|browser|open -a|cgevent/.test(corpus)) {
+    howItTests = "Drives the real app from the outside like a user instead of relying on internal shortcut timers.";
+  } else if (/warmup|trials|repeat|iterations|median|p95|bootstrap|criterion|benchmarkdotnet|pytest-benchmark|tinybench|mitata/.test(corpus)) {
+    howItTests = "Warms up the app and repeats the exact same test multiple times so background spikes do not skew the score.";
+  } else if (/autocannon|k6|concurrent|loadtest|wrk/.test(corpus)) {
+    howItTests = "Sends repeated simulated requests against your app and tracks both typical and worst-case response times.";
+  } else if (item.kind === "npm-script" || item.kind === "cargo-bench" || item.kind === "python-bench") {
+    howItTests = "Runs your project's built-in benchmark script with fixed inputs and records timing metrics automatically.";
+  }
+
+  const bullets = [
+    `What it tests: ${whatItTests}`,
+    `How it tests: ${howItTests}`,
+    `Tracks: ${metricHints.slice(0, 4).join(", ")}.`,
+  ];
+  if (/parity|lossless|checksum|barcode|delta[_ -]?e|ssim|verify|assert|clean[_ -]?decode/.test(corpus)) {
+    bullets.push("Quality guard: Verifies real output accuracy so speedups cannot cut corners.");
+  } else if (/soak|leak|thermal|cooldown|interleav|cold/.test(corpus)) {
+    bullets.push("Noise control: Accounts for warm/cold startup or sustained runs to keep results trustworthy.");
+  }
+
+  return {
+    plainTitle,
+    whatItTests,
+    howItTests,
+    bullets: bullets.slice(0, 4),
+    metricHints: metricHints.slice(0, 5),
+    category,
+  };
+}
+
 function detectProjectBenchmarks(localPath) {
   const found = [];
-  if (!localPath || !isDir(localPath)) return found;
+  let filteredOutCount = 0;
+  if (!localPath || !isDir(localPath)) {
+    return { items: found, filteredOutCount: 0, selectionGuidance: "" };
+  }
   const seen = new Set();
+  const seenSuiteDirs = new Set();
   const pushItem = (item) => {
-    const key = `${item.kind}:${item.path || item.command}`.toLowerCase();
-    if (seen.has(key) || found.length >= 20) return;
+    const key = `${item.kind}:${item.command || item.path}`.toLowerCase();
+    if (seen.has(key)) return;
     seen.add(key);
     found.push({
       id: slugify(`${item.kind}-${item.path || item.command}`),
@@ -1091,33 +1428,40 @@ function detectProjectBenchmarks(localPath) {
     });
   };
 
-  // 1. package.json benchmark scripts & frameworks
+  const readSnippetSafe = (filePath, maxBytes = 4096) => {
+    try {
+      const fd = fs.openSync(filePath, "r");
+      try {
+        const buf = Buffer.alloc(maxBytes);
+        const n = fs.readSync(fd, buf, 0, maxBytes, 0);
+        return buf.subarray(0, n).toString("utf8");
+      } finally {
+        fs.closeSync(fd);
+      }
+    } catch {
+      return "";
+    }
+  };
+
+  // 1. package.json benchmark scripts (skip raw dependency-only entries that aren't runnable suites)
   const pkgPath = path.join(localPath, "package.json");
   if (isFile(pkgPath)) {
     const pkg = readJson(pkgPath, null);
     if (pkg && typeof pkg === "object") {
       const scripts = pkg.scripts && typeof pkg.scripts === "object" ? pkg.scripts : {};
       for (const [name, cmd] of Object.entries(scripts)) {
-        if (/bench|perf|lighthouse|k6|loadtest|profile/i.test(name)) {
-          pushItem({
+        if (/^(?:bench|perf|lighthouse|loadtest|profile)|(?::|-)(?:bench|perf|loadtest)$/i.test(name)) {
+          const item = {
             label: `npm run ${name}`,
             kind: "npm-script",
             path: "package.json",
             command: `npm run ${name}`,
-            framework: String(cmd || "").slice(0, 56),
-          });
-        }
-      }
-      const deps = { ...(pkg.dependencies || {}), ...(pkg.devDependencies || {}) };
-      for (const fw of ["tinybench", "mitata", "benchmark", "autocannon", "@lhci/cli", "k6"]) {
-        if (deps[fw]) {
-          pushItem({
-            label: `${fw} benchmark dependency`,
-            kind: "framework",
-            path: "package.json",
-            command: `npx ${fw}`,
-            framework: fw,
-          });
+            framework: "Node.js",
+            priority: "primary",
+            score: 95,
+          };
+          const explained = explainDetectedBenchmarkPlainEnglish(item, String(cmd || ""));
+          pushItem({ ...item, ...explained });
         }
       }
     }
@@ -1129,13 +1473,17 @@ function detectProjectBenchmarks(localPath) {
     try {
       const txt = fs.readFileSync(cargoPath, "utf8").slice(0, 65536);
       if (/\[\[bench\]\]|criterion|divan/i.test(txt)) {
-        pushItem({
+        const item = {
           label: "Cargo benchmark suite (cargo bench)",
           kind: "cargo-bench",
           path: "Cargo.toml",
           command: "cargo bench",
           framework: /criterion/i.test(txt) ? "Criterion" : /divan/i.test(txt) ? "Divan" : "Cargo",
-        });
+          priority: "primary",
+          score: 94,
+        };
+        const explained = explainDetectedBenchmarkPlainEnglish(item, txt.slice(0, 2048));
+        pushItem({ ...item, ...explained });
       }
     } catch {
       // ignore read errors
@@ -1148,28 +1496,36 @@ function detectProjectBenchmarks(localPath) {
     try {
       const txt = fs.readFileSync(pyprojPath, "utf8").slice(0, 65536);
       if (/pytest-benchmark/i.test(txt)) {
-        pushItem({
+        const item = {
           label: "pytest-benchmark suite",
           kind: "python-bench",
           path: "pyproject.toml",
           command: "pytest --benchmark-only",
           framework: "pytest-benchmark",
-        });
+          priority: "primary",
+          score: 92,
+        };
+        const explained = explainDetectedBenchmarkPlainEnglish(item, txt.slice(0, 2048));
+        pushItem({ ...item, ...explained });
       } else if (/\basv\b/i.test(txt)) {
-        pushItem({
+        const item = {
           label: "Airspeed Velocity (asv) benchmarks",
           kind: "python-bench",
           path: "pyproject.toml",
           command: "asv run",
           framework: "asv",
-        });
+          priority: "primary",
+          score: 90,
+        };
+        const explained = explainDetectedBenchmarkPlainEnglish(item, txt.slice(0, 2048));
+        pushItem({ ...item, ...explained });
       }
     } catch {
       // ignore read errors
     }
   }
 
-  // 4. Shallow directory scan for benchmark scripts / folders (max depth 3, skip vendor/build dirs)
+  // 4. Smart directory scan for RUNNABLE benchmark entry points only (skip docs, reports, data, helpers, artifacts)
   const SKIP_SCAN_DIRS = new Set([
     ".git",
     "node_modules",
@@ -1185,9 +1541,31 @@ function detectProjectBenchmarks(localPath) {
     "venv",
     "DerivedData",
     "Pods",
+    "artifacts",
+    "results",
+    "corpus",
+    "work",
+    "obj",
+    "bin",
+    "coverage",
+    "vendor",
+    "third_party",
+    "drivers",
+    "drivers_v3",
+    "fixtures",
+    "media",
+    "assets",
+    "docs",
   ]);
+  const RUNNABLE_EXTS = new Set([".js", ".mjs", ".cjs", ".ts", ".tsx", ".py", ".rs", ".go", ".swift", ".cs", ".sh"]);
+  const NON_ENTRYPOINT_NAME_RE =
+    /^(?:__init__|conftest|test[_-]|spec[_-]|scoring|stats|report|generate[_-]|calibrate[_-]|verify[_-]|color[_-]|utils?|helpers?|common|types|schema|models|config|constants|fixtures?|driver|probe|setup|prepare[_-])/i;
+  const NON_ENTRYPOINT_SUFFIX_RE = /(?:[_-](?:test|spec|helper|util|lib|common|types|schema|probe|driver))\.[^.]+$/i;
+  const PRIMARY_RUNNER_NAME_RE = /^(?:run[_-]?benchmark|benchmark[_-]?main|bench[_-]?main|main[_-]?bench)/i;
+
+  const candidates = [];
   const walk = (dir, depth) => {
-    if (depth > 3 || found.length >= 20) return;
+    if (depth > 3 || candidates.length >= 60) return;
     let entries = [];
     try {
       entries = fs.readdirSync(dir, { withFileTypes: true });
@@ -1195,55 +1573,324 @@ function detectProjectBenchmarks(localPath) {
       return;
     }
     for (const ent of entries) {
-      if (found.length >= 20) break;
       if (ent.isSymbolicLink()) continue;
       const full = path.join(dir, ent.name);
       const rel = path.relative(localPath, full).replace(/\\/g, "/");
       if (ent.isDirectory()) {
         if (SKIP_SCAN_DIRS.has(ent.name)) continue;
+        // Skip historical version subdirs inside benchmarks/ when parent already holds the primary suite
+        if (/^(?:benchmarks?|benches|perf)\/.+\/(?:v\d+|old|legacy|archive|tests|rl_tuner)$/i.test(rel)) {
+          filteredOutCount += 1;
+          continue;
+        }
         walk(full, depth + 1);
       } else if (ent.isFile()) {
         const isBenchDir = /^(?:benchmarks?|benches|perf)\//i.test(rel);
-        const isBenchFile = /(?:\.bench|_bench|benchmark)\.(?:[cm]?[jt]sx?|py|rs|go|swift|cs|sh)$/i.test(ent.name);
-        if (isBenchDir || isBenchFile) {
-          const ext = path.extname(ent.name).toLowerCase();
-          let cmd = rel;
-          let fw = "Custom Script";
-          if ([".js", ".mjs", ".cjs"].includes(ext)) {
-            cmd = `node ${rel}`;
-            fw = "Node.js";
-          } else if (ext === ".ts") {
-            cmd = `npx tsx ${rel}`;
-            fw = "TypeScript";
-          } else if (ext === ".py") {
-            cmd = `python3 ${rel}`;
-            fw = "Python";
-          } else if (ext === ".go") {
-            cmd = "go test -bench=. ./...";
-            fw = "Go testing.B";
-          } else if (ext === ".rs") {
-            cmd = "cargo bench";
-            fw = "Rust";
-          } else if (ext === ".swift") {
-            cmd = "swift test --filter Benchmark";
-            fw = "Swift";
-          } else if (ext === ".cs") {
-            cmd = "dotnet run -c Release";
-            fw = "BenchmarkDotNet";
-          }
-          pushItem({
-            label: rel,
-            kind: "file",
-            path: rel,
-            command: cmd,
-            framework: fw,
-          });
+        const isBenchFile = /(?:\.bench|_bench|benchmark)\.[^.]+$/i.test(ent.name) || /Bench\.cs$|BenchmarkMain\.swift$/i.test(ent.name);
+        if (!isBenchDir && !isBenchFile) continue;
+
+        const ext = path.extname(ent.name).toLowerCase();
+        if (!RUNNABLE_EXTS.has(ext)) {
+          filteredOutCount += 1;
+          continue;
         }
+        if (NON_ENTRYPOINT_NAME_RE.test(ent.name) || NON_ENTRYPOINT_SUFFIX_RE.test(ent.name)) {
+          filteredOutCount += 1;
+          continue;
+        }
+        // Inside a benchmark dir, require the filename itself to look like a runnable benchmark entry point
+        if (
+          isBenchDir &&
+          !isBenchFile &&
+          !PRIMARY_RUNNER_NAME_RE.test(ent.name) &&
+          !/bench|perf|load|soak|latency|throughput/i.test(ent.name)
+        ) {
+          filteredOutCount += 1;
+          continue;
+        }
+
+        const dirName = path.dirname(rel);
+        const isPrimaryRunner = PRIMARY_RUNNER_NAME_RE.test(ent.name) || /run[_-]?bench/i.test(ent.name);
+        let cmd = rel;
+        let fw = "Script";
+        if ([".js", ".mjs", ".cjs"].includes(ext)) {
+          cmd = `node ${rel}`;
+          fw = "Node.js";
+        } else if (ext === ".ts" || ext === ".tsx") {
+          cmd = `npx tsx ${rel}`;
+          fw = "TypeScript";
+        } else if (ext === ".py") {
+          cmd = `python3 ${rel}`;
+          fw = "Python";
+        } else if (ext === ".go") {
+          cmd = "go test -bench=. ./...";
+          fw = "Go testing.B";
+        } else if (ext === ".rs") {
+          cmd = "cargo bench";
+          fw = "Rust";
+        } else if (ext === ".swift") {
+          cmd = "swift test --filter Benchmark";
+          fw = "Swift";
+        } else if (ext === ".cs") {
+          cmd = dirName && dirName !== "." ? `dotnet run --project ${dirName} -c Release` : "dotnet run -c Release";
+          fw = ".NET";
+        } else if (ext === ".sh") {
+          cmd = `bash ${rel}`;
+          fw = "Shell";
+        }
+
+        const score = (isPrimaryRunner ? 90 : 72) + (isBenchDir ? 8 : 0) - depth * 3;
+        candidates.push({
+          full,
+          rel,
+          dirName,
+          cmd,
+          fw,
+          priority: isPrimaryRunner ? "primary" : "secondary",
+          score,
+        });
       }
     }
   };
   walk(localPath, 0);
-  return found;
+
+  candidates.sort((a, b) => b.score - a.score || a.rel.localeCompare(b.rel));
+  for (const c of candidates) {
+    // Keep at most 1 primary entrypoint per dedicated benchmark suite folder to prevent version/helper spam
+    const suiteDirKey = c.dirName.toLowerCase();
+    if (/^(?:benchmarks?|benches|perf)\/[^/]+/i.test(c.dirName)) {
+      if (seenSuiteDirs.has(suiteDirKey)) {
+        filteredOutCount += 1;
+        continue;
+      }
+      seenSuiteDirs.add(suiteDirKey);
+    }
+    const snippet = readSnippetSafe(c.full, 4096);
+    const siblingReadmePath = path.join(path.dirname(c.full), "README.md");
+    const siblingReadme =
+      c.dirName !== "." && isFile(siblingReadmePath) ? readSnippetSafe(siblingReadmePath, 2048) : "";
+    const baseItem = {
+      label: c.rel,
+      kind: "file",
+      path: c.rel,
+      command: c.cmd,
+      framework: c.fw,
+      priority: c.priority,
+      score: c.score,
+    };
+    const explained = explainDetectedBenchmarkPlainEnglish(baseItem, snippet, siblingReadme);
+    pushItem({ ...baseItem, ...explained });
+  }
+
+  found.sort((a, b) => (b.score || 0) - (a.score || 0));
+  const curated = found.slice(0, 8).map(({ score: _score, ...rest }, idx) => ({
+    ...rest,
+    recommended: idx < 3 && rest.priority === "primary",
+  }));
+  const excessSkipped = Math.max(0, found.length - curated.length);
+  const totalFiltered = filteredOutCount + excessSkipped;
+  const selectionGuidance =
+    curated.length === 0
+      ? "No runnable benchmarks were found in this repo — the Recommended Unified Benchmark Package below will build one automatically."
+      : curated.length > 3
+        ? `Showing the top ${curated.length} runnable benchmarks (${totalFiltered > 0 ? `filtered out ${totalFiltered} helper, doc, and report files` : "curated for clean signal"}). Running 1 unified benchmark package is faster and more reliable than checking many separate scripts.`
+        : totalFiltered > 0
+          ? `Found ${curated.length} runnable benchmark${curated.length === 1 ? "" : "s"} (automatically filtered out ${totalFiltered} helper, doc, and report file${totalFiltered === 1 ? "" : "s"}).`
+          : `Found ${curated.length} runnable benchmark${curated.length === 1 ? "" : "s"} in your repo — use the Recommended Unified Package, pick specific existing ones, or mix and match.`;
+
+  return {
+    items: curated,
+    filteredOutCount: totalFiltered,
+    selectionGuidance,
+  };
+}
+
+function synthesizeRecommendedBenchmarkConcept(projState, criteria, detectedBenchmarks = []) {
+  const projectName = String(projState?.projectName || "App").trim() || "App";
+  const platform = String(projState?.platform || "web").toLowerCase();
+  const frameworks = Array.isArray(projState?.frameworks) ? projState.frameworks : [];
+  const goals = criteria?.goals || { performance: true, efficiency: false, cost: false };
+  const detected = Array.isArray(detectedBenchmarks) ? detectedBenchmarks : [];
+  const projectSlug = slugify(projectName) || "app";
+  const packageSlug = `${projectSlug}-benchmark`;
+
+  // Collect plain-English metric signals from detected benchmarks + active goals
+  const detectedHints = [];
+  for (const d of detected) {
+    for (const h of d.metricHints || []) {
+      if (!detectedHints.includes(h)) detectedHints.push(h);
+    }
+  }
+
+  const combinedMetrics = [];
+  const addMetric = (m) => {
+    if (!combinedMetrics.includes(m)) combinedMetrics.push(m);
+  };
+  for (const h of detectedHints.slice(0, 3)) addMetric(h);
+  if (goals.performance) {
+    if (platform === "macos" || platform === "windows" || platform === "ios") {
+      addMetric("App Startup Speed");
+      addMetric("Interactive & Frame Smoothness");
+    } else if (platform === "web") {
+      addMetric("Page Load & Interaction Speed");
+      addMetric("API Response Time");
+    } else {
+      addMetric("Core Throughput & Latency");
+      addMetric("Cold & Warm Startup Speed");
+    }
+  }
+  if (goals.efficiency) {
+    addMetric("Memory & CPU Footprint");
+    if (platform === "macos" || platform === "ios" || platform === "windows") {
+      addMetric("Sustained Thermal & Battery Stability");
+    } else {
+      addMetric("Sustained Load Stability");
+    }
+  }
+  if (goals.cost) {
+    addMetric("Cloud & API Call Efficiency");
+  }
+  addMetric("Lossless Output Quality Parity");
+
+  const tracks = [];
+  if (platform === "macos" || platform === "windows" || platform === "ios") {
+    tracks.push({
+      id: "T1",
+      title: "Core Smoothness & Speed",
+      summary: "Measures real-world responsiveness, throughput, and stutter-free pacing under repeatable workloads.",
+    });
+    tracks.push({
+      id: "T2",
+      title: "Cold & Warm Launch Latency",
+      summary: "Times how quickly the shipping app opens and renders its first usable view from both cold and warm starts.",
+    });
+    tracks.push({
+      id: "T3",
+      title: "Lossless Visual & Output Parity",
+      summary: "Checks rendered output against untouched baselines so no optimization can degrade visual or data quality.",
+    });
+    if (goals.efficiency) {
+      tracks.push({
+        id: "T4",
+        title: "Sustained Soak, Memory & Energy",
+        summary: "Tracks memory-leak slope, freeze events, and processor/battery delta across sustained playback or work.",
+      });
+    }
+    if (goals.cost) {
+      tracks.push({
+        id: `T${tracks.length + 1}`,
+        title: "Cloud & Metered API Efficiency",
+        summary: "Counts external API/cloud calls and payload transfer per user action to prove real cost savings.",
+      });
+    }
+  } else if (platform === "web") {
+    tracks.push({
+      id: "T1",
+      title: "Page Load & Real-User Responsiveness",
+      summary: "Measures real browser load time, layout stability, and click/search responsiveness on key pages.",
+    });
+    tracks.push({
+      id: "T2",
+      title: "Backend & Data Response Speed",
+      summary: "Tests typical and worst-case (p95) API and query latency using deterministic replay inputs.",
+    });
+    tracks.push({
+      id: "T3",
+      title: "Visual & Functional Parity Guard",
+      summary: "Verifies rendered pages, UI controls, and API payloads stay 100% accurate and regression-free.",
+    });
+    if (goals.efficiency || goals.cost) {
+      tracks.push({
+        id: "T4",
+        title: goals.cost ? "Cloud Spend, Egress & Memory Efficiency" : "Browser & Server Resource Efficiency",
+        summary: goals.cost
+          ? "Measures database reads, paid API calls, egress bytes, and memory footprint per user flow."
+          : "Tracks JavaScript heap growth, CPU work, and bundle payload across sustained user journeys.",
+      });
+    }
+  } else {
+    tracks.push({
+      id: "T1",
+      title: "Steady-State Throughput & Tail Latency",
+      summary: "Measures typical (median) and worst-case (p95/p99) processing speed across deterministic test inputs.",
+    });
+    tracks.push({
+      id: "T2",
+      title: "Cold & Warm Startup Speed",
+      summary: "Times clean startup and first-request readiness separately from warm-cache runs.",
+    });
+    tracks.push({
+      id: "T3",
+      title: "Exact Output & Schema Parity",
+      summary: "Verifies byte-exact or tolerance-checked results so speedups can never skip real computation.",
+    });
+    if (goals.efficiency || goals.cost) {
+      tracks.push({
+        id: "T4",
+        title: goals.cost ? "Resource, Memory & Metered Cost Efficiency" : "Sustained Soak & Memory Stability",
+        summary: goals.cost
+          ? "Tracks memory/CPU footprint alongside metered external API calls, queries, and transfer volume."
+          : "Monitors peak memory, leak slope, and throughput retention under sustained load.",
+      });
+    }
+  }
+
+  const goalPhraseParts = [];
+  if (goals.performance) goalPhraseParts.push("speed");
+  if (goals.efficiency) goalPhraseParts.push("resource efficiency");
+  if (goals.cost) goalPhraseParts.push("cloud/API cost savings");
+  const goalPhrase =
+    goalPhraseParts.length === 0
+      ? "real-world speed"
+      : goalPhraseParts.length === 1
+        ? goalPhraseParts[0]
+        : goalPhraseParts.length === 2
+          ? `${goalPhraseParts[0]} and ${goalPhraseParts[1]}`
+          : `${goalPhraseParts.slice(0, -1).join(", ")}, and ${goalPhraseParts[goalPhraseParts.length - 1]}`;
+
+  const platformObserveDesc =
+    platform === "macos" || platform === "windows" || platform === "ios"
+      ? "Measures the real shipping app from the outside with deterministic synthetic inputs, warmups, and 4+ timed passes."
+      : platform === "web"
+        ? "Drives your real web app and APIs from the outside with deterministic test data, warmups, and 4+ timed passes."
+        : "Runs your real compiled binary, CLI, or service from the outside on deterministic inputs with warmups and 4+ timed passes.";
+
+  const absorbsLabels = detected.map((d) => d.plainTitle || d.label).slice(0, 6);
+  const whatItTests =
+    detected.length > 0
+      ? `Combines the key metrics from ${detected.length === 1 ? `your "${absorbsLabels[0]}" benchmark` : `your ${detected.length} detected benchmarks`} plus your ${goalPhrase} goals into one clean, unified suite for ${projectName}.`
+      : `Measures ${goalPhrase} across ${projectName}'s core user workflows in one cohesive, repeatable benchmark suite.`;
+
+  const bullets = [
+    `What it tests: ${whatItTests}`,
+    `How it tests: ${platformObserveDesc}`,
+    "Prevents shortcuts: Verifies exact output quality and functionality on every run so speedups cannot cut corners.",
+    "Shareable by design: Zero large binaries or private data, built-in confidence-interval stats, and ready to publish to GitHub when you finish.",
+  ];
+
+  const stackHint = frameworks.length > 0 ? ` (${frameworks.slice(0, 2).join(" / ")})` : "";
+  return {
+    id: `unified-${projectSlug}`,
+    name: `${projectName} Unified Benchmark Suite`,
+    packageSlug,
+    tagline: `One cohesive, anti-cheat benchmark package${stackHint} combining ${combinedMetrics.slice(0, 3).join(", ")} — instead of juggling separate noisy scripts.`,
+    whatItTests,
+    howItTests: platformObserveDesc,
+    bullets,
+    combinedMetrics: combinedMetrics.slice(0, 6),
+    tracks: tracks.slice(0, 5),
+    absorbsDetectedCount: detected.length,
+    absorbsDetectedLabels: absorbsLabels,
+    bestPractices: [
+      "Black-box measurement",
+      "Host calibration",
+      "4+ warm & cold trials",
+      "Lossless quality guard",
+      "95% confidence stats",
+      "GitHub-ready package",
+    ],
+    publishableReady: true,
+  };
 }
 
 /**
@@ -4344,23 +4991,56 @@ export class BuilderSuiteManager {
     if (!effScope) return defaultCustomBenchmark();
     const scopedFile = path.join(this.projectDirForScope(effScope), "custom-benchmark.json");
     const saved = normalizeCustomBenchmark(readJson(scopedFile, null));
+    const projState = this.readProjectState(effScope);
+    const criteria = this.optReadCriteria(effScope);
+
+    // Upgrade older saved plans lacking plain-English bullets or a unified package concept when not locked
+    const folder = projState.localPath && isDir(projState.localPath)
+      ? projState.localPath
+      : isDir(effScope)
+        ? effScope
+        : "";
     if (!saved.checkedAt && !saved.confirmed) {
-      const projState = this.readProjectState(effScope);
-      const folder = projState.localPath && isDir(projState.localPath)
-        ? projState.localPath
-        : isDir(effScope)
-          ? effScope
-          : "";
       if (folder && projState.sourceType !== "demo") {
-        const detected = detectProjectBenchmarks(folder);
+        const scan = detectProjectBenchmarks(folder);
+        const recPkg = synthesizeRecommendedBenchmarkConcept(projState, criteria, scan.items);
         return {
           ...saved,
           checkedAt: utcNow(),
-          detectedBenchmarks: detected,
-          mode: detected.length > 0 ? "existing" : "build-custom",
-          selectedExisting: detected.map((d) => d.command).filter(Boolean),
+          detectedBenchmarks: scan.items,
+          filteredOutCount: scan.filteredOutCount,
+          selectionGuidance: scan.selectionGuidance,
+          recommendedPackage: recPkg,
+          useRecommendedPackage: true,
+          includeCustom: false,
+          publishToGithubAtEnd: true,
+          githubPublishRepoName: saved.githubPublishRepoName || recPkg.packageSlug,
+          mode: "build-custom",
+          selectedExisting: [],
         };
       }
+    }
+    if (!saved.confirmed && saved.status !== "locked") {
+      const recPkg = synthesizeRecommendedBenchmarkConcept(projState, criteria, saved.detectedBenchmarks);
+      const enrichedDetected = (saved.detectedBenchmarks || []).map((d) =>
+        Array.isArray(d.bullets) && d.bullets.length > 0
+          ? d
+          : { ...d, ...explainDetectedBenchmarkPlainEnglish(d) }
+      );
+      return {
+        ...saved,
+        detectedBenchmarks: enrichedDetected,
+        recommendedPackage: recPkg,
+        githubPublishRepoName: saved.githubPublishRepoName || recPkg.packageSlug,
+      };
+    }
+    if (!saved.recommendedPackage) {
+      const recPkg = synthesizeRecommendedBenchmarkConcept(projState, criteria, saved.detectedBenchmarks);
+      return {
+        ...saved,
+        recommendedPackage: recPkg,
+        githubPublishRepoName: saved.githubPublishRepoName || recPkg.packageSlug,
+      };
     }
     return saved;
   }
@@ -4391,27 +5071,42 @@ export class BuilderSuiteManager {
       return prev.status === "locked" ? prev : normalizeCustomBenchmark(campBench);
     }
     const projState = this.readProjectState(effScope);
+    const criteria = this.optReadCriteria(effScope);
     const folder = projState.localPath && isDir(projState.localPath)
       ? projState.localPath
       : isDir(effScope)
         ? effScope
         : "";
-    const detected = folder ? detectProjectBenchmarks(folder) : [];
+    const scan = folder
+      ? detectProjectBenchmarks(folder)
+      : { items: [], filteredOutCount: 0, selectionGuidance: "" };
+    const recPkg = synthesizeRecommendedBenchmarkConcept(projState, criteria, scan.items);
     const now = utcNow();
-    const nextMode = prev.confirmed
-      ? prev.mode
-      : detected.length > 0
-        ? "existing"
-        : "build-custom";
-    const nextSelected =
-      prev.selectedExisting && prev.selectedExisting.length > 0
-        ? prev.selectedExisting
-        : detected.map((d) => d.command).filter(Boolean);
+    const validKeySet = new Set(scan.items.map((d) => d.command || d.path || d.id).filter(Boolean));
+    // Never blindly pre-check 20 detected scripts! Preserve user picks if already confirmed, otherwise default to Recommended Unified Package
+    const nextSelected = prev.confirmed
+      ? (prev.selectedExisting || []).filter((k) => validKeySet.has(k))
+      : [];
+    const nextUseRecommended = prev.confirmed ? prev.useRecommendedPackage : true;
+    const nextIncludeCustom = prev.confirmed ? prev.includeCustom : Boolean(prev.customWorkflow);
+    const nextMode = deriveBenchmarkModeFromMix({
+      useRecommendedPackage: nextUseRecommended,
+      includeCustom: nextIncludeCustom,
+      selectedExisting: nextSelected,
+      externalRepos: prev.externalRepos,
+      fallbackMode: "build-custom",
+    });
     return this.optSaveBenchmarkPlan(
       {
         ...prev,
         checkedAt: now,
-        detectedBenchmarks: detected,
+        detectedBenchmarks: scan.items,
+        filteredOutCount: scan.filteredOutCount,
+        selectionGuidance: scan.selectionGuidance,
+        recommendedPackage: recPkg,
+        useRecommendedPackage: nextUseRecommended,
+        includeCustom: nextIncludeCustom,
+        githubPublishRepoName: prev.githubPublishRepoName || recPkg.packageSlug,
         mode: nextMode,
         selectedExisting: nextSelected,
       },
@@ -4446,12 +5141,33 @@ export class BuilderSuiteManager {
     }
 
     const now = utcNow();
+    const explicitModeOnly =
+      input?.mode !== undefined &&
+      input?.useRecommendedPackage === undefined &&
+      input?.includeCustom === undefined;
+    const nextUseRecommended =
+      input?.useRecommendedPackage !== undefined
+        ? Boolean(input.useRecommendedPackage)
+        : explicitModeOnly && String(input.mode).toLowerCase() === "existing"
+          ? false
+          : prev.useRecommendedPackage;
+    const nextIncludeCustom =
+      input?.includeCustom !== undefined
+        ? Boolean(input.includeCustom)
+        : explicitModeOnly && String(input.mode).toLowerCase() === "existing"
+          ? false
+          : prev.includeCustom;
     const merged = normalizeCustomBenchmark({
       ...prev,
       ...input,
+      useRecommendedPackage: nextUseRecommended,
+      includeCustom: nextIncludeCustom,
       detectedBenchmarks: Array.isArray(input?.detectedBenchmarks)
         ? input.detectedBenchmarks
         : prev.detectedBenchmarks,
+      recommendedPackage:
+        input?.recommendedPackage !== undefined ? input.recommendedPackage : prev.recommendedPackage,
+      externalRepos: Array.isArray(input?.externalRepos) ? input.externalRepos : prev.externalRepos,
       selectedExisting: Array.isArray(input?.selectedExisting)
         ? input.selectedExisting
         : prev.selectedExisting,
@@ -4516,6 +5232,15 @@ export class BuilderSuiteManager {
       writeJsonAtomic(campBenchPath, {
         mode: merged.mode,
         detected_benchmarks: merged.detectedBenchmarks,
+        filtered_out_count: merged.filteredOutCount,
+        selection_guidance: merged.selectionGuidance,
+        recommended_package: merged.recommendedPackage,
+        use_recommended_package: merged.useRecommendedPackage,
+        include_custom: merged.includeCustom,
+        external_repos: merged.externalRepos,
+        publish_to_github_at_end: merged.publishToGithubAtEnd,
+        github_publish_repo_name: merged.githubPublishRepoName,
+        github_publish_visibility: merged.githubPublishVisibility,
         selected_existing: merged.selectedExisting,
         custom_name: merged.customName,
         custom_workflow: merged.customWorkflow,
@@ -7716,16 +8441,37 @@ export class BuilderSuiteManager {
           {
             id: "bench-timeline",
             label: "benchmarks/timeline-scrub.bench.mjs",
+            plainTitle: "Timeline Scrub Speed Benchmark",
+            whatItTests: "Measures how smoothly the app scrubs a 4K timeline without frame stutters.",
+            howItTests: "Replays a fixed 120-frame scrub sequence repeatedly and records worst-case frame time.",
+            bullets: [
+              "What it tests: Measures how smoothly the app scrubs a 4K timeline without frame stutters.",
+              "How it tests: Replays a fixed 120-frame scrub sequence repeatedly and records worst-case frame time.",
+              "Tracks: Frame Smoothness, Interactive Responsiveness.",
+              "Noise control: Runs warmup passes before timing so background spikes do not skew results.",
+            ],
+            metricHints: ["Frame Smoothness", "Interactive Responsiveness"],
+            category: "Playback & Rendering",
+            priority: "primary",
+            recommended: true,
             kind: "file",
             path: "benchmarks/timeline-scrub.bench.mjs",
             command: "node benchmarks/timeline-scrub.bench.mjs --frames 120",
             framework: "Node.js",
           },
         ],
+        filteredOutCount: 4,
+        selectionGuidance: "Found 1 runnable benchmark in your repo (automatically filtered out 4 helper, doc, and report files).",
+        useRecommendedPackage: true,
+        includeCustom: true,
+        externalRepos: [],
+        publishToGithubAtEnd: true,
+        githubPublishRepoName: "kestrel-studio-benchmark",
+        githubPublishVisibility: "public",
         mode: "both",
         selectedExisting: ["node benchmarks/timeline-scrub.bench.mjs --frames 120"],
-        customName: "4K Timeline Scrub & Cloud Export Harness",
-        customWorkflow: "Scrub 120-frame 4K timeline and measure p95 frame time + cloud API call cost",
+        customName: "Kestrel Studio Unified Playback & Cloud Export Suite",
+        customWorkflow: "Scrub 120-frame 4K timeline smoothly and trim cloud export & CDN wait time without losing visual quality",
         customMetric: "p95 frame time",
         customUnit: "ms/frame",
         customDirection: "minimize",

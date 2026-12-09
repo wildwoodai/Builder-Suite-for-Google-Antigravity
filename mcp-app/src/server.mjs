@@ -2110,14 +2110,16 @@ async function main() {
           })
         );
         const count = (bench.detectedBenchmarks || []).length;
+        const filtered = Number(bench.filteredOutCount || 0);
+        const recName = bench.recommendedPackage?.name || "Recommended Unified Benchmark Suite";
         return {
           content: [
             {
               type: "text",
               text:
                 count > 0
-                  ? `Detected ${count} existing benchmark(s) in the project.`
-                  : "No existing benchmark suite detected — recommended to build a custom hash-locked benchmark harness.",
+                  ? `Found ${count} runnable benchmark(s)${filtered > 0 ? ` (filtered out ${filtered} helper/doc/report files)` : ""} and drafted "${recName}" as a cohesive unified package.`
+                  : `No runnable benchmarks detected in this repo — drafted "${recName}" so you can build and SHA-256 hash-lock a cohesive benchmark package (or paste an external GitHub benchmark URL).`,
             },
           ],
           structuredContent: payload,
@@ -2131,12 +2133,29 @@ async function main() {
   server.registerTool(
     "opt_save_benchmark_plan",
     {
-      title: "Optimizer: Save Benchmark Choice & Custom Benchmark Spec",
+      title: "Optimizer: Save Benchmark Choice & Mix-and-Match Harness Plan",
       description:
-        "Persists whether Optimizer uses existing benchmarks, builds a custom hash-locked benchmark harness, or both — plus custom workflow, metric, unit, direction, workload, save location, calibration stats, and lifecycle status.",
+        "Persists the user's mix-and-match benchmark harness plan: Recommended Unified Benchmark Package, selected auto-detected repo benchmarks, pasted external GitHub benchmark repo URLs, plain-English custom benchmark description, optional GitHub publish preference, calibration stats, and lifecycle status.",
       inputSchema: {
         projectPath: z.string().optional(),
         mode: z.enum(["existing", "build-custom", "both"]).optional(),
+        useRecommendedPackage: z.boolean().optional(),
+        includeCustom: z.boolean().optional(),
+        externalRepos: z
+          .array(
+            z.object({
+              id: z.string().optional(),
+              url: z.string(),
+              slug: z.string().optional(),
+              branch: z.string().optional(),
+              notes: z.string().optional(),
+              enabled: z.boolean().optional(),
+            })
+          )
+          .optional(),
+        publishToGithubAtEnd: z.boolean().optional(),
+        githubPublishRepoName: z.string().optional(),
+        githubPublishVisibility: z.enum(["public", "private"]).optional(),
         selectedExisting: z.array(z.string()).optional(),
         customName: z.string().optional(),
         customWorkflow: z.string().optional(),

@@ -6,7 +6,9 @@ import type {
   CustomBenchmarkState,
   CustomBenchmarkStatus,
   DetectedBenchmarkItem,
+  ExternalBenchmarkRepo,
   OptView,
+  RecommendedBenchmarkConcept,
   SuitePayload,
   SupportedCloudProvider,
   TargetTradeoffOption,
@@ -84,6 +86,15 @@ export interface OptUiState {
   cloudCheckedAt: string | null;
   freshAssessmentPending: boolean;
   benchMode: BenchmarkSetupMode;
+  benchUseRecommended: boolean;
+  benchIncludeCustom: boolean;
+  benchExternalRepos: ExternalBenchmarkRepo[];
+  benchExtUrlDraft: string;
+  benchExtNotesDraft: string;
+  benchExtUrlError: string;
+  benchPublishToGithub: boolean;
+  benchGithubRepoName: string;
+  benchGithubVisibility: "public" | "private";
   benchSelectedExisting: string[];
   benchCustomName: string;
   benchCustomWorkflow: string;
@@ -137,6 +148,15 @@ export function defaultOptUiState(): OptUiState {
     cloudCheckedAt: null,
     freshAssessmentPending: false,
     benchMode: "build-custom",
+    benchUseRecommended: true,
+    benchIncludeCustom: false,
+    benchExternalRepos: [],
+    benchExtUrlDraft: "",
+    benchExtNotesDraft: "",
+    benchExtUrlError: "",
+    benchPublishToGithub: true,
+    benchGithubRepoName: "",
+    benchGithubVisibility: "public",
     benchSelectedExisting: [],
     benchCustomName: "",
     benchCustomWorkflow: "",
@@ -150,6 +170,116 @@ export function defaultOptUiState(): OptUiState {
     benchDirty: false,
     benchHydratedScope: "",
     benchEditMode: false,
+  };
+}
+
+export function parseExternalRepoUrlDraft(rawUrl: string, notes = ""): ExternalBenchmarkRepo | null {
+  const trimmed = String(rawUrl || "").trim();
+  if (!trimmed) return null;
+  let candidate = trimmed;
+  if (/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(candidate)) {
+    candidate = `https://github.com/${candidate}`;
+  }
+  if (!/^https?:\/\//i.test(candidate) || /[\s"'`$&;|<>\\]/.test(candidate)) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(candidate);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return null;
+  parsed.username = "";
+  parsed.password = "";
+  parsed.search = "";
+  parsed.hash = "";
+  const cleanPath = parsed.pathname.replace(/\/+$/, "").replace(/\.git$/i, "");
+  const parts = cleanPath.split("/").filter(Boolean);
+  if (parts.length < 2) return null;
+  const url = `${parsed.protocol}//${parsed.host}${cleanPath}`;
+  const slug =
+    parsed.host.toLowerCase() === "github.com"
+      ? `${parts[0]}/${parts[1]}`
+      : `${parsed.host}/${parts.slice(0, 2).join("/")}`;
+  const id = `ext-${slug.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "")}`.slice(0, 80);
+  return {
+    id,
+    url,
+    slug,
+    notes: String(notes || "").trim().slice(0, 240),
+    enabled: true,
+  };
+}
+
+export interface BenchmarkMixSummary {
+  useRecommended: boolean;
+  includeCustom: boolean;
+  selectedExisting: string[];
+  enabledExternalRepos: ExternalBenchmarkRepo[];
+  pendingDraftRepo: ExternalBenchmarkRepo | null;
+  totalExternalCount: number;
+  buildsHarness: boolean;
+  effectiveMode: BenchmarkSetupMode;
+  activeCount: number;
+  isValid: boolean;
+  summaryPills: string[];
+}
+
+export function computeBenchmarkMixSummary(
+  ui: OptUiState,
+  cb?: CustomBenchmarkState | null
+): BenchmarkMixSummary {
+  const detected: DetectedBenchmarkItem[] = Array.isArray(cb?.detectedBenchmarks) ? cb!.detectedBenchmarks : [];
+  const validExistingKeys = new Set(detected.map((d) => d.command || d.path || d.id).filter(Boolean));
+  const selectedExisting = (ui.benchSelectedExisting || []).filter((k) => validExistingKeys.has(k));
+  const enabledExternalRepos = (ui.benchExternalRepos || []).filter((r) => r && r.enabled !== false);
+  const pendingDraftRepo = ui.benchExtUrlDraft.trim()
+    ? parseExternalRepoUrlDraft(ui.benchExtUrlDraft, ui.benchExtNotesDraft)
+    : null;
+  const draftAlreadyAdded =
+    pendingDraftRepo != null &&
+    enabledExternalRepos.some((r) => r.url.toLowerCase() === pendingDraftRepo.url.toLowerCase());
+  const totalExternalCount = enabledExternalRepos.length + (pendingDraftRepo && !draftAlreadyAdded ? 1 : 0);
+
+  const useRecommended = Boolean(ui.benchUseRecommended);
+  const includeCustom = Boolean(ui.benchIncludeCustom || ui.benchCustomWorkflow.trim().length > 0);
+  const buildsHarness = useRecommended || includeCustom;
+  const usesExistingOrExternal = selectedExisting.length > 0 || totalExternalCount > 0;
+
+  const effectiveMode: BenchmarkSetupMode =
+    buildsHarness && usesExistingOrExternal
+      ? "both"
+      : buildsHarness
+        ? "build-custom"
+        : "existing";
+
+  const summaryPills: string[] = [];
+  if (useRecommended) summaryPills.push("★ Unified Benchmark Package");
+  if (totalExternalCount > 0) {
+    summaryPills.push(`🔗 ${totalExternalCount} GitHub Repo${totalExternalCount === 1 ? "" : "s"}`);
+  }
+  if (includeCustom) summaryPills.push("✎ Custom Plain-English Benchmark");
+  if (selectedExisting.length > 0) {
+    summaryPills.push(`✓ ${selectedExisting.length} Existing Repo Benchmark${selectedExisting.length === 1 ? "" : "s"}`);
+  }
+
+  const activeCount =
+    (useRecommended ? 1 : 0) +
+    (includeCustom ? 1 : 0) +
+    selectedExisting.length +
+    totalExternalCount;
+
+  return {
+    useRecommended,
+    includeCustom,
+    selectedExisting,
+    enabledExternalRepos,
+    pendingDraftRepo: draftAlreadyAdded ? null : pendingDraftRepo,
+    totalExternalCount,
+    buildsHarness,
+    effectiveMode,
+    activeCount,
+    isValid: activeCount > 0,
+    summaryPills,
   };
 }
 
@@ -1015,13 +1145,51 @@ function fmtBenchNum(val: number | null | undefined, digits = 2): string {
 }
 
 function fmtBenchModeLabel(mode: BenchmarkSetupMode): string {
-  if (mode === "existing") return "Existing Benchmark(s)";
-  if (mode === "both") return "Existing + Custom Benchmark";
-  return "Custom Benchmark Harness";
+  if (mode === "existing") return "Existing / External Benchmark(s)";
+  if (mode === "both") return "Combined Benchmark Stack";
+  return "Unified / Custom Benchmark Package";
 }
 
 function fmtBenchSaveLabel(loc: BenchmarkSaveLocation): string {
   return loc === "campaign-only" ? "Campaign-Only (Temporary)" : "Keep in Repo (benchmarks/)";
+}
+
+function renderBenchPlainBullets(bullets: string[] | undefined): string {
+  const list = Array.isArray(bullets) ? bullets.filter(Boolean).slice(0, 4) : [];
+  if (list.length === 0) return "";
+  return `
+    <ul class="mf-bench-plain-bullets">
+      ${list
+        .map((line) => {
+          const idx = line.indexOf(":");
+          if (idx > 0 && idx <= 28) {
+            const lead = line.slice(0, idx + 1);
+            const rest = line.slice(idx + 1).trim();
+            return `<li><strong>${esc(lead)}</strong> ${esc(rest)}</li>`;
+          }
+          return `<li>${esc(line)}</li>`;
+        })
+        .join("")}
+    </ul>
+  `;
+}
+
+function renderExternalRepoChips(repos: ExternalBenchmarkRepo[] | undefined): string {
+  const active = Array.isArray(repos) ? repos.filter((r) => r && r.enabled !== false) : [];
+  if (active.length === 0) return "";
+  return `
+    <div class="mf-bench-kv-block">
+      <span class="mf-kpi-label">External GitHub Benchmark Repo${active.length === 1 ? "" : "s"} (${active.length})</span>
+      <div class="mf-chip-list">
+        ${active
+          .map(
+            (r) =>
+              `<span class="mf-chip mf-mono mf-bench-file-chip" title="${esc(r.url)}">🔗 ${esc(r.slug || r.url)}${r.notes ? ` · ${esc(r.notes)}` : ""}</span>`
+          )
+          .join("")}
+      </div>
+    </div>
+  `;
 }
 
 function renderBenchmarkSetupScreen(
@@ -1052,13 +1220,18 @@ function renderBenchmarkSetupScreen(
       busyText: "Refreshing…",
       sentText: "Checked ✓",
     });
-    const activeName = cb?.customName || ui.benchCustomName || "Custom Benchmark Harness";
+    const activeName =
+      cb?.customName ||
+      ui.benchCustomName ||
+      (cb?.useRecommendedPackage ? cb?.recommendedPackage?.name : "") ||
+      "Unified Benchmark Package";
     const activeWorkflow = cb?.customWorkflow || ui.benchCustomWorkflow || "";
     const activeMetric = cb?.customMetric || ui.benchCustomMetric || "";
     const activeUnit = cb?.customUnit || ui.benchCustomUnit || "";
     const activeDir = cb?.customDirection || ui.benchCustomDirection || "minimize";
     const activeSave = cb?.saveLocation || ui.benchSaveLocation || "repo-benchmarks";
     const activeMode = cb?.mode || ui.benchMode || "build-custom";
+    const activeExtRepos = (cb?.externalRepos || ui.benchExternalRepos || []).filter((r) => r && r.enabled !== false);
 
     return `
       <div class="mf-card mf-opt-wizard-card" id="opt-benchmark-setup-screen" data-bench-state="designing">
@@ -1068,37 +1241,45 @@ function renderBenchmarkSetupScreen(
               <span class="mf-status-pill mf-pill-royal">${esc(stepBadge)}</span>
               <span class="mf-status-pill mf-pill-royal"><span class="mf-pulse-dot" aria-hidden="true" role="presentation"></span> Designing &amp; Calibrating…</span>
               <span class="mf-status-pill">${esc(fmtBenchSaveLabel(activeSave))}</span>
+              ${cb?.publishToGithubAtEnd ? `<span class="mf-status-pill mf-pill-success">GitHub-Ready Package</span>` : ""}
             </div>
-            <h2 class="mf-hero-headline">Building &amp; Calibrating Your Custom Benchmark Harness</h2>
+            <h2 class="mf-hero-headline">Building &amp; Calibrating Your Benchmark Package</h2>
             <p class="mf-section-sub">
-              Gemini is authoring a deterministic benchmark harness and running ≥4× untouched calibration passes to verify repeatability (CV% stability) — zero edits to your app source code yet.
+              The Benchmark Architect is building a cohesive, anti-cheat benchmark package and running ≥4× untouched calibration passes to verify repeatability — zero edits to your app source code yet.
             </p>
           </div>
         </div>
 
         ${renderLiveProgressBar({
-          label: "Designing & calibrating your custom benchmark harness (≥4× untouched runs)…",
+          label: "Designing & calibrating your benchmark package (≥4× untouched runs)…",
           detail:
-            "Writing deterministic harness, verifying ≥4× CV% stability on your untouched app, and preparing SHA-256 hash lock — this screen updates automatically when ready for review.",
+            "Authoring modular harness with host calibration, deterministic inputs, lossless quality checks, and ≥4× CV% stability — this screen updates automatically when ready for review.",
           indeterminate: true,
           elapsed: fmtElapsed(cb?.updatedAt || cb?.confirmedAt || payload.activity?.startedAt),
         })}
 
         <div class="mf-bench-summary-grid">
           <div class="mf-card-subtle">
-            <div class="mf-kpi-label">Benchmark Request</div>
+            <div class="mf-kpi-label">Benchmark Stack</div>
             <strong class="mf-bench-summary-title">${esc(activeName)}</strong>
             <div class="mf-bench-summary-meta">
               <span>Mode: <strong>${esc(fmtBenchModeLabel(activeMode))}</strong></span>
               ${
                 activeMetric
                   ? `<span>Metric: <strong>${esc(activeMetric)}${activeUnit ? ` (${esc(activeUnit)})` : ""}</strong> · ${activeDir === "maximize" ? "Higher is better" : "Lower is better"}</span>`
-                  : `<span>Metric: <strong>Auto-selected from Goals &amp; codebase</strong></span>`
+                  : `<span>Metric: <strong>Auto-selected from your Goals &amp; codebase</strong></span>`
               }
               ${
                 activeWorkflow
-                  ? `<span>Target Workflow: ${esc(activeWorkflow)}</span>`
-                  : `<span>Target Workflow: Auto-designed from your Optimization Goals &amp; codebase scan</span>`
+                  ? `<span>Your Description: ${esc(activeWorkflow)}</span>`
+                  : cb?.recommendedPackage?.tagline
+                    ? `<span>Package Focus: ${esc(cb.recommendedPackage.tagline)}</span>`
+                    : `<span>Package Focus: Unified multi-track benchmark from your Goals &amp; codebase scan</span>`
+              }
+              ${
+                activeExtRepos.length > 0
+                  ? `<span>External GitHub Repos: <strong>${esc(activeExtRepos.map((r) => r.slug || r.url).join(", "))}</strong></span>`
+                  : ""
               }
               ${
                 cb?.userNotes
@@ -1109,11 +1290,11 @@ function renderBenchmarkSetupScreen(
           </div>
 
           <div class="mf-card-subtle">
-            <div class="mf-kpi-label">What Gemini Is Doing Right Now</div>
+            <div class="mf-kpi-label">What the Benchmark Architect Is Doing Right Now</div>
             <ul class="mf-bench-checklist">
-              <li>Writing a self-contained, deterministic harness tailored to your confirmed goals</li>
-              <li>Running ≥4× untouched calibration passes and checking CV% variance</li>
-              <li>Holding all app source files untouched until you review &amp; SHA-256 hash-lock</li>
+              <li>Building one cohesive, black-box harness with deterministic test workloads and lossless quality guards</li>
+              <li>Running ≥4× untouched calibration passes and checking repeatability (CV% ≤ 15%)</li>
+              <li>Structuring clean README, methodology &amp; hygiene checks so it is ready to share on GitHub later</li>
             </ul>
           </div>
         </div>
@@ -1213,6 +1394,7 @@ function renderBenchmarkSetupScreen(
               `
               : ""
           }
+          ${renderExternalRepoChips(cb.externalRepos)}
         </div>
 
         <div class="mf-bench-cal-card ${cal ? (cal.stable ? "mf-bench-cal-card--stable" : "mf-bench-cal-card--warn") : ""}" id="opt-bench-calibration-card">
@@ -1375,6 +1557,19 @@ function renderBenchmarkSetupScreen(
               `
               : ""
           }
+          ${renderExternalRepoChips(cb.externalRepos)}
+          ${
+            cb.publishToGithubAtEnd && !isExistingOnly
+              ? `
+                <div class="mf-bench-kv-block">
+                  <span class="mf-kpi-label">Post-Optimization Publishing</span>
+                  <div class="mf-bench-workload-text">
+                    Ready to offer standalone GitHub publishing as <code class="mf-mono">${esc(cb.githubPublishRepoName || cb.recommendedPackage?.packageSlug || "app-benchmark")}</code> once verified wins complete in the <strong>Wins</strong> tab.
+                  </div>
+                </div>
+              `
+              : ""
+          }
           ${
             cal
               ? `
@@ -1422,64 +1617,370 @@ function renderBenchmarkSetupScreen(
     `;
   }
 
-  // ── STATE A: SETUP / CHOICE & CUSTOM BENCHMARK DESIGNER ───────────────────
+  // ── STATE A: MIX-AND-MATCH BENCHMARK HARNESS BUILDER ──────────────────────
   const detected: DetectedBenchmarkItem[] = Array.isArray(cb?.detectedBenchmarks) ? cb.detectedBenchmarks : [];
   const hasDetected = detected.length > 0;
-  const effectiveMode: BenchmarkSetupMode =
-    !hasDetected && (ui.benchMode === "existing" || ui.benchMode === "both") ? "build-custom" : ui.benchMode;
-  const isBuildingCustom = effectiveMode === "build-custom" || effectiveMode === "both";
-  const selectedSet = new Set(ui.benchSelectedExisting);
-  const selectedDetectedCount = detected.filter((d) => selectedSet.has(d.command || d.path || d.id)).length;
-  const missingExistingSelection = (effectiveMode === "existing" || effectiveMode === "both") && selectedDetectedCount === 0;
+  const recPkg: RecommendedBenchmarkConcept | null = cb?.recommendedPackage || null;
+  const mix = computeBenchmarkMixSummary(ui, cb);
+  const selectedSet = new Set(mix.selectedExisting);
+  const extRepos = Array.isArray(ui.benchExternalRepos) ? ui.benchExternalRepos : [];
+  const customActive = mix.includeCustom;
+  const isBuildingHarness = mix.buildsHarness;
+  const primaryBtnLabel = isBuildingHarness
+    ? "Save Plan &amp; Build Benchmark Package →"
+    : "Confirm Benchmark Stack &amp; Continue →";
 
   const detectBtn = guardedBtn("opt-detect-benchmarks", guard, "↻ Re-Scan Repo", {
     busyText: "Scanning…",
     sentText: "Scanned ✓",
   });
-  const saveBtn = guardedBtn(
-    "opt-bench-save",
-    guard,
-    isBuildingCustom ? "Save &amp; Build Custom Benchmark →" : "Confirm Benchmarks &amp; Continue →",
-    {
-      busyText: isBuildingCustom ? "Starting Builder…" : fbRefineNext ? "Saving…" : "Starting Discovery…",
-      sentText: isBuildingCustom ? "Sent to Gemini" : fbRefineNext ? "Saved" : "Discovery Sent",
-      sendsPrompt: isBuildingCustom || !fbRefineNext,
-    }
-  );
+  const saveBtn = guardedBtn("opt-bench-save", guard, primaryBtnLabel, {
+    busyText: isBuildingHarness ? "Starting Architect…" : fbRefineNext ? "Saving…" : "Starting Discovery…",
+    sentText: isBuildingHarness ? "Sent to Gemini" : fbRefineNext ? "Saved" : "Discovery Sent",
+    sendsPrompt: isBuildingHarness || !fbRefineNext,
+  });
+
+  const recommendedCardHtml = recPkg
+    ? `
+      <div class="mf-bench-source-card mf-bench-source-card--featured ${ui.benchUseRecommended ? "mf-bench-source-card--selected" : ""}" id="opt-bench-recommended-card">
+        <div class="mf-bench-source-head">
+          <label class="mf-bench-source-check">
+            <input
+              type="checkbox"
+              class="mf-checkbox"
+              id="chk-opt-bench-recommended"
+              data-opt-bench-toggle="recommended"
+              ${ui.benchUseRecommended ? "checked" : ""}
+            />
+            <div class="mf-bench-source-title-wrap">
+              <div class="mf-bench-detected-top">
+                <strong class="mf-bench-source-title">${esc(recPkg.name)}</strong>
+                <span class="mf-status-pill mf-pill-royal">★ Recommended</span>
+                ${
+                  ui.benchUseRecommended
+                    ? `<span class="mf-status-pill mf-pill-success">Included ✓</span>`
+                    : `<span class="mf-status-pill">Optional</span>`
+                }
+                <span class="mf-chip">Cohesive Unified Package</span>
+              </div>
+              <p class="mf-bench-source-sub">${esc(recPkg.tagline)}</p>
+            </div>
+          </label>
+        </div>
+
+        ${renderBenchPlainBullets(recPkg.bullets)}
+
+        ${
+          recPkg.tracks && recPkg.tracks.length > 0
+            ? `
+              <div class="mf-bench-tracks-wrap">
+                <div class="mf-kpi-label">Combined Tracks in One Package</div>
+                <div class="mf-bench-tracks-grid">
+                  ${recPkg.tracks
+                    .map(
+                      (tr) => `
+                        <div class="mf-bench-track-item">
+                          <div class="mf-bench-track-head">
+                            <span class="mf-status-pill mf-pill-royal">${esc(tr.id)}</span>
+                            <strong>${esc(tr.title)}</strong>
+                          </div>
+                          <span class="mf-bench-track-desc">${esc(tr.summary)}</span>
+                        </div>
+                      `
+                    )
+                    .join("")}
+                </div>
+              </div>
+            `
+            : ""
+        }
+
+        ${
+          recPkg.bestPractices && recPkg.bestPractices.length > 0
+            ? `
+              <div class="mf-chip-list">
+                ${recPkg.bestPractices.map((bp) => `<span class="mf-chip">✓ ${esc(bp)}</span>`).join("")}
+              </div>
+            `
+            : ""
+        }
+
+        ${
+          ui.benchUseRecommended
+            ? `
+              <label class="mf-bench-publish-opt" id="opt-bench-publish-toggle-row">
+                <input
+                  type="checkbox"
+                  class="mf-checkbox"
+                  id="chk-opt-bench-publish-gh"
+                  ${ui.benchPublishToGithub ? "checked" : ""}
+                />
+                <div style="min-width:0;flex:1;">
+                  <strong style="font-size:12.5px;color:var(--mf-ink-strong);">Offer to publish this benchmark package to GitHub when optimization finishes</strong>
+                  <div style="font-size:11.5px;color:var(--mf-ink-secondary);margin-top:2px;">
+                    Packaged cleanly with README, methodology, reproducible synthetic tests, and automated privacy checks — nothing is ever published without your final review.
+                  </div>
+                </div>
+              </label>
+            `
+            : ""
+        }
+      </div>
+    `
+    : "";
+
+  const externalRepoCardHtml = `
+    <div class="mf-bench-source-card ${mix.totalExternalCount > 0 ? "mf-bench-source-card--selected" : ""}" id="opt-bench-external-card">
+      <div class="mf-bench-source-head" style="justify-content:space-between;align-items:flex-start;">
+        <div style="min-width:0;flex:1;">
+          <div class="mf-bench-detected-top">
+            <strong class="mf-bench-source-title">Use an Existing GitHub Benchmark Repo</strong>
+            <span class="mf-status-pill">Mix &amp; Match</span>
+            ${
+              mix.totalExternalCount > 0
+                ? `<span class="mf-status-pill mf-pill-success">${mix.totalExternalCount} Attached ✓</span>`
+                : `<span class="mf-chip">Optional</span>`
+            }
+          </div>
+          <p class="mf-bench-source-sub">
+            Have a benchmark repository on GitHub? Paste its link below to run it on its own or alongside our unified package. Builder Suite clones it read-only in a scratch folder without modifying your codebase.
+          </p>
+        </div>
+      </div>
+
+      <div class="mf-bench-ext-input-grid">
+        <input
+          type="url"
+          class="mf-input mf-input-compact"
+          id="input-opt-bench-ext-url"
+          placeholder="Paste GitHub repo URL (e.g., https://github.com/owner/benchmark-repo)"
+          value="${esc(ui.benchExtUrlDraft)}"
+        />
+        <input
+          type="text"
+          class="mf-input mf-input-compact"
+          id="input-opt-bench-ext-notes"
+          placeholder="Optional note (e.g., run --preset standard)"
+          value="${esc(ui.benchExtNotesDraft)}"
+        />
+        <button type="button" class="mf-btn mf-btn-frosted" id="btn-opt-bench-add-ext">+ Add Repo</button>
+      </div>
+
+      ${
+        ui.benchExtUrlError
+          ? `<div class="mf-bench-inline-err" role="alert">${esc(ui.benchExtUrlError)}</div>`
+          : ""
+      }
+
+      ${
+        extRepos.length > 0
+          ? `
+            <div class="mf-bench-ext-list">
+              ${extRepos
+                .map(
+                  (repo) => `
+                    <div class="mf-bench-ext-row ${repo.enabled !== false ? "mf-bench-ext-row--selected" : ""}">
+                      <label class="mf-bench-ext-row-main">
+                        <input
+                          type="checkbox"
+                          class="mf-checkbox"
+                          data-opt-bench-ext-toggle="${esc(repo.id)}"
+                          ${repo.enabled !== false ? "checked" : ""}
+                        />
+                        <div style="min-width:0;flex:1;">
+                          <div class="mf-bench-detected-top">
+                            <strong class="mf-bench-detected-label">🔗 ${esc(repo.slug || repo.url)}</strong>
+                            ${repo.enabled !== false ? `<span class="mf-status-pill mf-pill-success">Active</span>` : `<span class="mf-status-pill">Paused</span>`}
+                          </div>
+                          <div class="mf-bench-detected-meta">
+                            <span class="mf-mono">${esc(repo.url)}</span>
+                            ${repo.notes ? `<span>Note: ${esc(repo.notes)}</span>` : ""}
+                          </div>
+                        </div>
+                      </label>
+                      <button
+                        type="button"
+                        class="mf-btn mf-btn-frosted mf-btn-xs"
+                        data-opt-bench-ext-remove="${esc(repo.id)}"
+                        aria-label="Remove ${esc(repo.slug || repo.url)}"
+                      >Remove</button>
+                    </div>
+                  `
+                )
+                .join("")}
+            </div>
+          `
+          : ""
+      }
+    </div>
+  `;
+
+  const customCardHtml = `
+    <div class="mf-bench-source-card ${customActive ? "mf-bench-source-card--selected" : ""}" id="opt-bench-custom-card">
+      <div class="mf-bench-source-head">
+        <label class="mf-bench-source-check">
+          <input
+            type="checkbox"
+            class="mf-checkbox"
+            id="chk-opt-bench-custom"
+            data-opt-bench-toggle="custom"
+            ${customActive ? "checked" : ""}
+          />
+          <div class="mf-bench-source-title-wrap">
+            <div class="mf-bench-detected-top">
+              <strong class="mf-bench-source-title">Describe a Custom Benchmark in Plain English</strong>
+              <span class="mf-status-pill mf-pill-royal">Non-Technical Friendly</span>
+              ${customActive ? `<span class="mf-status-pill mf-pill-success">Included ✓</span>` : `<span class="mf-chip">Optional</span>`}
+            </div>
+            <p class="mf-bench-source-sub">
+              Tell us in everyday words what feels slow, what you care about, or what "fast and smooth" looks like — Gemini will design, build, and calibrate the test for you (alone or combined with the unified package).
+            </p>
+          </div>
+        </label>
+      </div>
+
+      <div class="mf-bench-field">
+        <label class="mf-label" for="input-opt-bench-workflow">
+          What feels slow, or what should we test?
+          <span style="font-weight:400;color:var(--mf-ink-muted);">(No technical jargon needed — start typing to include this automatically)</span>
+        </label>
+        <textarea
+          class="mf-textarea mf-bench-workflow-input"
+          id="input-opt-bench-workflow"
+          rows="3"
+          placeholder="Example: Opening large projects feels sluggish and scrolling stutters on my laptop. Make opening and scrolling feel instant without hurting visual quality or increasing battery drain."
+        >${esc(ui.benchCustomWorkflow)}</textarea>
+      </div>
+
+      <details class="mf-bench-advanced-details" ${ui.benchCustomName || ui.benchCustomMetric || ui.benchCustomUnit || ui.benchCustomWorkload ? "open" : ""}>
+        <summary class="mf-bench-advanced-summary">
+          <span>Advanced Metric Options (Optional — leave blank to let Gemini choose)</span>
+        </summary>
+        <div class="mf-bench-advanced-body">
+          <div class="mf-bench-spec-grid">
+            <div class="mf-bench-field">
+              <label class="mf-label" for="input-opt-bench-name">Benchmark Name</label>
+              <input
+                type="text"
+                class="mf-input mf-input-compact"
+                id="input-opt-bench-name"
+                placeholder="e.g., Search API Latency"
+                value="${esc(ui.benchCustomName)}"
+              />
+            </div>
+            <div class="mf-bench-field">
+              <label class="mf-label" for="input-opt-bench-metric">Primary Metric</label>
+              <input
+                type="text"
+                class="mf-input mf-input-compact"
+                id="input-opt-bench-metric"
+                placeholder="e.g., p95 latency, FPS, memory"
+                value="${esc(ui.benchCustomMetric)}"
+              />
+            </div>
+            <div class="mf-bench-field">
+              <label class="mf-label" for="input-opt-bench-unit">Unit</label>
+              <input
+                type="text"
+                class="mf-input mf-input-compact"
+                id="input-opt-bench-unit"
+                placeholder="e.g., ms, fps, MB"
+                value="${esc(ui.benchCustomUnit)}"
+              />
+            </div>
+            <div class="mf-bench-field">
+              <label class="mf-label" for="select-opt-bench-direction">Direction</label>
+              <select class="mf-select mf-input-compact" id="select-opt-bench-direction">
+                <option value="minimize" ${ui.benchCustomDirection !== "maximize" ? "selected" : ""}>Lower is better</option>
+                <option value="maximize" ${ui.benchCustomDirection === "maximize" ? "selected" : ""}>Higher is better</option>
+              </select>
+            </div>
+          </div>
+          <div class="mf-bench-field">
+            <label class="mf-label" for="input-opt-bench-workload">Fixture / Workload Size</label>
+            <input
+              type="text"
+              class="mf-input mf-input-compact"
+              id="input-opt-bench-workload"
+              placeholder="e.g., 10,000 deterministic records, 1080p sample clip, or 100 replay queries"
+              value="${esc(ui.benchCustomWorkload)}"
+            />
+          </div>
+        </div>
+      </details>
+    </div>
+  `;
 
   const detectedSectionHtml = hasDetected
     ? `
-      <div class="mf-bench-detected-section">
+      <div class="mf-bench-detected-section" id="opt-bench-detected-section">
         <div class="mf-bench-detected-head">
-          <span class="mf-label" style="margin:0;">Auto-Detected Benchmarks (${detected.length})</span>
-          <span style="font-size:11.5px;color:var(--mf-ink-muted);">Check the benchmark commands you want Optimizer to run</span>
+          <div style="min-width:0;flex:1;">
+            <div class="mf-bench-detected-top">
+              <span class="mf-label" style="margin:0;">Auto-Detected Benchmarks in This Repo (${detected.length})</span>
+              ${
+                mix.selectedExisting.length > 0
+                  ? `<span class="mf-status-pill mf-pill-success">${mix.selectedExisting.length} Selected</span>`
+                  : `<span class="mf-status-pill">Unchecked by Default</span>`
+              }
+            </div>
+            <p class="mf-section-sub" style="margin:3px 0 0;font-size:12px;">
+              ${esc(
+                cb?.selectionGuidance ||
+                  "Check any existing repo benchmark you also want Optimizer to run — or leave them unchecked to use the single cohesive Unified Benchmark Package above."
+              )}
+            </p>
+          </div>
+          <div class="mf-action-grid">
+            <button type="button" class="mf-btn mf-btn-frosted mf-btn-xs" id="btn-opt-bench-select-top">Select Top ${Math.min(3, detected.length)}</button>
+            ${
+              mix.selectedExisting.length > 0
+                ? `<button type="button" class="mf-btn mf-btn-frosted mf-btn-xs" id="btn-opt-bench-clear-existing">Clear</button>`
+                : ""
+            }
+          </div>
         </div>
+
         <div class="mf-bench-detected-list">
           ${detected
             .map((item) => {
               const key = item.command || item.path || item.id;
               const checked = selectedSet.has(key);
-              const disabledExisting = effectiveMode === "build-custom";
+              const title = item.plainTitle || item.label || item.command || item.path;
+              const bullets =
+                Array.isArray(item.bullets) && item.bullets.length > 0
+                  ? item.bullets.slice(0, 4)
+                  : [
+                      `What it tests: ${item.whatItTests || "Measures speed and consistency for this part of your app."}`,
+                      `How it tests: ${item.howItTests || "Runs a repeatable test command on fixed inputs."}`,
+                    ];
               return `
-                <label class="mf-bench-detected-row ${checked && !disabledExisting ? "mf-bench-detected-row--selected" : ""} ${disabledExisting ? "mf-bench-detected-row--muted" : ""}">
-                  <input
-                    type="checkbox"
-                    class="mf-checkbox"
-                    data-opt-bench-existing="${esc(key)}"
-                    ${checked ? "checked" : ""}
-                  />
+                <div class="mf-bench-detected-row ${checked ? "mf-bench-detected-row--selected" : ""}">
+                  <label class="mf-bench-detected-check-hit" aria-label="Include ${esc(title)}">
+                    <input
+                      type="checkbox"
+                      class="mf-checkbox"
+                      data-opt-bench-existing="${esc(key)}"
+                      ${checked ? "checked" : ""}
+                    />
+                  </label>
                   <div class="mf-bench-detected-body">
                     <div class="mf-bench-detected-top">
-                      <strong class="mf-bench-detected-label">${esc(item.label || item.command || item.path)}</strong>
-                      <span class="mf-status-pill mf-pill-royal">${esc(item.kind || "script")}</span>
+                      <strong class="mf-bench-detected-label">${esc(title)}</strong>
+                      ${item.category ? `<span class="mf-status-pill mf-pill-royal">${esc(item.category)}</span>` : ""}
                       ${item.framework ? `<span class="mf-chip">${esc(item.framework)}</span>` : ""}
+                      ${checked ? `<span class="mf-status-pill mf-pill-success">Included ✓</span>` : ""}
                     </div>
-                    <div class="mf-bench-detected-meta">
-                      ${item.command ? `<code class="mf-mono">${esc(item.command)}</code>` : ""}
-                      ${item.path ? `<span class="mf-mono">${esc(item.path)}</span>` : ""}
-                    </div>
+                    ${renderBenchPlainBullets(bullets)}
+                    <details class="mf-bench-tech-details">
+                      <summary class="mf-bench-tech-summary">Technical command &amp; file path</summary>
+                      <div class="mf-bench-detected-meta" style="margin-top:6px;">
+                        ${item.command ? `<code class="mf-mono">${esc(item.command)}</code>` : ""}
+                        ${item.path ? `<span class="mf-mono">${esc(item.path)}</span>` : ""}
+                      </div>
+                    </details>
                   </div>
-                </label>
+                </div>
               `;
             })
             .join("")}
@@ -1490,170 +1991,58 @@ function renderBenchmarkSetupScreen(
       <div class="mf-bench-empty-callout" id="opt-bench-empty-callout">
         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
           <span class="mf-status-pill mf-pill-royal">Auto-Scan Complete</span>
-          <strong style="font-size:13.5px;color:var(--mf-ink-strong);">No existing benchmark suite detected</strong>
+          <strong style="font-size:13px;color:var(--mf-ink-strong);">No runnable benchmarks found in this repo</strong>
         </div>
         <p class="mf-section-sub" style="margin:0;">
-          No existing benchmark suite detected — we can build and SHA-256 hash-lock a custom benchmark harness tailored to your app automatically.
+          Use the Recommended Unified Benchmark Package above, paste a GitHub benchmark repo URL, or describe what you want tested in plain English.
         </p>
       </div>
     `;
 
-  const modeCards: Array<{
-    id: BenchmarkSetupMode;
-    title: string;
-    desc: string;
-    disabled: boolean;
-    disabledHint: string;
-    recommended: boolean;
-  }> = [
-    {
-      id: "build-custom",
-      title: "Build a Custom Benchmark Harness",
-      desc: "Gemini writes a deterministic benchmark for your goals, runs ≥4× untouched calibration passes, and SHA-256 hash-locks it after your review.",
-      disabled: false,
-      disabledHint: "",
-      recommended: !hasDetected,
-    },
-    {
-      id: "existing",
-      title: "Use Existing Benchmark(s)",
-      desc: "Measure untouched baselines and verify lossless wins using the existing benchmark script(s) selected above.",
-      disabled: !hasDetected,
-      disabledHint: "No existing benchmarks detected in this repo yet.",
-      recommended: hasDetected,
-    },
-    {
-      id: "both",
-      title: "Both (Existing + Custom Benchmark)",
-      desc: "Keep your existing suite AND pair it with a newly calibrated, SHA-256 hash-locked custom benchmark for deeper coverage.",
-      disabled: !hasDetected,
-      disabledHint: "Requires at least 1 detected existing benchmark.",
-      recommended: false,
-    },
-  ];
-
-  const designerHtml = isBuildingCustom
+  const saveLocationHtml = isBuildingHarness
     ? `
-      <div class="mf-bench-designer" id="opt-bench-designer">
-        <div class="mf-section-head">
-          <div>
-            <h3 class="mf-section-title">Custom Benchmark Designer</h3>
-            <p class="mf-section-sub" style="margin-top:2px;">
-              Every field below is optional — describe the exact workflow you care about, or leave blank and Gemini will design one from your Goals &amp; codebase scan.
-            </p>
-          </div>
-          <span class="mf-status-pill">All Fields Optional</span>
-        </div>
+      <div class="mf-bench-save-section">
+        <div class="mf-label" style="margin-bottom:8px;">Where Should Newly Built Benchmarks Be Saved?</div>
+        <div class="mf-bench-save-grid">
+          <button
+            type="button"
+            class="mf-tradeoff-option ${ui.benchSaveLocation === "repo-benchmarks" ? "mf-tradeoff-option--selected" : ""}"
+            data-opt-bench-save="repo-benchmarks"
+            data-selected="${ui.benchSaveLocation === "repo-benchmarks"}"
+            aria-pressed="${ui.benchSaveLocation === "repo-benchmarks"}"
+          >
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;width:100%;">
+              <strong style="font-size:13px;color:var(--mf-ink-strong);">Keep in Repo (benchmarks/)</strong>
+              ${
+                ui.benchSaveLocation === "repo-benchmarks"
+                  ? `<span class="mf-status-pill mf-pill-success">✓ Selected</span>`
+                  : `<span class="mf-status-pill mf-pill-royal">Reusable &amp; GitHub-Ready</span>`
+              }
+            </div>
+            <span style="font-size:12px;color:var(--mf-ink-secondary);line-height:1.42;">
+              Saved cleanly under <code class="mf-mono">benchmarks/</code>, SHA-256 hash-locked during tuning, and ready for future CI or standalone GitHub publishing.
+            </span>
+          </button>
 
-        <div class="mf-bench-field">
-          <label class="mf-label" for="input-opt-bench-workflow">
-            What workflow, screen, API, or dataset should the custom benchmark measure?
-            <span style="font-weight:400;color:var(--mf-ink-muted);">(Leave blank to let Gemini auto-design from your Goals &amp; codebase scan)</span>
-          </label>
-          <textarea
-            class="mf-textarea mf-bench-workflow-input"
-            id="input-opt-bench-workflow"
-            rows="2"
-            placeholder="e.g., Rendering the 10k-row analytics table, exporting a 4K timeline clip, or /api/search p95 latency under 50 concurrent requests…"
-          >${esc(ui.benchCustomWorkflow)}</textarea>
-        </div>
-
-        <div class="mf-bench-spec-grid">
-          <div class="mf-bench-field">
-            <label class="mf-label" for="input-opt-bench-name">Benchmark Name <span style="font-weight:400;color:var(--mf-ink-muted);">(Optional)</span></label>
-            <input
-              type="text"
-              class="mf-input mf-input-compact"
-              id="input-opt-bench-name"
-              placeholder="e.g., Search API Latency"
-              value="${esc(ui.benchCustomName)}"
-            />
-          </div>
-          <div class="mf-bench-field">
-            <label class="mf-label" for="input-opt-bench-metric">Primary Metric</label>
-            <input
-              type="text"
-              class="mf-input mf-input-compact"
-              id="input-opt-bench-metric"
-              placeholder="e.g., p95 latency, FPS, memory"
-              value="${esc(ui.benchCustomMetric)}"
-            />
-          </div>
-          <div class="mf-bench-field">
-            <label class="mf-label" for="input-opt-bench-unit">Unit</label>
-            <input
-              type="text"
-              class="mf-input mf-input-compact"
-              id="input-opt-bench-unit"
-              placeholder="e.g., ms, fps, MB"
-              value="${esc(ui.benchCustomUnit)}"
-            />
-          </div>
-          <div class="mf-bench-field">
-            <label class="mf-label" for="select-opt-bench-direction">Direction</label>
-            <select class="mf-select mf-input-compact" id="select-opt-bench-direction">
-              <option value="minimize" ${ui.benchCustomDirection !== "maximize" ? "selected" : ""}>Lower is better</option>
-              <option value="maximize" ${ui.benchCustomDirection === "maximize" ? "selected" : ""}>Higher is better</option>
-            </select>
-          </div>
-        </div>
-
-        <div class="mf-bench-field">
-          <label class="mf-label" for="input-opt-bench-workload">
-            Fixture / Workload Size <span style="font-weight:400;color:var(--mf-ink-muted);">(Optional)</span>
-          </label>
-          <input
-            type="text"
-            class="mf-input mf-input-compact"
-            id="input-opt-bench-workload"
-            placeholder="e.g., 10,000 deterministic JSON records, 1080p sample asset, or 100 replay queries"
-            value="${esc(ui.benchCustomWorkload)}"
-          />
-        </div>
-
-        <div>
-          <div class="mf-label" style="margin-bottom:8px;">Where to Save the Harness</div>
-          <div class="mf-bench-save-grid">
-            <button
-              type="button"
-              class="mf-tradeoff-option ${ui.benchSaveLocation === "repo-benchmarks" ? "mf-tradeoff-option--selected" : ""}"
-              data-opt-bench-save="repo-benchmarks"
-              data-selected="${ui.benchSaveLocation === "repo-benchmarks"}"
-              aria-pressed="${ui.benchSaveLocation === "repo-benchmarks"}"
-            >
-              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;width:100%;">
-                <strong style="font-size:13px;color:var(--mf-ink-strong);">Keep in Repo (benchmarks/)</strong>
-                ${
-                  ui.benchSaveLocation === "repo-benchmarks"
-                    ? `<span class="mf-status-pill mf-pill-success">✓ Selected</span>`
-                    : `<span class="mf-status-pill mf-pill-royal">Reusable</span>`
-                }
-              </div>
-              <span style="font-size:12px;color:var(--mf-ink-secondary);line-height:1.42;">
-                Reusable for future runs &amp; CI — saved cleanly under <code class="mf-mono">benchmarks/</code> and SHA-256 hash-locked.
-              </span>
-            </button>
-
-            <button
-              type="button"
-              class="mf-tradeoff-option ${ui.benchSaveLocation === "campaign-only" ? "mf-tradeoff-option--selected" : ""}"
-              data-opt-bench-save="campaign-only"
-              data-selected="${ui.benchSaveLocation === "campaign-only"}"
-              aria-pressed="${ui.benchSaveLocation === "campaign-only"}"
-            >
-              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;width:100%;">
-                <strong style="font-size:13px;color:var(--mf-ink-strong);">Campaign-Only (Temporary)</strong>
-                ${
-                  ui.benchSaveLocation === "campaign-only"
-                    ? `<span class="mf-status-pill mf-pill-success">✓ Selected</span>`
-                    : `<span class="mf-status-pill">Zero Repo Diff</span>`
-                }
-              </div>
-              <span style="font-size:12px;color:var(--mf-ink-secondary);line-height:1.42;">
-                Keeps your working tree untouched — stored inside Builder Suite's campaign folder only.
-              </span>
-            </button>
-          </div>
+          <button
+            type="button"
+            class="mf-tradeoff-option ${ui.benchSaveLocation === "campaign-only" ? "mf-tradeoff-option--selected" : ""}"
+            data-opt-bench-save="campaign-only"
+            data-selected="${ui.benchSaveLocation === "campaign-only"}"
+            aria-pressed="${ui.benchSaveLocation === "campaign-only"}"
+          >
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;width:100%;">
+              <strong style="font-size:13px;color:var(--mf-ink-strong);">Campaign-Only (Temporary)</strong>
+              ${
+                ui.benchSaveLocation === "campaign-only"
+                  ? `<span class="mf-status-pill mf-pill-success">✓ Selected</span>`
+                  : `<span class="mf-status-pill">Zero Repo Diff</span>`
+              }
+            </div>
+            <span style="font-size:12px;color:var(--mf-ink-secondary);line-height:1.42;">
+              Keeps your working tree untouched — stored inside Builder Suite's campaign folder only.
+            </span>
+          </button>
         </div>
       </div>
     `
@@ -1665,13 +2054,14 @@ function renderBenchmarkSetupScreen(
         <div style="min-width:0;flex:1 1 240px;">
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
             <span class="mf-status-pill mf-pill-royal">${esc(stepBadge)}</span>
+            <span class="mf-status-pill mf-pill-royal">Mix &amp; Match</span>
             <span class="mf-status-pill">SHA-256 Hash-Lock Guard</span>
             ${fbRefineNext ? `<span class="mf-status-pill mf-pill-success">Next: 1. Feature Builder · Refine Task</span>` : ""}
             ${cb?.checkedAt ? `<span class="mf-status-pill">Scanned ${esc(fmtTime(cb.checkedAt))}</span>` : ""}
           </div>
           <h2 class="mf-hero-headline">Choose or Build Your Benchmark Harness</h2>
           <p class="mf-section-sub">
-            Optimizer proves every speedup against a repeatable, hash-locked benchmark before keeping a change. Reuse your repo's existing benchmark scripts or let Gemini build and calibrate a custom one automatically.
+            Pick one benchmark or combine any mix below — start with our cohesive Recommended Unified Package, attach a GitHub benchmark repo URL, describe a custom test in plain English, or include specific benchmarks from your repo.
           </p>
         </div>
         <div class="mf-cloud-header-actions">
@@ -1684,59 +2074,35 @@ function renderBenchmarkSetupScreen(
       ${
         ui.benchDetecting
           ? renderLiveProgressBar({
-              label: "Scanning repository for existing benchmarks…",
-              detail: "Inspecting package scripts, Cargo/pytest/asv suites, and benchmark folders (strictly read-only)…",
+              label: "Scanning repository for runnable benchmarks…",
+              detail: "Filtering out helper scripts, docs, and reports while drafting a cohesive unified benchmark package…",
               indeterminate: true,
             })
           : ""
       }
 
+      ${recommendedCardHtml}
+      ${externalRepoCardHtml}
+      ${customCardHtml}
       ${detectedSectionHtml}
+      ${saveLocationHtml}
 
-      <div>
-        <div class="mf-label" style="margin-bottom:8px;">How Should Optimizer Measure Performance?</div>
-        <div class="mf-bench-mode-grid">
-          ${modeCards
-            .map((mc) => {
-              const isSel = !mc.disabled && effectiveMode === mc.id;
-              return `
-                <button
-                  type="button"
-                  class="mf-bench-mode-card ${isSel ? "mf-bench-mode-card--selected" : ""} ${mc.disabled ? "mf-bench-mode-card--disabled" : ""}"
-                  data-opt-bench-mode="${mc.id}"
-                  data-selected="${isSel}"
-                  aria-pressed="${isSel}"
-                  ${mc.disabled ? "disabled" : ""}
-                >
-                  <div class="mf-bench-mode-top">
-                    <strong class="mf-bench-mode-title">${esc(mc.title)}</strong>
-                    ${
-                      isSel
-                        ? `<span class="mf-status-pill mf-pill-success">✓ Selected</span>`
-                        : mc.disabled
-                          ? `<span class="mf-status-pill">Unavailable</span>`
-                          : mc.recommended
-                            ? `<span class="mf-status-pill mf-pill-royal">Recommended</span>`
-                            : ""
-                    }
-                  </div>
-                  <span class="mf-bench-mode-desc">${esc(mc.disabled ? mc.disabledHint : mc.desc)}</span>
-                </button>
-              `;
-            })
-            .join("")}
-        </div>
+      <div class="mf-bench-stack-bar" id="opt-bench-stack-summary">
+        <span class="mf-kpi-label" style="margin:0;">Your Selected Benchmark Stack</span>
+        ${
+          mix.summaryPills.length > 0
+            ? `<div class="mf-chip-list">${mix.summaryPills.map((pill) => `<span class="mf-status-pill mf-pill-royal">${esc(pill)}</span>`).join("")}</div>`
+            : `<span style="font-size:12px;color:var(--mf-warning);font-weight:600;">No benchmark source selected yet</span>`
+        }
       </div>
 
       ${
-        missingExistingSelection
+        !mix.isValid
           ? `<div class="mf-criteria-validation" id="opt-bench-validation" role="alert">
-              Select at least one detected benchmark above, or switch to "Build a Custom Benchmark Harness".
+              Select at least one benchmark source above — check the Recommended Unified Package, paste a GitHub benchmark repo URL, describe a custom benchmark, or check an existing repo benchmark.
             </div>`
           : ""
       }
-
-      ${designerHtml}
 
       <div class="mf-card-footer">
         <div class="mf-action-grid">
@@ -1750,7 +2116,7 @@ function renderBenchmarkSetupScreen(
               : ""
           }
         </div>
-        <button type="button" class="mf-btn mf-btn-primary ${saveBtn.extraCls}" id="btn-opt-bench-save" ${missingExistingSelection ? "disabled" : saveBtn.attrs}>
+        <button type="button" class="mf-btn mf-btn-primary ${saveBtn.extraCls}" id="btn-opt-bench-save" ${!mix.isValid ? "disabled" : saveBtn.attrs}>
           ${saveBtn.html}
         </button>
       </div>
@@ -3041,8 +3407,76 @@ export function renderOptimizerWorkspace(
       </div>
     `;
   } else {
-    // Confirmed Wins & Live Thread Steering
+    // Confirmed Wins, Post-Optimization Benchmark GitHub Publish Offer & Live Thread Steering
     const msgs: any[] = opt.thread_messages || [];
+    const cbBench: CustomBenchmarkState | undefined = opt?.customBenchmark;
+    const defaultRepoSlug =
+      ui.benchGithubRepoName ||
+      cbBench?.githubPublishRepoName ||
+      cbBench?.recommendedPackage?.packageSlug ||
+      `${(payload.project.projectName || "app").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "") || "app"}-benchmark`;
+    const canOfferPublish = Boolean(
+      cbBench &&
+        (cbBench.useRecommendedPackage ||
+          cbBench.includeCustom ||
+          cbBench.mode !== "existing" ||
+          Object.keys(cbBench.lockedFiles || {}).length > 0)
+    );
+    const publishBenchBtn = guardedBtn("opt-publish-benchmark", guard, "Prepare &amp; Publish Benchmark to GitHub →", {
+      busyText: "Preparing Repo…",
+      sentText: "Sent to Gemini",
+      sendsPrompt: true,
+    });
+    const publishBenchmarkCardHtml = canOfferPublish
+      ? `
+      <div class="mf-card mf-bench-publish-card" id="card-opt-publish-benchmark">
+        <div class="mf-section-head">
+          <div>
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:4px;">
+              <span class="mf-status-pill ${hasVerifiedWins ? "mf-pill-success" : "mf-pill-royal"}">
+                ${hasVerifiedWins ? "Ready to Publish ✓" : "Standalone Benchmark Package"}
+              </span>
+              <span class="mf-chip">Zero Private Data · Automated Hygiene Audit</span>
+            </div>
+            <h3 class="mf-section-title">Publish Your Benchmark Package to GitHub</h3>
+            <p class="mf-section-sub" style="margin-top:2px;">
+              Turn the cohesive, anti-cheat benchmark built for this optimization into a standalone open-source (or private) GitHub repository with README, methodology, reproducible synthetic workloads, confidence-interval stats, and automated privacy checks.
+            </p>
+          </div>
+        </div>
+
+        <div class="mf-bench-publish-grid">
+          <div class="mf-bench-field">
+            <label class="mf-label" for="input-opt-bench-gh-repo">GitHub Repository Name</label>
+            <input
+              type="text"
+              class="mf-input mf-input-compact"
+              id="input-opt-bench-gh-repo"
+              placeholder="e.g., my-app-benchmark"
+              value="${esc(defaultRepoSlug)}"
+            />
+          </div>
+          <div class="mf-bench-field">
+            <label class="mf-label" for="select-opt-bench-gh-vis">Repository Visibility</label>
+            <select class="mf-select mf-input-compact" id="select-opt-bench-gh-vis">
+              <option value="public" ${ui.benchGithubVisibility !== "private" ? "selected" : ""}>Public (Open Source · MIT License)</option>
+              <option value="private" ${ui.benchGithubVisibility === "private" ? "selected" : ""}>Private Repository</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="mf-card-footer">
+          <span style="font-size:12px;color:var(--mf-ink-secondary);">
+            Gemini will package &amp; audit every file first — nothing is created or pushed without your review.
+          </span>
+          <button type="button" class="mf-btn ${hasVerifiedWins ? "mf-btn-primary" : "mf-btn-frosted"} ${publishBenchBtn.extraCls}" id="btn-opt-publish-benchmark" ${publishBenchBtn.attrs}>
+            ${publishBenchBtn.html}
+          </button>
+        </div>
+      </div>
+    `
+      : "";
+
     subHtml = `
       <div class="mf-card">
         <h3 class="mf-section-title">Confirmed Lossless Wins (${wins.length})</h3>
@@ -3072,6 +3506,8 @@ export function renderOptimizerWorkspace(
               </div>`
         }
       </div>
+
+      ${publishBenchmarkCardHtml}
 
       <div class="mf-card">
         <h3 class="mf-section-title">Live Steering &amp; MEMORY.md Thread Sync</h3>

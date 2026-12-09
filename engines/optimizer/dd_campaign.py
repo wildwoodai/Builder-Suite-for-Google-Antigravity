@@ -2780,6 +2780,28 @@ def cmd_record_benchmark_plan(args: argparse.Namespace) -> int:
         errors.append(f"Invalid --custom-files: {exc}")
         custom_files = []
 
+    external_repos = prev.get("external_repos", [])
+    if getattr(args, "external_repos", ""):
+        try:
+            raw_ext = _load_json_arg(args.external_repos)
+            if isinstance(raw_ext, list):
+                external_repos = raw_ext
+            else:
+                errors.append("--external-repos must be a JSON array (or CSV of URLs).")
+        except Exception:
+            external_repos = [{"url": u, "enabled": True} for u in _parse_list_arg(args.external_repos)]
+
+    recommended_package = prev.get("recommended_package")
+    if getattr(args, "recommended_package", ""):
+        try:
+            raw_pkg = _load_json_arg(args.recommended_package)
+            if isinstance(raw_pkg, dict):
+                recommended_package = raw_pkg
+            else:
+                errors.append("--recommended-package must be a JSON object.")
+        except Exception as exc:
+            errors.append(f"Invalid JSON for --recommended-package: {exc}")
+
     if errors:
         print(json.dumps({"valid": False, "errors": errors}, indent=2), file=sys.stderr)
         return 2
@@ -2790,10 +2812,19 @@ def cmd_record_benchmark_plan(args: argparse.Namespace) -> int:
         base_prev.pop("locked_files", None)
         base_prev.pop("locked_at", None)
         base_prev["unlocked_at"] = now
+    use_rec_arg = getattr(args, "use_recommended_package", None)
+    inc_custom_arg = getattr(args, "include_custom", None)
+    pub_gh_arg = getattr(args, "publish_to_github_at_end", None)
     record: Dict[str, Any] = {
         **base_prev,
         "mode": mode,
         "detected_benchmarks": detected,
+        "recommended_package": recommended_package,
+        "use_recommended_package": bool(use_rec_arg) if use_rec_arg is not None else bool(prev.get("use_recommended_package", mode != "existing")),
+        "include_custom": bool(inc_custom_arg) if inc_custom_arg is not None else bool(prev.get("include_custom", False)),
+        "external_repos": external_repos,
+        "publish_to_github_at_end": bool(pub_gh_arg) if pub_gh_arg is not None else bool(prev.get("publish_to_github_at_end", True)),
+        "github_publish_repo_name": str(getattr(args, "github_publish_repo_name", "") or prev.get("github_publish_repo_name") or "").strip(),
         "selected_existing": selected_existing,
         "custom_name": str(getattr(args, "custom_name", "") or prev.get("custom_name") or "").strip(),
         "custom_workflow": str(getattr(args, "custom_workflow", "") or prev.get("custom_workflow") or "").strip(),
@@ -4136,6 +4167,12 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--campaign-dir", required=True)
     sp.add_argument("--mode", choices=list(VALID_BENCHMARK_MODES), default="existing")
     sp.add_argument("--detected-benchmarks", default="", help="JSON array (or @file) of detected existing benchmarks")
+    sp.add_argument("--recommended-package", default="", help="JSON object (or @file) describing the cohesive unified benchmark package concept")
+    sp.add_argument("--use-recommended-package", action="store_true", default=None, help="Include the Recommended Unified Benchmark Package")
+    sp.add_argument("--include-custom", action="store_true", default=None, help="Include a plain-English custom benchmark")
+    sp.add_argument("--external-repos", default="", help="JSON array (or @file or CSV of URLs) of external GitHub benchmark repositories")
+    sp.add_argument("--publish-to-github-at-end", action="store_true", default=None, help="Offer to publish the standalone benchmark package to GitHub at conclusion")
+    sp.add_argument("--github-publish-repo-name", default="", help="Proposed standalone GitHub repo name for post-optimization publishing")
     sp.add_argument("--selected-existing", default="", help="CSV or JSON array of selected existing benchmark commands/paths")
     sp.add_argument("--custom-name", default="")
     sp.add_argument("--custom-workflow", default="", help="Plain-English description of what the custom benchmark measures")
@@ -4520,12 +4557,16 @@ CLI_JSON_SCHEMAS: Dict[str, Any] = {
     },
     "record-benchmark-plan": {
         "cli_example": (
-            'dd_campaign.py record-benchmark-plan --campaign-dir <DIR> --mode build-custom '
-            '--custom-name "Order Search p95 Harness" --custom-workflow "Filter & sort 100k order rows" '
+            'dd_campaign.py record-benchmark-plan --campaign-dir <DIR> --mode both '
+            '--use-recommended-package --external-repos "https://github.com/org/benchmark-suite" '
+            '--custom-name "Unified App Benchmark Suite" --custom-workflow "Measure startup, core speed, and lossless output parity" '
             '--custom-metric "p95 latency" --custom-unit "ms" --custom-direction minimize '
-            '--save-location repo-benchmarks --status designing --confirmed'
+            '--save-location repo-benchmarks --publish-to-github-at-end --status designing --confirmed'
         ),
         "--mode": "existing | build-custom | both",
+        "--use-recommended-package": "Include the auto-designed cohesive unified benchmark package",
+        "--external-repos": "JSON array (or CSV of https:// GitHub URLs) of external benchmark repositories",
+        "--publish-to-github-at-end": "Offer to publish the standalone benchmark package to GitHub when optimization finishes",
         "--save-location": "repo-benchmarks | campaign-only",
         "--status": "idle | draft | designing | ready-for-approval | ready | confirmed (use lock-benchmark to set locked)",
         "--force-unlock": "Optional boolean flag required to overwrite/unlock an already locked custom benchmark",

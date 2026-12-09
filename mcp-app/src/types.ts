@@ -329,10 +329,49 @@ export interface CloudAccountsState {
 export interface DetectedBenchmarkItem {
   id: string;
   label: string;
+  plainTitle?: string;
+  whatItTests?: string;
+  howItTests?: string;
+  bullets?: string[];
+  metricHints?: string[];
+  category?: string;
+  priority?: "primary" | "secondary";
+  recommended?: boolean;
   kind: string;
   path: string;
   command: string;
   framework: string;
+}
+
+export interface RecommendedBenchmarkTrack {
+  id: string;
+  title: string;
+  summary: string;
+}
+
+export interface RecommendedBenchmarkConcept {
+  id: string;
+  name: string;
+  packageSlug: string;
+  tagline: string;
+  whatItTests: string;
+  howItTests: string;
+  bullets: string[];
+  combinedMetrics: string[];
+  tracks: RecommendedBenchmarkTrack[];
+  absorbsDetectedCount: number;
+  absorbsDetectedLabels: string[];
+  bestPractices: string[];
+  publishableReady: boolean;
+}
+
+export interface ExternalBenchmarkRepo {
+  id: string;
+  url: string;
+  slug: string;
+  branch?: string;
+  notes?: string;
+  enabled: boolean;
 }
 
 export interface CustomBenchmarkCalibration {
@@ -349,6 +388,15 @@ export interface CustomBenchmarkCalibration {
 export interface CustomBenchmarkState {
   checkedAt: string | null;
   detectedBenchmarks: DetectedBenchmarkItem[];
+  filteredOutCount?: number;
+  selectionGuidance?: string;
+  recommendedPackage: RecommendedBenchmarkConcept | null;
+  useRecommendedPackage: boolean;
+  includeCustom: boolean;
+  externalRepos: ExternalBenchmarkRepo[];
+  publishToGithubAtEnd: boolean;
+  githubPublishRepoName: string;
+  githubPublishVisibility: "public" | "private";
   mode: BenchmarkSetupMode;
   selectedExisting: string[];
   customName: string;

@@ -16,6 +16,7 @@ import type {
   CloudBaselineMode,
   CustomBenchmarkState,
   EcView,
+  ExternalBenchmarkRepo,
   FbRefinementMode,
   FbView,
   OptCriterion,
@@ -47,10 +48,12 @@ import {
   type FbUiState,
 } from "./views/feature-builder-view";
 import {
+  computeBenchmarkMixSummary,
   computeOptTotals,
   defaultOptUiState,
   getSupportedCloudProviders,
   isBenchmarkSetupComplete,
+  parseExternalRepoUrlDraft,
   renderOptimizerWorkspace,
   selectTopPilotTarget,
   type OptCloudProviderDraft,
@@ -538,21 +541,41 @@ function hydrateBenchmarkDraftFromState(
 ): void {
   const detected = Array.isArray(bench?.detectedBenchmarks) ? bench.detectedBenchmarks : [];
   const rawMode = bench?.mode;
-  let mode: BenchmarkSetupMode =
+  const mode: BenchmarkSetupMode =
     rawMode === "existing" || rawMode === "build-custom" || rawMode === "both"
       ? rawMode
-      : detected.length > 0
-        ? "existing"
-        : "build-custom";
-  if (detected.length === 0 && !bench?.confirmed && (mode === "existing" || mode === "both")) {
-    mode = "build-custom";
-  }
-  const selectedExisting =
-    Array.isArray(bench?.selectedExisting) && bench.selectedExisting.length > 0
-      ? bench.selectedExisting.map(String)
-      : detected.map((d) => d.command || d.path || d.id).filter(Boolean);
+      : "build-custom";
+  const validKeys = new Set(detected.map((d) => d.command || d.path || d.id).filter(Boolean));
+  // Never blindly auto-check all detected scripts; only hydrate explicitly persisted selections.
+  const selectedExisting = Array.isArray(bench?.selectedExisting)
+    ? bench.selectedExisting.map(String).filter((k) => validKeys.has(k))
+    : [];
+  const externalRepos: ExternalBenchmarkRepo[] = Array.isArray(bench?.externalRepos)
+    ? bench.externalRepos.map((r) => ({ ...r }))
+    : [];
+  const useRecommended =
+    bench?.useRecommendedPackage !== undefined
+      ? Boolean(bench.useRecommendedPackage)
+      : bench?.confirmed
+        ? mode !== "existing"
+        : true;
+  const includeCustom =
+    bench?.includeCustom !== undefined
+      ? Boolean(bench.includeCustom)
+      : Boolean(bench?.customWorkflow && bench.customWorkflow.trim().length > 0);
 
   uiState.opt.benchMode = mode;
+  uiState.opt.benchUseRecommended = useRecommended;
+  uiState.opt.benchIncludeCustom = includeCustom;
+  uiState.opt.benchExternalRepos = externalRepos;
+  uiState.opt.benchExtUrlError = "";
+  uiState.opt.benchPublishToGithub =
+    bench?.publishToGithubAtEnd !== undefined ? Boolean(bench.publishToGithubAtEnd) : true;
+  uiState.opt.benchGithubRepoName =
+    typeof bench?.githubPublishRepoName === "string" && bench.githubPublishRepoName.trim()
+      ? bench.githubPublishRepoName.trim()
+      : bench?.recommendedPackage?.packageSlug || "";
+  uiState.opt.benchGithubVisibility = bench?.githubPublishVisibility === "private" ? "private" : "public";
   uiState.opt.benchSelectedExisting = selectedExisting;
   uiState.opt.benchCustomName = typeof bench?.customName === "string" ? bench.customName : "";
   uiState.opt.benchCustomWorkflow = typeof bench?.customWorkflow === "string" ? bench.customWorkflow : "";
@@ -563,12 +586,23 @@ function hydrateBenchmarkDraftFromState(
   uiState.opt.benchSaveLocation = bench?.saveLocation === "campaign-only" ? "campaign-only" : "repo-benchmarks";
   if (opts.resetDirty) {
     uiState.opt.benchDirty = false;
+    uiState.opt.benchExtUrlDraft = "";
+    uiState.opt.benchExtNotesDraft = "";
   }
 }
 
 function resetLocalOptBenchmarkDrafts(): void {
   const fresh = defaultOptUiState();
   uiState.opt.benchMode = fresh.benchMode;
+  uiState.opt.benchUseRecommended = fresh.benchUseRecommended;
+  uiState.opt.benchIncludeCustom = fresh.benchIncludeCustom;
+  uiState.opt.benchExternalRepos = [];
+  uiState.opt.benchExtUrlDraft = "";
+  uiState.opt.benchExtNotesDraft = "";
+  uiState.opt.benchExtUrlError = "";
+  uiState.opt.benchPublishToGithub = fresh.benchPublishToGithub;
+  uiState.opt.benchGithubRepoName = "";
+  uiState.opt.benchGithubVisibility = "public";
   uiState.opt.benchSelectedExisting = [];
   uiState.opt.benchCustomName = "";
   uiState.opt.benchCustomWorkflow = "";
@@ -723,16 +757,27 @@ function buildOptCriteriaPromptLines(payload: SuitePayload): string[] {
   if (bench?.confirmed) {
     const modeDesc =
       bench.mode === "existing"
-        ? "Existing Benchmark(s) Only"
+        ? "Existing / External Benchmark(s)"
         : bench.mode === "both"
-          ? "Existing + Custom Hash-Locked Benchmark"
-          : "Custom Hash-Locked Benchmark";
+          ? "Combined Benchmark Stack (Unified/Custom + Existing/External)"
+          : "Unified / Custom Hash-Locked Benchmark Package";
     lines.push(`- Confirmed Benchmark Mode: **${modeDesc}** (status: \`${bench.status}\`, save: \`${bench.saveLocation}\`)`);
+    if (bench.useRecommendedPackage && bench.recommendedPackage?.name) {
+      lines.push(`- Recommended Unified Benchmark Package: **${bench.recommendedPackage.name}** (\`${bench.recommendedPackage.packageSlug}\`)`);
+    }
+    const activeExt = (bench.externalRepos || []).filter((r) => r && r.enabled !== false);
+    if (activeExt.length > 0) {
+      lines.push(
+        `- External GitHub Benchmark Repos (clone read-only to isolated scratch dir): ${activeExt
+          .map((r) => `${r.url}${r.notes ? ` (${r.notes})` : ""}`)
+          .join(", ")}`
+      );
+    }
     if (bench.selectedExisting?.length && (bench.mode === "existing" || bench.mode === "both")) {
-      lines.push(`- Confirmed Existing Benchmarks: ${bench.selectedExisting.map((c) => `\`${c}\``).join(", ")}`);
+      lines.push(`- Confirmed Existing Repo Benchmarks: ${bench.selectedExisting.map((c) => `\`${c}\``).join(", ")}`);
     }
     if (bench.proposedCommand && (bench.mode === "build-custom" || bench.mode === "both")) {
-      lines.push(`- Locked Custom Benchmark Command: \`${bench.proposedCommand}\``);
+      lines.push(`- Locked Benchmark Command: \`${bench.proposedCommand}\``);
     }
     if (bench.calibration?.median != null) {
       const unit = bench.customUnit ? ` ${bench.customUnit}` : "";
@@ -747,6 +792,11 @@ function buildOptCriteriaPromptLines(payload: SuitePayload): string[] {
         `- SHA-256 Hash-Locked Benchmark Files (READ-ONLY — NEVER MODIFY): ${lockedKeys
           .map((k) => `\`${k}\` (${String(bench.lockedFiles[k]).slice(0, 12)}…)`)
           .join(", ")}`
+      );
+    }
+    if (bench.publishToGithubAtEnd && bench.mode !== "existing") {
+      lines.push(
+        `- Standalone GitHub Benchmark Publishing: **Offer at optimization conclusion** (suggested repo: \`${bench.githubPublishRepoName || bench.recommendedPackage?.packageSlug || "app-benchmark"}\`, visibility: \`${bench.githubPublishVisibility || "public"}\`; run privacy/hygiene check first and require explicit user confirmation).`
       );
     }
   }
@@ -2193,26 +2243,26 @@ function renderFloatingDock(guard: ActionGuardState): string {
     const fbRefineNext = isFbRefinementPendingAfterGoals(p);
     const showStateA = uiState.opt.benchEditMode || status === "idle" || status === "draft";
     if (showStateA) {
-      const detected = Array.isArray(cb?.detectedBenchmarks) ? cb.detectedBenchmarks : [];
-      const hasDetected = detected.length > 0;
-      const effectiveMode: BenchmarkSetupMode =
-        !hasDetected && (uiState.opt.benchMode === "existing" || uiState.opt.benchMode === "both")
-          ? "build-custom"
-          : uiState.opt.benchMode;
-      const isBuildingCustom = effectiveMode === "build-custom" || effectiveMode === "both";
-      const selectedSet = new Set(uiState.opt.benchSelectedExisting);
-      const selectedDetectedCount = detected.filter((d) => selectedSet.has(d.command || d.path || d.id)).length;
-      const missingExisting = (effectiveMode === "existing" || effectiveMode === "both") && selectedDetectedCount === 0;
-      statText = isBuildingCustom
-        ? `${stepPrefix} · Custom Benchmark (${uiState.opt.benchSaveLocation === "campaign-only" ? "Temporary" : "benchmarks/"})`
-        : `${stepPrefix} · ${selectedDetectedCount} Existing Benchmark${selectedDetectedCount === 1 ? "" : "s"}`;
+      const mix = computeBenchmarkMixSummary(uiState.opt, cb);
+      const isBuildingHarness = mix.buildsHarness;
+      const shortParts: string[] = [];
+      if (mix.useRecommended) shortParts.push("★ Unified");
+      if (mix.totalExternalCount > 0) shortParts.push(`${mix.totalExternalCount} GitHub`);
+      if (mix.includeCustom) shortParts.push("Custom");
+      if (mix.selectedExisting.length > 0) shortParts.push(`${mix.selectedExisting.length} Repo`);
+      statText =
+        shortParts.length > 0
+          ? `${stepPrefix} · ${shortParts.join(" + ")}`
+          : `${stepPrefix} · Select at least 1 benchmark source`;
       ctaId = "dock-opt-bench-save";
-      ctaLabel = isBuildingCustom ? "Save &amp; Build Custom Benchmark →" : "Confirm Benchmarks &amp; Continue →";
+      ctaLabel = isBuildingHarness
+        ? "Save Plan &amp; Build Benchmark Package →"
+        : "Confirm Benchmark Stack &amp; Continue →";
       actionKey = "opt-bench-save";
-      busyText = isBuildingCustom ? "Starting Builder…" : fbRefineNext ? "Saving…" : "Starting Discovery…";
-      sentText = isBuildingCustom ? "Sent to Gemini" : fbRefineNext ? "Saved" : "Discovery Sent";
-      sendsPrompt = isBuildingCustom || !fbRefineNext;
-      if (missingExisting) ctaExtraAttrs = "disabled";
+      busyText = isBuildingHarness ? "Starting Architect…" : fbRefineNext ? "Saving…" : "Starting Discovery…";
+      sentText = isBuildingHarness ? "Sent to Gemini" : fbRefineNext ? "Saved" : "Discovery Sent";
+      sendsPrompt = isBuildingHarness || !fbRefineNext;
+      if (!mix.isValid) ctaExtraAttrs = "disabled";
     } else if (status === "designing") {
       statText = `${stepPrefix} · Calibrating custom benchmark (≥4× untouched runs)…`;
       ctaId = "dock-opt-bench-refresh";
@@ -5100,15 +5150,10 @@ function bindEvents(): void {
           if (!uiState.opt.benchDirty) {
             hydrateBenchmarkDraftFromState(bench);
           } else {
-            // Preserve user's unsaved form text, but ensure mode isn't stuck on an impossible choice
+            // Preserve user's unsaved mix-and-match choices while pruning any vanished repo benchmark keys
             const detected = Array.isArray(bench.detectedBenchmarks) ? bench.detectedBenchmarks : [];
-            if (detected.length === 0 && (uiState.opt.benchMode === "existing" || uiState.opt.benchMode === "both")) {
-              uiState.opt.benchMode = "build-custom";
-            } else if (detected.length > 0 && uiState.opt.benchSelectedExisting.length === 0) {
-              uiState.opt.benchSelectedExisting = detected
-                .map((d) => d.command || d.path || d.id)
-                .filter(Boolean);
-            }
+            const validKeys = new Set(detected.map((d) => d.command || d.path || d.id).filter(Boolean));
+            uiState.opt.benchSelectedExisting = uiState.opt.benchSelectedExisting.filter((k) => validKeys.has(k));
           }
           return Array.isArray(bench.detectedBenchmarks) ? bench.detectedBenchmarks.length : 0;
         }
@@ -5738,20 +5783,127 @@ function bindEvents(): void {
     });
   });
 
-  document.querySelectorAll<HTMLElement>("[data-opt-bench-mode]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      if ((btn as HTMLButtonElement).disabled) return;
-      const mode = btn.dataset.optBenchMode;
-      if (mode !== "existing" && mode !== "build-custom" && mode !== "both") return;
-      uiState.opt.benchMode = mode;
+  document.querySelectorAll<HTMLInputElement>("[data-opt-bench-toggle]").forEach((chk) => {
+    chk.addEventListener("change", () => {
+      const kind = chk.dataset.optBenchToggle;
+      if (kind === "recommended") {
+        uiState.opt.benchUseRecommended = chk.checked;
+      } else if (kind === "custom") {
+        uiState.opt.benchIncludeCustom = chk.checked;
+        if (!chk.checked) {
+          uiState.opt.benchCustomWorkflow = "";
+        }
+      }
       uiState.opt.benchDirty = true;
       render();
     });
   });
 
-  document.getElementById("input-opt-bench-workflow")?.addEventListener("input", (e) => {
-    uiState.opt.benchCustomWorkflow = (e.target as HTMLTextAreaElement).value;
+  document.getElementById("chk-opt-bench-publish-gh")?.addEventListener("change", (e) => {
+    uiState.opt.benchPublishToGithub = (e.target as HTMLInputElement).checked;
     uiState.opt.benchDirty = true;
+  });
+
+  const addExternalRepoFromDraft = () => {
+    const raw = uiState.opt.benchExtUrlDraft.trim();
+    if (!raw) {
+      uiState.opt.benchExtUrlError = "Paste a GitHub repository URL first (e.g., https://github.com/owner/repo).";
+      render();
+      return;
+    }
+    const parsed = parseExternalRepoUrlDraft(raw, uiState.opt.benchExtNotesDraft);
+    if (!parsed) {
+      uiState.opt.benchExtUrlError = "Please paste a valid https:// repository URL (e.g., https://github.com/owner/repo).";
+      render();
+      return;
+    }
+    const exists = uiState.opt.benchExternalRepos.some((r) => r.url.toLowerCase() === parsed.url.toLowerCase());
+    if (exists) {
+      uiState.opt.benchExtUrlError = "That benchmark repository is already in your list.";
+      render();
+      return;
+    }
+    uiState.opt.benchExternalRepos = [...uiState.opt.benchExternalRepos, parsed];
+    uiState.opt.benchExtUrlDraft = "";
+    uiState.opt.benchExtNotesDraft = "";
+    uiState.opt.benchExtUrlError = "";
+    uiState.opt.benchDirty = true;
+    showToast(`Added ${parsed.slug} to your benchmark stack ✓`, "success");
+    render();
+  };
+
+  document.getElementById("input-opt-bench-ext-url")?.addEventListener("input", (e) => {
+    uiState.opt.benchExtUrlDraft = (e.target as HTMLInputElement).value;
+    uiState.opt.benchExtUrlError = "";
+    uiState.opt.benchDirty = true;
+  });
+  document.getElementById("input-opt-bench-ext-url")?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      addExternalRepoFromDraft();
+    }
+  });
+  document.getElementById("input-opt-bench-ext-notes")?.addEventListener("input", (e) => {
+    uiState.opt.benchExtNotesDraft = (e.target as HTMLInputElement).value;
+    uiState.opt.benchDirty = true;
+  });
+  document.getElementById("input-opt-bench-ext-notes")?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      addExternalRepoFromDraft();
+    }
+  });
+  document.getElementById("btn-opt-bench-add-ext")?.addEventListener("click", addExternalRepoFromDraft);
+
+  document.querySelectorAll<HTMLInputElement>("[data-opt-bench-ext-toggle]").forEach((chk) => {
+    chk.addEventListener("change", () => {
+      const id = chk.dataset.optBenchExtToggle || "";
+      uiState.opt.benchExternalRepos = uiState.opt.benchExternalRepos.map((r) =>
+        r.id === id ? { ...r, enabled: chk.checked } : r
+      );
+      uiState.opt.benchDirty = true;
+      render();
+    });
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-opt-bench-ext-remove]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const id = btn.dataset.optBenchExtRemove || "";
+      uiState.opt.benchExternalRepos = uiState.opt.benchExternalRepos.filter((r) => r.id !== id);
+      uiState.opt.benchDirty = true;
+      render();
+    });
+  });
+
+  document.getElementById("btn-opt-bench-select-top")?.addEventListener("click", () => {
+    const detected = uiState.payload?.optimizer?.customBenchmark?.detectedBenchmarks || [];
+    uiState.opt.benchSelectedExisting = detected
+      .slice(0, 3)
+      .map((d) => d.command || d.path || d.id)
+      .filter(Boolean);
+    uiState.opt.benchDirty = true;
+    render();
+  });
+
+  document.getElementById("btn-opt-bench-clear-existing")?.addEventListener("click", () => {
+    uiState.opt.benchSelectedExisting = [];
+    uiState.opt.benchDirty = true;
+    render();
+  });
+
+  document.getElementById("input-opt-bench-workflow")?.addEventListener("input", (e) => {
+    const val = (e.target as HTMLTextAreaElement).value;
+    uiState.opt.benchCustomWorkflow = val;
+    uiState.opt.benchDirty = true;
+    if (val.trim().length > 0 && !uiState.opt.benchIncludeCustom) {
+      uiState.opt.benchIncludeCustom = true;
+      const chk = document.getElementById("chk-opt-bench-custom") as HTMLInputElement | null;
+      if (chk) chk.checked = true;
+      const saveEl = document.getElementById("btn-opt-bench-save") as HTMLButtonElement | null;
+      if (saveEl) saveEl.disabled = false;
+      const dockSaveEl = document.getElementById("dock-opt-bench-save") as HTMLButtonElement | null;
+      if (dockSaveEl) dockSaveEl.disabled = false;
+    }
   });
   document.getElementById("input-opt-bench-name")?.addEventListener("input", (e) => {
     uiState.opt.benchCustomName = (e.target as HTMLInputElement).value;
@@ -5785,6 +5937,65 @@ function bindEvents(): void {
     });
   });
 
+  document.getElementById("input-opt-bench-gh-repo")?.addEventListener("input", (e) => {
+    uiState.opt.benchGithubRepoName = (e.target as HTMLInputElement).value;
+  });
+  document.getElementById("select-opt-bench-gh-vis")?.addEventListener("change", (e) => {
+    uiState.opt.benchGithubVisibility = (e.target as HTMLSelectElement).value === "private" ? "private" : "public";
+  });
+
+  document.getElementById("btn-opt-publish-benchmark")?.addEventListener("click", () =>
+    runGuardedAction(
+      "opt-publish-benchmark",
+      async () => {
+        const p = uiState.payload!;
+        const cb = p.optimizer?.customBenchmark;
+        const repoSlug = (
+          uiState.opt.benchGithubRepoName ||
+          cb?.githubPublishRepoName ||
+          cb?.recommendedPackage?.packageSlug ||
+          `${(p.project.projectName || "app").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "") || "app"}-benchmark`
+        )
+          .trim()
+          .toLowerCase()
+          .replace(/[^a-z0-9._-]+/g, "-")
+          .replace(/^-+|-+$/g, "");
+        const visibility = uiState.opt.benchGithubVisibility === "private" ? "private" : "public";
+        const lockedPaths = Object.keys(cb?.lockedFiles || {});
+        const proposedPaths = Array.isArray(cb?.proposedFiles) ? cb.proposedFiles : [];
+        const fileList = lockedPaths.length > 0 ? lockedPaths : proposedPaths;
+
+        const prompt = [
+          `[Optimizer · Publish Standalone Benchmark Package to GitHub] Package the benchmark harness built for **${p.project.projectName}** (${p.project.platformLabel}) as a clean standalone GitHub repository named **\`${repoSlug}\`** (visibility: **${visibility}**, license: **MIT**).`,
+          cb?.customName || cb?.recommendedPackage?.name
+            ? `- Benchmark Package Name: **${cb?.customName || cb?.recommendedPackage?.name}**`
+            : null,
+          fileList.length > 0 ? `- Source Harness Files: ${fileList.map((f) => `\`${f}\``).join(", ")}` : null,
+          `Instructions: Delegate to \`opt-benchmark-architect\` (\`Model: "inherit"\`) following \`skills/optimizer/references/benchmark-architect.md\`:`,
+          `1. Assemble a clean standalone directory containing \`README.md\` (plain-English overview + Quick Start), \`METHODOLOGY.md\`, \`CONTRIBUTING.md\`, \`LICENSE\`, calibration, deterministic synthetic fixture generator (ZERO large binaries), modular runner, anti-cheat scorer, zero-dep statistics, reporter, \`tests/test_scoring\`, and \`tests/test_repo_hygiene\`.`,
+          `2. Run both unit tests and \`test_repo_hygiene\` to guarantee **0 secrets, 0 API keys, 0 local absolute paths, and 0 private data leaks**.`,
+          `3. Show me the sanitized file tree and \`README.md\` summary, and ask for my explicit confirmation before creating the GitHub repo (\`gh repo create ${repoSlug} --${visibility}\`) or pushing signed commits.`,
+        ]
+          .filter((x): x is string => Boolean(x))
+          .join("\n");
+
+        const outcome = await sendThreadMessage(prompt, "opt-publish-benchmark");
+        if (outcome === "sent") {
+          setFeedbackBanner(
+            "royal",
+            "Packaging Benchmark for GitHub ✓",
+            `Preparing standalone "${repoSlug}" package with privacy & hygiene audit`,
+            "Nothing will be published to GitHub until you inspect the sanitized files and confirm.",
+            true
+          );
+          showToast(`Sent GitHub benchmark packaging request for "${repoSlug}" ✓`, "success");
+        }
+        return outcome === "sent" || outcome === "deduped";
+      },
+      { cooldownMs: 12_000, sendsPrompt: true, setGlobalBusy: true }
+    )
+  );
+
   document.getElementById("btn-opt-bench-back")?.addEventListener("click", () => {
     uiState.opt.benchEditMode = false;
     const costOn = Boolean(uiState.opt.criteriaDraft.cost || uiState.payload?.optimizer?.criteria?.goals?.cost);
@@ -5813,28 +6024,43 @@ function bindEvents(): void {
     const p = uiState.payload!;
     const cb = p.optimizer?.customBenchmark;
     const detected = Array.isArray(cb?.detectedBenchmarks) ? cb.detectedBenchmarks : [];
-    const hasDetected = detected.length > 0;
-    const effectiveMode: BenchmarkSetupMode =
-      !hasDetected && (uiState.opt.benchMode === "existing" || uiState.opt.benchMode === "both")
-        ? "build-custom"
-        : uiState.opt.benchMode;
-    const isBuildingCustom = effectiveMode === "build-custom" || effectiveMode === "both";
-    const selectedSet = new Set(uiState.opt.benchSelectedExisting);
-    const validSelected = detected
-      .map((d) => d.command || d.path || d.id)
-      .filter((k) => Boolean(k) && selectedSet.has(k));
+    const mix = computeBenchmarkMixSummary(uiState.opt, cb);
+    // Auto-include any valid URL still typed in the paste box so users don't lose it if they skip "+ Add Repo"
+    const mergedExternalRepos: ExternalBenchmarkRepo[] = [...uiState.opt.benchExternalRepos];
+    if (mix.pendingDraftRepo) {
+      mergedExternalRepos.push(mix.pendingDraftRepo);
+    }
+    const activeExternalRepos = mergedExternalRepos.filter((r) => r && r.enabled !== false);
+    const effectiveMode = mix.effectiveMode;
+    const isBuildingHarness = mix.buildsHarness;
+    const validSelected = mix.selectedExisting;
     const fbRefineNext = isFbRefinementPendingAfterGoals(p);
+    const recPkg = cb?.recommendedPackage || null;
 
     return runGuardedAction(
       "opt-bench-save",
       async () => {
         try {
-          if ((effectiveMode === "existing" || effectiveMode === "both") && validSelected.length === 0) {
-            showToast("Select at least one existing benchmark first, or choose Build a Custom Benchmark.", "error");
+          if (uiState.opt.benchExtUrlDraft.trim() && !mix.pendingDraftRepo) {
+            uiState.opt.benchExtUrlError = "Please paste a valid https:// repository URL (e.g., https://github.com/owner/repo) or clear the box.";
+            showToast("Check the pasted GitHub benchmark URL before continuing.", "error");
+            render();
+            return false;
+          }
+          if (!mix.isValid) {
+            showToast("Select at least one benchmark source above before continuing.", "error");
             return false;
           }
 
-          const nextStatus = isBuildingCustom ? "designing" : "locked";
+          const finalCustomName =
+            uiState.opt.benchCustomName.trim() ||
+            (mix.useRecommended && recPkg?.name ? recPkg.name : "");
+          const finalRepoName =
+            uiState.opt.benchGithubRepoName.trim() ||
+            recPkg?.packageSlug ||
+            `${(p.project.projectName || "app").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "") || "app"}-benchmark`;
+
+          const nextStatus = isBuildingHarness ? "designing" : "ready";
           if (uiState.canServerTools) {
             // If modifying a previously SHA-256 hash-locked benchmark via UI Edit, explicitly unlock via UI-only revise first
             if (cb?.status === "locked") {
@@ -5845,8 +6071,14 @@ function bindEvents(): void {
             }
             const saved = await callServer("opt_save_benchmark_plan", {
               mode: effectiveMode,
+              useRecommendedPackage: mix.useRecommended,
+              includeCustom: mix.includeCustom,
+              externalRepos: mergedExternalRepos,
+              publishToGithubAtEnd: uiState.opt.benchPublishToGithub,
+              githubPublishRepoName: finalRepoName,
+              githubPublishVisibility: uiState.opt.benchGithubVisibility,
               selectedExisting: validSelected,
-              customName: uiState.opt.benchCustomName.trim(),
+              customName: finalCustomName,
               customWorkflow: uiState.opt.benchCustomWorkflow.trim(),
               customMetric: uiState.opt.benchCustomMetric.trim(),
               customUnit: uiState.opt.benchCustomUnit.trim(),
@@ -5859,19 +6091,35 @@ function bindEvents(): void {
             if (saved) {
               uiState.opt.benchDirty = false;
               uiState.opt.benchEditMode = false;
+              uiState.opt.benchExtUrlDraft = "";
+              uiState.opt.benchExtNotesDraft = "";
+              uiState.opt.benchExtUrlError = "";
               syncDraftsFromPayload(saved, false);
             }
           } else {
             uiState.opt.benchDirty = false;
             uiState.opt.benchEditMode = false;
+            uiState.opt.benchExternalRepos = mergedExternalRepos;
+            uiState.opt.benchExtUrlDraft = "";
+            uiState.opt.benchExtNotesDraft = "";
+            uiState.opt.benchExtUrlError = "";
             if (uiState.payload?.optimizer) {
               const now = new Date().toISOString();
               uiState.payload.optimizer.customBenchmark = {
                 checkedAt: cb?.checkedAt || now,
                 detectedBenchmarks: detected,
+                filteredOutCount: cb?.filteredOutCount || 0,
+                selectionGuidance: cb?.selectionGuidance || "",
+                recommendedPackage: recPkg,
+                useRecommendedPackage: mix.useRecommended,
+                includeCustom: mix.includeCustom,
+                externalRepos: mergedExternalRepos,
+                publishToGithubAtEnd: uiState.opt.benchPublishToGithub,
+                githubPublishRepoName: finalRepoName,
+                githubPublishVisibility: uiState.opt.benchGithubVisibility,
                 mode: effectiveMode,
                 selectedExisting: validSelected,
-                customName: uiState.opt.benchCustomName.trim(),
+                customName: finalCustomName,
                 customWorkflow: uiState.opt.benchCustomWorkflow.trim(),
                 customMetric: uiState.opt.benchCustomMetric.trim(),
                 customUnit: uiState.opt.benchCustomUnit.trim(),
@@ -5883,7 +6131,7 @@ function bindEvents(): void {
                 status: nextStatus,
                 confirmed: true,
                 confirmedAt: now,
-                lockedAt: isBuildingCustom ? null : now,
+                lockedAt: null,
                 calibration: cb?.calibration || null,
                 lockedFiles: cb?.lockedFiles || {},
                 userNotes: "",
@@ -5895,13 +6143,13 @@ function bindEvents(): void {
           const latestPayload = uiState.payload!;
           const sc = latestPayload.workflow.optimizerScope === "entire-app" ? "Entire App" : "Task-Related Area Only";
 
-          if (isBuildingCustom) {
+          if (isBuildingHarness) {
             uiState.opt.view = "benchmark-setup";
             await callServer("bs_update_progress", {
               tool: "optimizer",
               kind: "benchmark-design",
-              title: `Designing & Calibrating Custom Benchmark for ${latestPayload.project.projectName}…`,
-              step: "Building deterministic custom benchmark harness & running ≥4× untouched calibration runs…",
+              title: `Designing & Calibrating Benchmark Package for ${latestPayload.project.projectName}…`,
+              step: "Benchmark Architect is building a cohesive anti-cheat harness & running ≥4× untouched calibration runs…",
               percent: 15,
             }).catch(() => null);
 
@@ -5909,18 +6157,24 @@ function bindEvents(): void {
             const saveDesc =
               uiState.opt.benchSaveLocation === "campaign-only"
                 ? "Campaign-Only (temporary inside Builder Suite campaign folder — zero working tree diff)"
-                : "Keep in Repo (`benchmarks/` directory — reusable for future runs & CI)";
-            const customSpecLines = [
-              `- Benchmark Mode: **${effectiveMode === "both" ? "Both (Existing + Custom Benchmark)" : "Build a Custom Benchmark Harness"}**`,
-              effectiveMode === "both" && validSelected.length > 0
-                ? `- Selected Existing Benchmarks: ${validSelected.map((c) => `\`${c}\``).join(", ")}`
+                : `Keep in Repo (\`benchmarks/${finalRepoName}/\` — reusable for future CI & ready to publish to GitHub)`;
+            const stackSpecLines = [
+              `- Combined Benchmark Stack: **${mix.summaryPills.join(" + ")}** (mode: \`${effectiveMode}\`)`,
+              mix.useRecommended && recPkg
+                ? `- Recommended Unified Package Concept: **${recPkg.name}** (\`${recPkg.packageSlug}\`) — combine tracks: ${recPkg.tracks.map((t) => `${t.id} ${t.title}`).join(", ")}`
                 : null,
-              uiState.opt.benchCustomName.trim()
-                ? `- Custom Benchmark Name: **${uiState.opt.benchCustomName.trim()}**`
+              activeExternalRepos.length > 0
+                ? `- External GitHub Benchmark Repos (clone read-only into isolated scratch folder, inspect README/methodology, and integrate cleanly): ${activeExternalRepos.map((r) => `${r.url}${r.notes ? ` — Note: ${r.notes}` : ""}`).join("; ")}`
                 : null,
-              uiState.opt.benchCustomWorkflow.trim()
-                ? `- Workflow / Screen / API / Dataset to Measure: ${uiState.opt.benchCustomWorkflow.trim()}`
-                : `- Workflow / Screen / API / Dataset to Measure: *(Not specified — auto-design the highest-signal deterministic benchmark from the confirmed Goals & read-only codebase scan)*`,
+              validSelected.length > 0
+                ? `- Selected Existing Repo Benchmarks: ${validSelected.map((c) => `\`${c}\``).join(", ")}`
+                : null,
+              mix.includeCustom && uiState.opt.benchCustomWorkflow.trim()
+                ? `- Plain-English Custom Benchmark Request: ${uiState.opt.benchCustomWorkflow.trim()}`
+                : mix.includeCustom
+                  ? `- Custom Benchmark Request: *(User opted in without extra notes — auto-design the highest-signal deterministic workflow from the confirmed Goals & codebase scan)*`
+                  : null,
+              finalCustomName ? `- Benchmark Package Name: **${finalCustomName}**` : null,
               uiState.opt.benchCustomMetric.trim()
                 ? `- Primary Metric: \`${uiState.opt.benchCustomMetric.trim()}\`${uiState.opt.benchCustomUnit.trim() ? ` (unit: \`${uiState.opt.benchCustomUnit.trim()}\`)` : ""} · Direction: **${uiState.opt.benchCustomDirection === "maximize" ? "Higher is better" : "Lower is better"}**`
                 : `- Metric Direction Preference: **${uiState.opt.benchCustomDirection === "maximize" ? "Higher is better" : "Lower is better"}**`,
@@ -5928,30 +6182,33 @@ function bindEvents(): void {
                 ? `- Workload / Fixture Size: ${uiState.opt.benchCustomWorkload.trim()}`
                 : null,
               `- Save Location: **${saveDesc}**`,
+              uiState.opt.benchPublishToGithub
+                ? `- Post-Optimization GitHub Publishing: **Enabled** (structure with standalone \`README.md\`, \`METHODOLOGY.md\`, \`CONTRIBUTING.md\`, \`LICENSE\`, zero large binaries, and \`test_repo_hygiene\` so we can offer to publish \`${finalRepoName}\` at conclusion).`
+                : null,
             ].filter((x): x is string => Boolean(x));
 
             const prompt = [
-              `[Optimizer Custom Benchmark Setup] Design, build, and calibrate a deterministic custom benchmark harness for **${latestPayload.project.projectName}** (${latestPayload.project.platformLabel}, Scope: **${sc}**).`,
+              `[Optimizer Benchmark Architect Setup] Design, build, and calibrate the selected benchmark harness stack for **${latestPayload.project.projectName}** (${latestPayload.project.platformLabel}, Scope: **${sc}**).`,
               ...criteriaLines,
-              ...customSpecLines,
-              `Instructions: Do NOT modify application source code yet. Author a repeatable benchmark harness at the chosen save location, run **≥4× untouched calibration runs** to compute mean, median, stdev, and CV% stability, then call \`opt_save_benchmark_plan(status="ready-for-approval", customName, proposedCommand, proposedFiles, customMetric, customUnit, customDirection, customWorkload, calibration={ count, runs, mean, median, stdev, cvPct, maxCvPct, stable }, confirmed=true)\` so I can inspect the results and 1-click SHA-256 hash-lock it in Builder Suite before Discovery/Optimization proceeds.`,
+              ...stackSpecLines,
+              `Instructions: Delegate harness design & calibration to specialist agent \`opt-benchmark-architect\` (\`Model: "inherit"\`) following \`skills/optimizer/references/benchmark-architect.md\`. Do NOT modify application source code yet. Build one cohesive, black-box, anti-cheat benchmark package (translating any plain-English custom description into concrete tracks & lossless parity checks, and integrating any pasted GitHub benchmark repos read-only), run **≥4× untouched calibration runs** (verifying CV% ≤ 15%), then call \`opt_save_benchmark_plan(status="ready-for-approval", customName, proposedCommand, proposedFiles, customMetric, customUnit, customDirection, customWorkload, calibration={ count, runs, mean, median, stdev, cvPct, maxCvPct, stable }, confirmed=true)\` so I can review and 1-click SHA-256 hash-lock it in Builder Suite before Discovery/Optimization proceeds.`,
             ].join("\n");
 
             const outcome = await sendThreadMessage(prompt, "opt-bench-design");
             if (outcome === "sent") {
               setFeedbackBanner(
                 "royal",
-                "Custom Benchmark Requested ✓",
-                "Gemini is designing & calibrating your custom benchmark (≥4× untouched runs)",
-                "Zero edits to your app code yet. Once calibrated, the exact command, files, and CV% stability stats will appear here for your 1-click SHA-256 hash-lock.",
+                "Benchmark Architect Started ✓",
+                "Building & calibrating your cohesive benchmark package (≥4× untouched runs)",
+                "Zero edits to your app code yet. Once calibrated, the exact command, files, and stability stats will appear here for your 1-click SHA-256 hash-lock.",
                 true
               );
-              showToast("Sent custom benchmark build request to Gemini ✓", "success");
+              showToast("Sent benchmark package build request to Benchmark Architect ✓", "success");
             }
             return outcome === "sent" || outcome === "deduped";
           }
 
-          // Existing-only benchmark confirmed -> proceed cleanly to Feature Builder Refine (if pending) or Optimizer Discovery!
+          // Existing / External-only benchmark stack confirmed -> proceed cleanly to Feature Builder Refine (if pending) or Optimizer Discovery!
           if (uiState.opt.freshAssessmentPending && uiState.canServerTools) {
             uiState.pinnedCampaignDir = "";
             const freshRes = await callServer("opt_set_assessment_choice", { decision: "fresh" }).catch(() => null);
@@ -5972,11 +6229,11 @@ function bindEvents(): void {
             }
             setFeedbackBanner(
               "royal",
-              "Benchmarks Confirmed · Stage 1 Next",
+              "Benchmark Stack Confirmed · Stage 1 Next",
               "Now refine your Feature Builder task before building starts",
-              "Your Optimizer goals and existing benchmarks are locked in for Stage 2. Decide below whether Gemini should run pre-build refinement questions first."
+              "Your Optimizer goals and benchmark stack are locked in for Stage 2. Decide below whether Gemini should run pre-build refinement questions first."
             );
-            showToast("Benchmarks confirmed — refine your Feature Builder task next ✓", "success");
+            showToast("Benchmark stack confirmed — refine your Feature Builder task next ✓", "success");
             return true;
           }
 
@@ -5984,7 +6241,7 @@ function bindEvents(): void {
             tool: "optimizer",
             kind: "discovering",
             title: `Studying ${latestPayload.project.projectName} & Researching Optimizations…`,
-            step: `Confirmed goals & existing benchmarks (${sc}) — launching Phase 00A/00B discovery…`,
+            step: `Confirmed goals & benchmark stack (${sc}) — launching Phase 00A/00B discovery…`,
             percent: 15,
           }).catch(() => null);
           if (upd) syncDraftsFromPayload(upd, false);
@@ -6001,11 +6258,15 @@ function bindEvents(): void {
           const header = wasFresh
             ? `[Optimizer Fresh Assessment] Start a brand-new Optimizer assessment in a fresh campaign directory for **${latestPayload.project.projectName}** (${latestPayload.project.platformLabel}, Scope: **${sc}**).`
             : `Start **2. Optimizer** on **${latestPayload.project.projectName}** (${latestPayload.project.platformLabel}) with scope: **${sc}**.`;
+          const extNote =
+            activeExternalRepos.length > 0
+              ? ` Clone any listed external GitHub benchmark repo(s) read-only into an isolated scratch directory and inspect their README/methodology before running them.`
+              : "";
           const outcome = await sendThreadMessage(
             [
               header,
               ...criteriaLines,
-              `Use the confirmed existing benchmark(s) above as the integrity anchor. Execute **Phase 00A** (exhaustive read-only codebase study) followed by **Phase 00B** (mandatory deep external SOTA research via \`dd_campaign.py record-research\`), then publish evidence-backed targets with \`criteria_impacts\` and honest \`tradeoff_options\` via \`record-discovery\` to Builder Suite.${orchSuffix}`,
+              `Use the confirmed benchmark stack above as the integrity anchor.${extNote} Execute **Phase 00A** (exhaustive read-only codebase study) followed by **Phase 00B** (mandatory deep external SOTA research via \`dd_campaign.py record-research\`), then publish evidence-backed targets with \`criteria_impacts\` and honest \`tradeoff_options\` via \`record-discovery\` to Builder Suite.${orchSuffix}`,
             ].join("\n"),
             "workflow-launch"
           );
@@ -6017,7 +6278,7 @@ function bindEvents(): void {
               "Zero RL budget spent yet. Your Research Dossier and benchmarkable targets will populate here automatically.",
               true
             );
-            showToast("Confirmed benchmarks & started Optimizer discovery ✓", "success");
+            showToast("Confirmed benchmark stack & started Optimizer discovery ✓", "success");
           }
           return outcome === "sent" || outcome === "deduped";
         } catch (err) {
@@ -6025,7 +6286,7 @@ function bindEvents(): void {
           return false;
         }
       },
-      isBuildingCustom
+      isBuildingHarness
         ? { cooldownMs: 12_000, sendsPrompt: true, setGlobalBusy: true }
         : fbRefineNext
           ? { cooldownMs: 2000, sendsPrompt: false, setGlobalBusy: true }

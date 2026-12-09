@@ -16,7 +16,7 @@ RL-grounded, evaluation-bottlenecked optimization (**DuoDiscover**, arXiv:2610.1
 > **Absolute Guarantees:**
 > 1. **Gemini 4 Neon Exclusively (`Model: "inherit"`):** Never downgrade or switch models across workers, evaluators, or critics.
 > 2. **Goals & Cloud Baselines First (Phase 00-Pre):** Never design benchmarks or start Phase 00A/00B discovery before the user confirms criteria on **`1. Goals`** (`opt_save_criteria`) — and **`2. Cloud`** (`opt_detect_cloud_providers` / `opt_save_cloud_baselines`) whenever **Lower Costs** is checked. Present oppositional trade-offs (e.g., Speed vs. Lower Costs) honestly with side-by-side options.
-> 3. **Existing Benchmarks & Hash-Locked Custom Harness (Phase 00-Bench):** Right after `1. Goals` (and `2. Cloud` if Cost checked), run `opt_detect_benchmarks` on **`Benchmark`** (`subview: "benchmark-setup"`). For custom harnesses (`build-custom` / `both`), calibrate `>= 4` untouched runs (`CV% <= 15%`), wait for 1-click user approval (`opt_approve_custom_benchmark`), and SHA-256 hash-lock via `dd_campaign.py lock-benchmark` so `init` and `cleanroom-audit` mechanically block worker tampering.
+> 3. **Mix-and-Match Benchmark Harness & Benchmark Architect (Phase 00-Bench):** Right after `1. Goals` (and `2. Cloud` if Cost checked), run `opt_detect_benchmarks` on **`Benchmark`** (`subview: "benchmark-setup"`). Builder Suite filters out non-runnable helper/doc/report files, explains every detected benchmark in plain English (`<= 4` bullets), and synthesizes a **Recommended Unified Benchmark Package** concept combining the app's key metrics into one cohesive, anti-cheat suite. Users can mix & match any combination of: the Recommended Unified Package, pasted external GitHub benchmark repo URL(s), a plain-English custom benchmark description, and specific repo benchmarks. Delegate harness authoring & calibration to **`opt-benchmark-architect`** (`Model: "inherit"`, following [references/benchmark-architect.md](./references/benchmark-architect.md)), calibrate `>= 4` untouched runs (`CV% <= 15%`), wait for 1-click user approval (`opt_approve_custom_benchmark`), and SHA-256 hash-lock via `dd_campaign.py lock-benchmark` so `init` and `cleanroom-audit` mechanically block worker tampering.
 > 4. **Deep Codebase Study + Very Deep External Research First (Phase 00A → 00B):** Study the full confirmed scope, run multi-source external research, and persist `research_dossier.json` via `dd_campaign.py record-research`. **`record-discovery` mechanically blocks until `research_dossier.json` exists and every candidate cites researched mechanisms & sources.**
 > 5. **Zero Output-Quality Degradation (Lossless Default):** Never degrade visual, audio, numerical, or eval quality without explicit user opt-in.
 > 6. **Zero Regressions:** Disqualify any candidate breaking unit tests, surrounding features ($I_{\text{func}}$), UI ($I_{\text{UI}}$), or quality ($I_{\text{qual}}$).
@@ -66,27 +66,34 @@ python3 "$OPT_CLI" --help
      - Check `list_plugin_accounts` and official live-docs plugins (`google-cloud-developer` via `agy plugin install google-cloud-developer`, `data-agent-kit-plugin`, `cloudflare`, `stripe`) to ground Phase 00B research in live provider docs alongside `search_web`.
      - Guide official CLI/OAuth sign-in (`gcloud auth login`, `aws sso login`, `wrangler login`, `vercel login`, `supabase login`, or Plugins Manager) if requested, then re-check with `opt_detect_cloud_providers`.
      - In `estimates-only` mode, use code call-count analysis + published pricing + user monthly spend inputs, clearly labeling every figure as a modeled estimate.
-0b. **Phase 00-Bench · Existing Benchmarks & Custom Benchmark Harness (`Benchmark` tab / `subview: "benchmark-setup"`):**
-   - Right after `1. Goals` (and `2. Cloud` if Cost checked), run **`opt_detect_benchmarks({ projectPath? })`** to scan read-only for existing suites (`package.json` bench scripts, `benchmarks/`/`benches/`, `Cargo.toml` `[[bench]]`, `pytest-benchmark`/`asv`, `BenchmarkDotNet`, `XCTMetric`) and open `open_builder_suite({ screen: "optimizer", subview: "benchmark-setup" })`.
-   - User selects one of 3 modes via `opt_save_benchmark_plan`: **`existing`** (detected commands), **`build-custom`** (deterministic custom harness with workflow, metric, unit, direction, workload, and `saveLocation`: `repo-benchmarks` under `benchmarks/` vs. `campaign-only`), or **`both`**.
+0b. **Phase 00-Bench · Mix-and-Match Benchmark Harness, External GitHub Repos & Benchmark Architect (`Benchmark` tab / `subview: "benchmark-setup"`):**
+   - Read [references/benchmark-architect.md](./references/benchmark-architect.md) whenever designing, calibrating, or packaging a benchmark harness.
+   - Right after `1. Goals` (and `2. Cloud` if Cost checked), run **`opt_detect_benchmarks({ projectPath? })`** to scan read-only for runnable benchmark entry points (automatically skipping helper scripts, docs, configs, and report files), explain each in plain English (`<= 4` bullets), and draft a **Recommended Unified Benchmark Package** combining the confirmed goals and repo signals into one cohesive suite. Open `open_builder_suite({ screen: "optimizer", subview: "benchmark-setup" })`.
+   - User builds any **mix-and-match** benchmark stack via `opt_save_benchmark_plan`:
+     1. **Recommended Unified Benchmark Package** (`useRecommendedPackage: true`, default ON — with optional `publishToGithubAtEnd: true` to offer publishing a standalone MIT repo at conclusion)
+     2. **External / GitHub Benchmark Repo URL(s)** (`externalRepos` — cloned read-only into an isolated scratch folder outside the user's repo working tree, audited before running)
+     3. **Plain-English Custom Benchmark Description** (`includeCustom` + `customWorkflow` — non-technical users describe what feels slow or matters in everyday words and `opt-benchmark-architect` translates it into concrete tracks, workloads, metrics, and lossless parity checks)
+     4. **Curated Auto-Detected Repo Benchmarks** (`selectedExisting` — unchecked by default so users never get stuck running 20 noisy micro-scripts)
    - Mirror into `$CAMPAIGN_DIR` once created:
      ```bash
      python3 "$OPT_CLI" record-benchmark-plan --campaign-dir "$CAMPAIGN_DIR" \
-       --mode <existing|build-custom|both> [--detected-benchmarks @detected.json] \
-       [--selected-existing "<csv>"] [--custom-name "<str>"] [--custom-workflow "<str>"] \
+       --mode <existing|build-custom|both> [--use-recommended-package] [--include-custom] \
+       [--external-repos @ext_repos.json] [--publish-to-github-at-end] \
+       [--detected-benchmarks @detected.json] [--selected-existing "<csv>"] \
+       [--custom-name "<str>"] [--custom-workflow "<str>"] \
        [--custom-metric "<str>"] [--custom-unit "<str>"] [--custom-direction <minimize|maximize>] \
        [--custom-workload "<str>"] [--save-location <repo-benchmarks|campaign-only>] \
-       --status <designing|locked> [--confirmed]
+       --status <designing|ready> [--confirmed]
      ```
-   - **Designing, Calibrating & Hash-Locking a Custom Benchmark (`build-custom` / `both` with `status === "designing"`):**
-     1. Author a deterministic, repeatable benchmark script (+ pinned/synthetic fixture if needed) aligned with confirmed `optimization_criteria` and platform.
+   - **Designing, Calibrating & Hash-Locking via `opt-benchmark-architect` (`build-custom` / `both` with `status === "designing"`):**
+     1. Delegate to **`opt-benchmark-architect`** (`invoke_subagent(TypeName="opt-benchmark-architect", Model="inherit", ...)`) following the 10-pillar methodology in [references/benchmark-architect.md](./references/benchmark-architect.md): black-box external measurement, host/idle calibration, deterministic zero-bloat synthetic workload generator, cohesive modular tracks (`--preset smoke|standard|full`), built-in anti-cheat output parity checks, zero-dep statistics, and standalone GitHub-publishable layout (`README.md`, `METHODOLOGY.md`, `CONTRIBUTING.md`, `LICENSE`, `tests/test_scoring`, `tests/test_repo_hygiene`).
      2. Calibrate across **`>= 4` untouched runs** and verify **`CV% <= 15%`** (tune warmups/iterations to isolate noise before proposing).
      3. Publish stats to the Side Pane via:
         ```json
         opt_save_benchmark_plan({
           "status": "ready-for-approval",
           "proposedCommand": "<exact repeatable command>",
-          "proposedFiles": ["benchmarks/bench_hotpath.mjs", "benchmarks/fixture.json"],
+          "proposedFiles": ["benchmarks/<slug>/run_benchmark.py", "benchmarks/<slug>/scoring.py"],
           "calibration": { "count": 4, "runs": [r1, r2, r3, r4], "mean": ..., "median": ..., "stdev": ..., "cvPct": ..., "maxCvPct": 15.0, "stable": true }
         })
         ```
@@ -140,6 +147,7 @@ python3 "$OPT_CLI" --help
        --project "<dir>" --campaign-dir "$CAMPAIGN_DIR" --json
      ```
      Apply suggested `.qa/master-qa-loop/diff-rules.json` checks, add regression tests for gaps in `regressionTestAudit`, and persist concise `AGENTS.md` / `/learn` guardrails.
+   - **Optional Standalone GitHub Benchmark Release (at Conclusion):** When `customBenchmark.publishToGithubAtEnd` is enabled (or the user clicks **`Prepare & Publish Benchmark to GitHub →`** in the **Wins** tab), delegate to `opt-benchmark-architect` (`Model: "inherit"`) to assemble a standalone sanitized benchmark repo (`README.md`, `METHODOLOGY.md`, `CONTRIBUTING.md`, `LICENSE`, zero large binaries, unit + hygiene tests passing with `0` secrets/local paths) and pause for explicit user review before creating or pushing any GitHub repository.
    - Hand off all `files_changed` from confirmed wins to **3. Error Checker** (or **4. Security Audit**) if queued next.
 
 ---
@@ -152,6 +160,7 @@ Pair Optimizer with `/schedule` (strictly read-only — zero file edits or cloud
 3. Report drift alerts in chat, recommending a targeted **Optimizer (`Lower Costs`)** run.
 
 ### References (Load On Demand)
+- [references/benchmark-architect.md](./references/benchmark-architect.md)
 - [references/discovery-and-budgeting.md](./references/discovery-and-budgeting.md)
 - [references/regression-parity-and-repair.md](./references/regression-parity-and-repair.md)
 - [references/duodiscover-rl-architecture.md](./references/duodiscover-rl-architecture.md)

@@ -147,7 +147,8 @@ Builder-Suite-for-Google-Antigravity/
 ├── agents/
 │   ├── ec-checker.md               # Fresh-context blind QA verifier (model: inherit)
 │   ├── ec-patch-reviewer.md        # Fresh-context blind Layer-B patch auditor (model: inherit)
-│   └── ec-state-auditor.md         # Fresh-context blind TLA+/PBT/security auditor (model: inherit)
+│   ├── ec-state-auditor.md         # Fresh-context blind TLA+/PBT/security auditor (model: inherit)
+│   └── opt-benchmark-architect.md  # Specialist Optimizer benchmark architect (model: inherit)
 ├── hooks/error-checker-guard.py    # Opt-in PreToolUse & Stop integrity guard hook
 └── LICENSE                         # MIT License
 ```
