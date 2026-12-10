@@ -15,6 +15,7 @@ import {
   fmtTime,
   guardedBtn,
   ICONS,
+  renderDictateButton,
   renderLaunchingCard,
   renderLineChartSvg,
   renderLiveProgressBar,
@@ -326,6 +327,84 @@ function renderRefinementScreen(
       sendsPrompt: true,
     });
 
+    const stripLongParens = (txt: string, minLen = 22): string => {
+      let out = "";
+      let depth = 0;
+      let buf = "";
+      for (let i = 0; i < txt.length; i++) {
+        const ch = txt[i];
+        if (ch === "(") {
+          if (depth === 0) buf = "(";
+          else buf += ch;
+          depth++;
+        } else if (ch === ")" && depth > 0) {
+          buf += ch;
+          depth--;
+          if (depth === 0) {
+            if (buf.length < minLen) out += buf;
+            buf = "";
+          }
+        } else if (depth > 0) {
+          buf += ch;
+        } else {
+          out += ch;
+        }
+      }
+      if (buf) out += buf;
+      return out.replace(/\s+([,.;:])/g, "$1").replace(/\s{2,}/g, " ").trim();
+    };
+
+    const splitPlainBullets = (raw: string): string[] => {
+      const text = String(raw || "").trim();
+      if (!text) return [];
+      const cap = (s: string) => (s ? s.charAt(0).toUpperCase() + s.slice(1) : s);
+      const byNewline = text
+        .split(/\r?\n+/)
+        .map((s) => cap(s.replace(/^[-•*]\s+/, "").trim()))
+        .filter(Boolean);
+      if (byNewline.length > 1) return byNewline;
+      if (text.length <= 155) return [cap(text)];
+      // Break dense multi-clause goal paragraphs into clean scannable bullets
+      const clauses = text
+        .split(/(?:;\s+|\.\s+(?=[A-Z])|,\s+(?:then|and\s+(?:wire|connect|add|support|show|build|include|integrate|update))\s+)/i)
+        .map((s) => cap(s.trim().replace(/[.;]+$/, "")))
+        .filter((s) => s.length >= 12);
+      return clauses.length > 1 ? clauses.slice(0, 5) : [cap(text)];
+    };
+
+    const formatReadableBulletHtml = (rawItem: string): string => {
+      const clean = String(rawItem || "").trim().replace(/^[-•*]\s+/, "");
+      if (!clean) return "";
+      const leadMatch = clean.match(/^([A-Za-z0-9 &/+''"-]{2,42}):\s+(.+)$/);
+      const renderSpan = (txt: string) => {
+        const m = txt.match(/^([A-Za-z0-9 &/+''"-]{2,42}):\s+(.+)$/);
+        if (m) return `<strong>${esc(m[1])}:</strong> ${esc(m[2])}`;
+        return esc(txt);
+      };
+      if (clean.length <= 165) {
+        return `<li class="mf-refine-spec-li">${renderSpan(clean)}</li>`;
+      }
+      // Trim verbose parenthetical implementation jargon (balanced for nested parens!) for the scannable surface
+      const strippedParens = stripLongParens(clean, 22);
+      const previewBase = strippedParens.length >= 40 && strippedParens.length < clean.length - 18 ? strippedParens : clean;
+      const cutAt = previewBase.length > 155 ? previewBase.lastIndexOf(" ", 150) : -1;
+      const shortText = cutAt > 70 ? `${previewBase.slice(0, cutAt).replace(/[,;:]+$/, "")}…` : previewBase;
+      const showMore = shortText !== clean;
+      return `
+        <li class="mf-refine-spec-li">
+          <span>${leadMatch && shortText.startsWith(`${leadMatch[1]}:`) ? renderSpan(shortText) : esc(shortText)}</span>
+          ${
+            showMore
+              ? `<details class="mf-spec-more">
+                  <summary>Full detail</summary>
+                  <div class="mf-spec-more-body">${esc(clean)}</div>
+                </details>`
+              : ""
+          }
+        </li>
+      `;
+    };
+
     const renderBulletCard = (title: string, items: string[], emptyText: string, badge?: string) => `
       <div class="mf-card-subtle mf-refine-spec-box">
         <div class="mf-section-head">
@@ -335,69 +414,102 @@ function renderRefinementScreen(
         ${
           Array.isArray(items) && items.length > 0
             ? `<ul class="mf-refine-spec-list">
-                ${items.map((item) => `<li>${esc(item)}</li>`).join("")}
+                ${items.map((item) => formatReadableBulletHtml(item)).join("")}
               </ul>`
             : `<div class="mf-kpi-sub">${esc(emptyText)}</div>`
         }
       </div>
     `;
 
+    const goalBullets = splitPlainBullets(spec.goal || ref.taskBrief || "No goal summary recorded.");
+    const techNotes = Array.isArray(spec.technicalNotes) ? spec.technicalNotes.filter(Boolean) : [];
+
     return `
       <div class="mf-card mf-refine-spec-card" id="fb-refine-spec-card">
         <div class="mf-section-head" style="align-items:flex-start;">
           <div style="display:flex;flex-direction:column;gap:6px;min-width:0;flex:1;">
             <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-              <span class="mf-status-pill mf-pill-royal">1. Refine · Grill Me+ Spec</span>
+              <span class="mf-status-pill mf-pill-royal">1. Refine · Plan Summary</span>
               <span class="mf-status-pill ${isApproved ? "mf-pill-success" : "mf-pill-warning"}">
                 ${isApproved ? "✓ Approved &amp; Synced to Tasks" : "Ready to Approve"}
               </span>
               ${spec.compiledAt ? `<span class="mf-status-pill">Compiled ${esc(fmtTime(spec.compiledAt))}</span>` : ""}
             </div>
-            <h2 class="mf-hero-headline">${esc(spec.title || "Refined Task Spec")}</h2>
+            <h2 class="mf-hero-headline">${esc(spec.title || "Refined Task Plan")}</h2>
             <p class="mf-section-sub" style="margin:0;">
               ${
                 isApproved
-                  ? "This spec is approved, Gate G3 Alignment is satisfied, and all tasks are synced to 2. Tasks."
-                  : "Review your locked decisions, edge cases, non-goals, protected areas, and proposed tasks below. Approving seeds 2. Tasks and begins building right away."
+                  ? "Approved — all tasks below are synced to 2. Tasks."
+                  : "Quick plain-English summary of what Gemini will build. Approve below to seed 2. Tasks and start right away."
               }
             </p>
           </div>
         </div>
 
         <div class="mf-refine-goal-box">
-          <div class="mf-kpi-label" style="margin-bottom:4px;">Goal</div>
-          <div class="mf-refine-goal-text">${esc(spec.goal || ref.taskBrief || "No goal summary recorded.")}</div>
+          <div class="mf-kpi-label" style="margin-bottom:6px;">What You Get (Goal)</div>
+          ${
+            goalBullets.length > 1
+              ? `<ul class="mf-refine-goal-bullets">
+                  ${goalBullets.map((b) => `<li>${esc(b)}</li>`).join("")}
+                </ul>`
+              : `<div class="mf-refine-goal-text">${esc(goalBullets[0] || "No goal summary recorded.")}</div>`
+          }
         </div>
 
         <div class="mf-card-grid-2">
-          ${renderBulletCard("Locked Decisions", spec.decisions || [], "No explicit decisions recorded.")}
-          ${renderBulletCard("Edge Cases & Error Handling", spec.edgeCases || [], "Standard edge-case handling applies.")}
+          ${renderBulletCard("Key Decisions", spec.decisions || [], "No explicit decisions recorded.")}
+          ${renderBulletCard("Edge Cases & Safety", spec.edgeCases || [], "Standard edge-case handling applies.")}
         </div>
 
         <div class="mf-card-grid-2">
-          ${renderBulletCard("Out of Scope (Non-Goals)", spec.nonGoals || [], "No explicit non-goals listed.")}
-          ${renderBulletCard("Protected Areas (Gates G5–G6)", spec.protectedAreas || [], "Existing UI layout and surrounding flows remain protected.", "Zero Regression")}
+          ${renderBulletCard("Out of Scope", spec.nonGoals || [], "No explicit non-goals listed.")}
+          ${renderBulletCard("Must Not Break", spec.protectedAreas || [], "Existing UI layout and surrounding flows remain protected.", "Protected")}
         </div>
+
+        ${
+          techNotes.length > 0
+            ? `
+              <details class="mf-research-accordion" id="details-fb-spec-tech-notes">
+                <summary class="mf-research-summary">
+                  <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                    <strong style="font-size:12.5px;color:var(--mf-ink-strong);">Technical Implementation Notes (for Gemini)</strong>
+                    <span class="mf-status-pill">${techNotes.length} note${techNotes.length === 1 ? "" : "s"}</span>
+                  </div>
+                  <span class="mf-collapsible-cue">
+                    <span class="mf-collapsible-cue-closed">View ▾</span>
+                    <span class="mf-collapsible-cue-open">Hide ▴</span>
+                  </span>
+                </summary>
+                <div class="mf-research-body">
+                  <ul class="mf-refine-spec-list">
+                    ${techNotes.map((n) => `<li class="mf-refine-spec-li">${esc(n)}</li>`).join("")}
+                  </ul>
+                </div>
+              </details>
+            `
+            : ""
+        }
 
         <div class="mf-refine-proposed-section">
           <div class="mf-section-head">
             <div>
-              <h3 class="mf-section-title">Proposed Task List (${proposed.length > 0 ? `REQ-01..REQ-${String(proposed.length).padStart(2, "0")}` : "0 Tasks"})</h3>
+              <h3 class="mf-section-title">Planned Build Steps (${proposed.length} Task${proposed.length === 1 ? "" : "s"})</h3>
               <p class="mf-section-sub" style="margin:2px 0 0 0;">
                 ${
                   isApproved
-                    ? "Synced to 2. Tasks — live status indicators update automatically as Gemini builds and verifies each item."
-                    : "Approving automatically initializes your Feature Builder contract and seeds every task below into 2. Tasks."
+                    ? "Synced to 2. Tasks — live progress updates automatically as Gemini builds and verifies each step."
+                    : "Read-only preview — clicking Approve below creates these tasks in 2. Tasks and begins building."
                 }
               </p>
             </div>
-            <span class="mf-status-pill mf-pill-royal">${proposed.length} atomic task${proposed.length === 1 ? "" : "s"}</span>
+            <span class="mf-status-pill mf-pill-royal">${proposed.length} step${proposed.length === 1 ? "" : "s"}</span>
           </div>
 
           <div class="mf-refine-proposed-list">
             ${
               proposed.length === 0
-                ? `<div class="mf-kpi-sub">No proposed tasks compiled yet.</div>`
+                ? `<div class="mf-kpi-sub">No planned tasks compiled yet.</div>`
                 : proposed
                     .map((item, idx) => {
                       const reqNum = `REQ-${String(idx + 1).padStart(2, "0")}`;
@@ -408,19 +520,47 @@ function renderRefinementScreen(
                               String(lr.title || "").trim().toLowerCase() === String(item.title || "").trim().toLowerCase()
                           )
                         : null;
-                      const previewStatus = liveMatch?.status || "PENDING";
+                      const rawSummary = String(item.summary || item.criteria || "").trim();
+                      const strippedSummary = stripLongParens(rawSummary, 22);
+                      const summaryBase = strippedSummary.length >= 28 ? strippedSummary : rawSummary;
+                      const cutAt = summaryBase.length > 118 ? summaryBase.lastIndexOf(" ", 114) : -1;
+                      const oneLineSummary =
+                        cutAt > 50 ? `${summaryBase.slice(0, cutAt).replace(/[,;:]+$/, "")}…` : summaryBase;
+                      const hasExtraDetail =
+                        Boolean(item.summary && item.criteria && item.criteria !== item.summary) ||
+                        oneLineSummary !== rawSummary ||
+                        Boolean(item.verify) ||
+                        Boolean(item.touchedFiles?.length);
+                      const leadingBadge =
+                        isApproved && liveMatch
+                          ? `<div class="mf-refine-proposed-icon">${renderTaskStatusIcon(liveMatch.status || "PENDING", "sm")}</div>`
+                          : `<span class="mf-refine-step-num" aria-hidden="true">${idx + 1}</span>`;
                       return `
                         <div class="mf-refine-proposed-row">
-                          <div class="mf-refine-proposed-icon">${renderTaskStatusIcon(previewStatus, "sm")}</div>
+                          ${leadingBadge}
                           <div class="mf-refine-proposed-body">
                             <div class="mf-refine-proposed-title-row">
-                              <span class="mf-mono mf-pm-task-id">${esc(liveMatch?.id || reqNum)}</span>
                               <strong class="mf-refine-proposed-title">${esc(item.title)}</strong>
                             </div>
-                            <div class="mf-refine-proposed-criteria">${esc(item.criteria)}</div>
+                            ${oneLineSummary ? `<div class="mf-refine-proposed-criteria">${esc(oneLineSummary)}</div>` : ""}
+                            ${
+                              hasExtraDetail
+                                ? `<details class="mf-refine-task-details">
+                                    <summary>Details</summary>
+                                    <div class="mf-refine-task-details-body">
+                                      ${item.criteria ? `<div><strong>Pass check:</strong> ${esc(item.criteria)}</div>` : ""}
+                                      ${item.verify ? `<div><strong>Live check:</strong> ${esc(item.verify)}</div>` : ""}
+                                      ${
+                                        item.touchedFiles?.length
+                                          ? `<div class="mf-chip-list" style="margin-top:4px;">${item.touchedFiles.slice(0, 6).map((f) => `<span class="mf-chip mf-mono">${esc(shortFile(f))}</span>`).join("")}</div>`
+                                          : ""
+                                      }
+                                    </div>
+                                  </details>`
+                                : ""
+                            }
                           </div>
                           <div class="mf-refine-proposed-meta">
-                            ${item.category ? `<span class="mf-chip">${esc(item.category)}</span>` : ""}
                             <span class="mf-status-pill ${priorityPillClass(item.priority || "high")}">${esc(item.priority || "high")}</span>
                           </div>
                         </div>
@@ -435,9 +575,12 @@ function renderRefinementScreen(
           !isApproved
             ? `
               <div class="mf-refine-notes-wrap">
-                <label class="mf-label" for="fb-refine-spec-notes">
-                  Final Notes or Tweaks <span style="font-weight:400;color:var(--mf-ink-muted);">(Optional)</span>
-                </label>
+                <div class="mf-field-label-row">
+                  <label class="mf-label" for="fb-refine-spec-notes" style="margin-bottom:0;">
+                    Final Notes or Tweaks <span style="font-weight:400;color:var(--mf-ink-muted);">(Optional — type or dictate)</span>
+                  </label>
+                  ${renderDictateButton("fb-refine-spec-notes", "Dictate")}
+                </div>
                 <input
                   type="text"
                   class="mf-input mf-input-compact"
@@ -619,24 +762,21 @@ function renderRefinementScreen(
               .join("")}
           </div>
 
-          ${
-            q.allowCustom !== false
-              ? `
-                <div class="mf-refine-custom-wrap">
-                  <label class="mf-label" for="fb-refine-custom-answer">
-                    Custom Answer or Nuance <span style="font-weight:400;color:var(--mf-ink-muted);">(Optional — combine with an option above or answer in your own words)</span>
-                  </label>
-                  <textarea
-                    class="mf-textarea mf-refine-custom-input"
-                    id="fb-refine-custom-answer"
-                    data-question-id="${esc(q.id)}"
-                    rows="2"
-                    placeholder="Or type your own answer, nuance, or constraint…"
-                  >${esc(customDraft)}</textarea>
-                </div>
-              `
-              : ""
-          }
+          <div class="mf-refine-custom-wrap">
+            <div class="mf-field-label-row">
+              <label class="mf-label" for="fb-refine-custom-answer" style="margin-bottom:0;">
+                ${q.allowCustom !== false ? "Custom Answer or Nuance" : "Additional Notes"} <span style="font-weight:400;color:var(--mf-ink-muted);">(Optional — type or dictate your answer)</span>
+              </label>
+              ${renderDictateButton("fb-refine-custom-answer", "Dictate")}
+            </div>
+            <textarea
+              class="mf-textarea mf-refine-custom-input"
+              id="fb-refine-custom-answer"
+              data-question-id="${esc(q.id)}"
+              rows="2"
+              placeholder="Or type / dictate your own answer, nuance, or constraint…"
+            >${esc(customDraft)}</textarea>
+          </div>
 
           <div class="mf-card-footer">
             <button
@@ -726,9 +866,12 @@ function renderRefinementScreen(
       </div>
 
       <div>
-        <label class="mf-label" for="fb-refine-brief">
-          Task Brief <span style="font-weight:400;color:var(--mf-ink-muted);">(Pre-filled from setup — refine or add context before starting)</span>
-        </label>
+        <div class="mf-field-label-row">
+          <label class="mf-label" for="fb-refine-brief" style="margin-bottom:0;">
+            Task Brief <span style="font-weight:400;color:var(--mf-ink-muted);">(Pre-filled from setup — type or dictate edits before starting)</span>
+          </label>
+          ${renderDictateButton("fb-refine-brief", "Dictate")}
+        </div>
         <textarea
           class="mf-textarea"
           id="fb-refine-brief"
@@ -1047,13 +1190,13 @@ export function renderFeatureBuilderWorkspace(
         </div>
         ${renderLaunchingCard({
           toolBadge: "1. Feature Builder",
-          title: actForFb?.title || `Starting Feature Builder on ${payload.project.projectName || "your project"}…`,
+          title: actForFb?.title || `Turning your prompt into a verified task list…`,
           projectName: payload.project.projectName || "Project",
           platformLabel: payload.project.platformLabel || payload.project.platform,
-          scopeLabel: "6-Gate Adherence",
+          scopeLabel: "Building Task List",
           detail:
             actForFb?.detail ||
-            "Feature Builder is initializing your pre-change baseline and breaking requirements into atomic tasks. Your 2. Tasks PM checklist will populate here automatically.",
+            "Gemini is reading your prompt and codebase, capturing a pre-change baseline, and turning your request into clear tasks in 2. Tasks automatically.",
           elapsed: fmtElapsed(actForFb?.startedAt || doneForFb?.completedAt || wf.confirmedAt),
           canMessage,
           resendBtnId: "btn-fb-start-thread",
@@ -1062,9 +1205,16 @@ export function renderFeatureBuilderWorkspace(
           lastSentNote,
           stale: isStale,
           percent: typeof actForFb?.percent === "number" ? actForFb.percent : null,
-          step: actForFb?.step,
+          step: actForFb?.step || "Breaking your prompt into clear, verifiable tasks…",
           etaText: actForFb?.etaText,
-          steps: actForFb?.steps,
+          steps:
+            Array.isArray(actForFb?.steps) && actForFb.steps.length > 0
+              ? actForFb.steps
+              : [
+                  { label: "Read prompt & codebase context", status: "done" },
+                  { label: "Turn prompt into atomic task list", status: "active" },
+                  { label: "Populate 2. Tasks & start building", status: "pending" },
+                ],
           completedBrief: doneForFb,
           autoSyncing: launchSync.autoSyncing,
           refreshMisses: launchSync.refreshMisses,
@@ -1480,7 +1630,30 @@ export function renderFeatureBuilderWorkspace(
         ? "mf-progress-fill--warning"
         : "mf-progress-fill-success";
 
+  const buildingTaskListNow = Boolean(
+    isPreviousFbContract &&
+      wf.confirmed &&
+      wf.tools.featureBuilder &&
+      (actForFb || refStatus === "skipped" || (refStatus === "approved" && reqs.length === 0))
+  );
+  const taskListProgressBanner = buildingTaskListNow
+    ? `
+      <div class="mf-card mf-fb-taskgen-card" id="fb-turning-prompt-card">
+        ${renderLiveProgressBar({
+          label: actForFb?.title || "Turning your prompt into a verified task list…",
+          detail:
+            actForFb?.detail ||
+            "Gemini is reading your prompt and codebase to create fresh tasks in 2. Tasks. The older contract below is shown for reference only until the new tasks appear.",
+          percent: typeof actForFb?.percent === "number" ? actForFb.percent : null,
+          indeterminate: typeof actForFb?.percent !== "number",
+          elapsed: fmtElapsed(actForFb?.startedAt || wf.confirmedAt),
+        })}
+      </div>
+    `
+    : "";
+
   return `
+    ${taskListProgressBanner}
     <div class="mf-status-hero mf-status-hero--${fbHeroTone}">
       <div class="mf-section-head">
         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">

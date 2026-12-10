@@ -74,6 +74,7 @@ export interface FbRefinementHistoryEntry {
 
 export interface FbRefinementProposedRequirement {
   title: string;
+  summary?: string;
   criteria: string;
   verify: string;
   priority: "critical" | "high" | "medium" | "low" | string;
@@ -88,6 +89,7 @@ export interface FbRefinementSpec {
   edgeCases: string[];
   nonGoals: string[];
   protectedAreas: string[];
+  technicalNotes?: string[];
   proposedRequirements: FbRefinementProposedRequirement[];
   compiledAt?: string | null;
 }

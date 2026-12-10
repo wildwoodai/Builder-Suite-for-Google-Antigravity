@@ -28,6 +28,7 @@ import {
 
 import { fileUriToPath, pickFolderNative } from "./project-detector.mjs";
 import { reapOrphanedBuilderSuiteChrome } from "./pdf-exporter.mjs";
+import { DictationManager } from "./dictation-runner.mjs";
 import {
   BuilderSuiteManager,
   REQUIRED_OPTIMIZER_MODEL,
@@ -299,6 +300,10 @@ async function main() {
     pluginRoot: cfg.pluginRoot,
     dataDir: cfg.dataDir,
     engines,
+  });
+  const dictation = new DictationManager({
+    pluginRoot: cfg.pluginRoot,
+    dataDir: cfg.dataDir,
   });
 
   const server = new McpServer(
@@ -780,13 +785,88 @@ async function main() {
             console.error("[builder-suite_suite] optSetActiveCampaign warning:", optErr?.message || optErr);
           }
         }
+        const rawTool = args.tool || args.stage || "suite";
+        const slugMap = {
+          refine: {
+            title: "Refining your task & preparing the next step…",
+            step: "Studying your codebase and answers to keep questions focused",
+          },
+          interview: {
+            title: "Preparing the next refinement question…",
+            step: "Reviewing your codebase so we only ask what matters",
+          },
+          spec: {
+            title: "Compiling your plain-English plan & task list…",
+            step: "Turning your locked decisions into clear, scannable tasks",
+          },
+          tasks: {
+            title: "Turning your prompt into a verified task list…",
+            step: "Breaking your request into atomic tasks in 2. Tasks",
+          },
+          baseline: {
+            title: "Capturing pre-change baseline…",
+            step: "Recording current layout & working features so nothing regresses",
+          },
+          build: {
+            title: "Building & verifying tasks…",
+            step: "Implementing requirements and checking them live",
+          },
+          verify: {
+            title: "Running live verification checks…",
+            step: "Checking real app behavior and zero regressions",
+          },
+          discover: {
+            title: "Studying codebase & researching lossless wins…",
+            step: "Mapping bottlenecks and evidence-backed targets",
+          },
+          benchmark: {
+            title: "Running & calibrating benchmarks…",
+            step: "Measuring real end-to-end user waits cleanly",
+          },
+          qa: {
+            title: "Running 4-pillar Error Checker audit…",
+            step: "Testing flows, UI adherence, and state invariants",
+          },
+          audit: {
+            title: "Running defensive Security Audit…",
+            step: "Checking static rules, access points, and posture",
+          },
+        };
+        const isSlug = (s) => typeof s === "string" && /^[a-z0-9_-]{2,20}$/.test(s.trim());
+        const rawTitleStr = String(args.title || args.phase || "").trim();
+        const rawStepStr = String(args.step || args.phase || "").trim();
+        const rawDetailStr = String(args.detail || args.message || args.summary || "").trim();
+        const mappedTitle = slugMap[rawTitleStr.toLowerCase()];
+        const mappedStep = slugMap[rawStepStr.toLowerCase()];
+        const humanTitle =
+          !rawTitleStr
+            ? undefined
+            : mappedTitle && !args.done
+              ? mappedTitle.title
+              : isSlug(rawTitleStr) && !args.done
+                ? `${rawTitleStr.charAt(0).toUpperCase()}${rawTitleStr.slice(1).replace(/[-_]+/g, " ")} in progress…`
+                : rawTitleStr;
+        const humanStep =
+          !rawStepStr
+            ? args.done
+              ? "Completed"
+              : "Working…"
+            : mappedStep && !args.done
+              ? mappedStep.step
+              : isSlug(rawStepStr) && !args.done
+                ? `Working on ${rawStepStr.replace(/[-_]+/g, " ")}…`
+                : rawStepStr;
+        const humanDetail =
+          rawDetailStr && rawDetailStr.toLowerCase() !== (humanTitle || "").toLowerCase() && !isSlug(rawDetailStr)
+            ? rawDetailStr
+            : "";
         const normalized = {
           projectPath: resolvedProjectPath,
-          tool: args.tool || args.stage || "suite",
+          tool: rawTool,
           kind: args.kind || (args.done ? "completed" : "working"),
-          title: args.title || args.phase || undefined,
-          step: args.step || args.phase || (args.done ? "Completed" : "Working…"),
-          detail: args.detail || args.message || args.summary || "",
+          title: humanTitle,
+          step: humanStep,
+          detail: humanDetail,
           etaText: args.etaText || "",
           percent: args.percent,
           verdict: args.verdict || undefined,
@@ -1200,35 +1280,131 @@ async function main() {
     }
   );
 
+  // ── UI-ONLY NATIVE VOICE DICTATION TOOLS ─────────────────────────────────
+  server.registerTool(
+    "bs_ui_dictate_start",
+    {
+      title: "Builder Suite UI: Start Native Voice Dictation",
+      description: "Starts local native speech-to-text dictation (macOS Apple Speech on-device) for a Builder Suite input field.",
+      inputSchema: {
+        fieldId: z.string().optional(),
+        locale: z.string().optional(),
+      },
+      _meta: { ui: { visibility: ["app"] } },
+    },
+    async (args = {}) => {
+      try {
+        const res = await dictation.start({ fieldId: args.fieldId || "", locale: args.locale || "" });
+        return {
+          content: [{ type: "text", text: res.ok ? `Dictation started (${res.sessionId}).` : res.message || "Dictation unavailable." }],
+          structuredContent: res,
+        };
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+
+  server.registerTool(
+    "bs_ui_dictate_poll",
+    {
+      title: "Builder Suite UI: Poll Native Voice Dictation",
+      description: "Polls live partial transcript and audio level for an active dictation session.",
+      inputSchema: {
+        sessionId: z.string().min(1),
+      },
+      _meta: { ui: { visibility: ["app"] } },
+    },
+    async (args) => {
+      try {
+        const res = dictation.poll(args.sessionId);
+        return {
+          content: [{ type: "text", text: res.text || "" }],
+          structuredContent: res,
+        };
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+
+  server.registerTool(
+    "bs_ui_dictate_stop",
+    {
+      title: "Builder Suite UI: Stop Native Voice Dictation",
+      description: "Stops an active dictation session cleanly, releases the microphone, and returns the final transcript.",
+      inputSchema: {
+        sessionId: z.string().optional(),
+      },
+      _meta: { ui: { visibility: ["app"] } },
+    },
+    async (args = {}) => {
+      try {
+        const res = await dictation.stop(args.sessionId || "");
+        return {
+          content: [{ type: "text", text: res.finalText || "" }],
+          structuredContent: res,
+        };
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+
   server.registerTool(
     "fb_finalize_refinement",
     {
       title: "Feature Builder: Compile Final Refined Task Spec",
       description:
-        "Compiles all locked Grill Me+ decisions, edge cases, explicit non-goals, protected areas (for Gates G5-G6), and proposed atomic requirements into a reviewable Refined Task Spec ready for 1-click user approval.",
+        "Compiles all locked Grill Me+ decisions, edge cases, explicit non-goals, protected areas (for Gates G5-G6), and proposed atomic tasks into a scannable, plain-English Refined Task Spec for 1-click user approval. STRICT READABILITY RULE: Write goal, decisions, edgeCases, nonGoals, protectedAreas, and task summaries in crisp plain English (short 1-line bullets, <= 110 chars each, zero raw file paths, HTTP status codes, API routes, or internal variable names). Put low-level filenames, routes, headers, and API details in `technicalNotes` so the user gets an effortless high-level review while Gemini retains full engineering precision.",
       inputSchema: {
-        title: z.string().optional().describe("Short task contract title for the Refined Task Spec."),
-        goal: z.string().min(1).describe("Concise plain-English goal statement synthesizing the task."),
-        decisions: z.array(z.string()).optional().describe("Locked architectural, UX, and behavioral decisions."),
-        edgeCases: z.array(z.string()).optional().describe("Edge cases and error-handling rules to cover."),
-        nonGoals: z.array(z.string()).optional().describe("Explicit out-of-scope items (Non-Goals)."),
+        title: z.string().optional().describe("Short plain-English feature title (<= 75 chars)."),
+        goal: z
+          .string()
+          .min(1)
+          .describe(
+            "1–2 crisp plain-English sentences (<= 180 chars) describing what the user gets — no code paths, HTTP codes, or internal variable names."
+          ),
+        decisions: z
+          .array(z.string())
+          .optional()
+          .describe("3–5 short plain-English bullets (<= 110 chars each, e.g. 'Voice notes: Record right inside Event Story and append text.') — no jargon walls."),
+        edgeCases: z
+          .array(z.string())
+          .optional()
+          .describe("3–5 short plain-English safety/error bullets (<= 110 chars each, e.g. 'Bad links: Show a friendly message if the URL is not a valid YouTube link.')."),
+        nonGoals: z
+          .array(z.string())
+          .optional()
+          .describe("2–4 short plain-English out-of-scope bullets (<= 90 chars each)."),
         protectedAreas: z
           .array(z.string())
           .optional()
-          .describe("Existing UI or feature areas that must NOT break (feeds Gates G5-G6)."),
+          .describe("2–5 short plain-English existing features/screens that must NOT break (feeds Gates G5-G6)."),
+        technicalNotes: z
+          .array(z.string())
+          .optional()
+          .describe("Optional implementation-level notes (exact file paths, API routes, HTTP codes, headers, quotas) shown collapsed by default for Gemini & developers."),
         proposedRequirements: z
           .array(
             z.object({
-              title: z.string().min(1),
-              criteria: z.string().min(1),
-              verify: z.string().min(1),
+              title: z.string().min(1).describe("Short plain-English task title (<= 70 chars)."),
+              summary: z
+                .string()
+                .optional()
+                .describe("1 short plain-English sentence (<= 110 chars) explaining what this task delivers to the user."),
+              criteria: z
+                .string()
+                .min(1)
+                .describe("Clear objective pass criteria (keep concise; if technical, also provide plain-English `summary`)."),
+              verify: z.string().min(1).describe("How Gemini will verify this task live at runtime."),
               priority: z.enum(["critical", "high", "medium", "low"]).optional(),
               category: z.string().optional(),
               touchedFiles: z.array(z.string()).optional(),
             })
           )
           .min(1)
-          .describe("Atomic proposed requirements that will seed REQ-01..REQ-N upon user approval."),
+          .describe("Atomic proposed tasks that will seed REQ-01..REQ-N upon user approval."),
         branches: z
           .array(
             z.object({

@@ -836,11 +836,18 @@ function computePayloadFingerprint(payload: SuitePayload | null): string {
     return JSON.stringify({
       project: payload.project,
       workflow: payload.workflow,
-      activity: payload.activity,
+      activity: payload.activity ? { ...payload.activity, updatedAt: "" } : null,
       lastCompletedActivity: payload.lastCompletedActivity,
       agentNote: payload.agentNote,
       resumePromptToken: payload.resumePrompt?.token || "",
-      featureBuilder: payload.featureBuilder,
+      featureBuilder: payload.featureBuilder
+        ? {
+            ...payload.featureBuilder,
+            refinement: payload.featureBuilder.refinement
+              ? { ...payload.featureBuilder.refinement, updatedAt: "" }
+              : null,
+          }
+        : null,
       optimizer: payload.optimizer
         ? {
             ...payload.optimizer,
@@ -856,6 +863,330 @@ function computePayloadFingerprint(payload: SuitePayload | null): string {
   } catch {
     return String(Date.now());
   }
+}
+
+// ============================================================================
+// FOCUS-SAFE EDITING GUARD & NATIVE / WEB VOICE DICTATION CONTROLLER
+// ============================================================================
+let deferredRenderAfterBlur = false;
+let blurFlushBound = false;
+
+interface DictationClientState {
+  active: boolean;
+  starting: boolean;
+  mode: "none" | "native" | "web-speech";
+  targetId: string;
+  sessionId: string;
+  baseText: string;
+  lastTranscript: string;
+  startedAt: number;
+  pollTimer: number | null;
+  tickTimer: number | null;
+  webRec: any;
+  rms: number;
+}
+
+const dictationState: DictationClientState = {
+  active: false,
+  starting: false,
+  mode: "none",
+  targetId: "",
+  sessionId: "",
+  baseText: "",
+  lastTranscript: "",
+  startedAt: 0,
+  pollTimer: null,
+  tickTimer: null,
+  webRec: null,
+  rms: 0,
+};
+
+function isUserActivelyEditingText(): boolean {
+  if (dictationState.active || dictationState.starting) return true;
+  const el = document.activeElement as HTMLElement | null;
+  if (!el) return false;
+  const tag = el.tagName;
+  if (tag === "TEXTAREA" || tag === "SELECT") return true;
+  if (tag === "INPUT") {
+    const t = ((el as HTMLInputElement).type || "text").toLowerCase();
+    return !["checkbox", "radio", "button", "submit", "reset", "hidden"].includes(t);
+  }
+  return Boolean(el.isContentEditable);
+}
+
+function renderStatusRegionInPlace(): void {
+  const slot = document.getElementById("bs-live-status-region");
+  if (!slot) return;
+  slot.innerHTML = `${renderActionFeedbackBanner()}${renderActivityStrip()}`;
+  document.getElementById("btn-dismiss-feedback")?.addEventListener("click", () => {
+    uiState.feedbackBanner = null;
+    renderStatusRegionInPlace();
+    syncLivePolling();
+  });
+}
+
+function joinDictatedText(base: string, spoken: string): string {
+  const cleanSpoken = String(spoken || "").trim();
+  if (!cleanSpoken) return base;
+  const trimmedBase = String(base || "").trimEnd();
+  if (!trimmedBase) return cleanSpoken;
+  const sep = /[\s\n]$/.test(base) ? "" : " ";
+  return `${trimmedBase}${sep}${cleanSpoken}`;
+}
+
+function applyDictationToField(targetId: string, text: string): void {
+  const el = document.getElementById(targetId) as HTMLTextAreaElement | HTMLInputElement | null;
+  if (!el) return;
+  const combined = joinDictatedText(dictationState.baseText, text);
+  if (el.value !== combined) {
+    el.value = combined;
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+    if (el instanceof HTMLTextAreaElement) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }
+}
+
+function syncDictationButtonsInPlace(): void {
+  document.querySelectorAll<HTMLButtonElement>("button[data-dictate-target]").forEach((btn) => {
+    const id = btn.dataset.dictateTarget || "";
+    const isMe = Boolean(id && id === dictationState.targetId && (dictationState.active || dictationState.starting));
+    const iconEl = btn.querySelector<HTMLElement>(".mf-dictate-icon");
+    const labelEl = btn.querySelector<HTMLElement>(".mf-dictate-label");
+    btn.classList.toggle("mf-dictate-btn--listening", isMe && dictationState.active);
+    btn.classList.toggle("mf-dictate-btn--starting", isMe && dictationState.starting && !dictationState.active);
+    btn.setAttribute("aria-pressed", isMe ? "true" : "false");
+    btn.style.setProperty("--mic-level", isMe && dictationState.active ? String(Math.max(0.18, dictationState.rms)) : "0");
+    if (iconEl) {
+      iconEl.innerHTML = isMe && dictationState.active ? ICONS.micStop : ICONS.mic;
+    }
+    if (labelEl) {
+      if (isMe && dictationState.starting && !dictationState.active) {
+        labelEl.textContent = "Starting mic…";
+      } else if (isMe && dictationState.active) {
+        const sec = Math.max(0, Math.floor((Date.now() - dictationState.startedAt) / 1000));
+        const mm = Math.floor(sec / 60);
+        const ss = String(sec % 60).padStart(2, "0");
+        labelEl.textContent = `Stop · ${mm}:${ss}`;
+      } else {
+        labelEl.textContent = "Dictate";
+      }
+    }
+  });
+}
+
+function clearDictationTimers(): void {
+  if (dictationState.pollTimer !== null) {
+    clearInterval(dictationState.pollTimer);
+    dictationState.pollTimer = null;
+  }
+  if (dictationState.tickTimer !== null) {
+    clearInterval(dictationState.tickTimer);
+    dictationState.tickTimer = null;
+  }
+}
+
+async function stopActiveDictation(silent = false): Promise<void> {
+  const prevMode = dictationState.mode;
+  const prevTarget = dictationState.targetId;
+  const prevSession = dictationState.sessionId;
+  const prevWebRec = dictationState.webRec;
+
+  clearDictationTimers();
+  dictationState.active = false;
+  dictationState.starting = false;
+  dictationState.mode = "none";
+  dictationState.sessionId = "";
+  dictationState.webRec = null;
+  dictationState.rms = 0;
+
+  if (prevMode === "web-speech" && prevWebRec) {
+    try {
+      prevWebRec.onend = null;
+      prevWebRec.onerror = null;
+      prevWebRec.stop();
+    } catch {
+      // ignore
+    }
+  } else if (prevMode === "native" && prevSession && uiState.canServerTools) {
+    try {
+      const res = await callServer("bs_ui_dictate_stop", { sessionId: prevSession });
+      const finalTxt = String(res?.finalText || res?.text || dictationState.lastTranscript || "").trim();
+      if (finalTxt && prevTarget) {
+        applyDictationToField(prevTarget, finalTxt);
+      }
+    } catch {
+      // ignore stop errors
+    }
+  }
+
+  dictationState.targetId = "";
+  dictationState.lastTranscript = "";
+  syncDictationButtonsInPlace();
+  if (!silent && prevTarget) {
+    const el = document.getElementById(prevTarget) as HTMLTextAreaElement | HTMLInputElement | null;
+    if (el) el.focus({ preventScroll: true });
+  }
+  if (deferredRenderAfterBlur && !isUserActivelyEditingText()) {
+    deferredRenderAfterBlur = false;
+    render();
+  }
+}
+
+function startWebSpeechFallback(targetId: string): boolean {
+  const SpeechCtor = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
+  if (!SpeechCtor) return false;
+  try {
+    const rec = new SpeechCtor();
+    rec.continuous = true;
+    rec.interimResults = true;
+    rec.lang = navigator.language || "en-US";
+    let committed = "";
+
+    rec.onstart = () => {
+      dictationState.active = true;
+      dictationState.starting = false;
+      dictationState.mode = "web-speech";
+      dictationState.startedAt = Date.now();
+      dictationState.rms = 0.45;
+      syncDictationButtonsInPlace();
+      dictationState.tickTimer = window.setInterval(() => {
+        if (dictationState.active) syncDictationButtonsInPlace();
+      }, 500);
+    };
+
+    rec.onresult = (ev: any) => {
+      let interim = "";
+      for (let i = ev.resultIndex; i < ev.results.length; i++) {
+        const chunk = ev.results[i]?.[0]?.transcript || "";
+        if (ev.results[i]?.isFinal) committed = joinDictatedText(committed, chunk);
+        else interim += chunk;
+      }
+      const full = joinDictatedText(committed, interim);
+      dictationState.lastTranscript = full;
+      dictationState.rms = interim ? 0.85 : 0.35;
+      applyDictationToField(targetId, full);
+      syncDictationButtonsInPlace();
+    };
+
+    rec.onerror = (ev: any) => {
+      const code = String(ev?.error || "");
+      stopActiveDictation(true);
+      if (code === "not-allowed" || code === "service-not-allowed") {
+        showToast("Microphone blocked in webview — enable macOS Microphone for Antigravity or press Fn twice to dictate.", "error");
+      } else if (code !== "aborted" && code !== "no-speech") {
+        showToast(`Voice dictation stopped (${code || "unavailable"}). Tip: press Fn twice for macOS Dictation.`, "error");
+      }
+    };
+
+    rec.onend = () => {
+      if (dictationState.active && dictationState.mode === "web-speech") {
+        stopActiveDictation(true);
+      }
+    };
+
+    dictationState.webRec = rec;
+    rec.start();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function toggleDictationForField(targetId: string): Promise<void> {
+  if (!targetId) return;
+  if ((dictationState.active || dictationState.starting) && dictationState.targetId === targetId) {
+    await stopActiveDictation(false);
+    return;
+  }
+  if (dictationState.active || dictationState.starting) {
+    await stopActiveDictation(true);
+  }
+
+  const field = document.getElementById(targetId) as HTMLTextAreaElement | HTMLInputElement | null;
+  if (!field) return;
+  field.focus({ preventScroll: true });
+
+  dictationState.starting = true;
+  dictationState.targetId = targetId;
+  dictationState.baseText = field.value || "";
+  dictationState.lastTranscript = "";
+  dictationState.startedAt = Date.now();
+  syncDictationButtonsInPlace();
+
+  // Primary path: native local MCP server dictation (macOS Apple Speech on-device — works inside sandboxed MCP iframes!)
+  if (uiState.canServerTools) {
+    try {
+      const res = await callServer("bs_ui_dictate_start", {
+        fieldId: targetId,
+        locale: navigator.language || "en-US",
+      });
+      if (res?.ok && res.sessionId) {
+        dictationState.starting = false;
+        dictationState.active = true;
+        dictationState.mode = "native";
+        dictationState.sessionId = String(res.sessionId);
+        dictationState.startedAt = Date.now();
+        dictationState.rms = Number(res.rms || 0.25);
+        syncDictationButtonsInPlace();
+        showToast(res.onDevice ? "Listening (on-device macOS Speech) — click Stop when done." : "Listening — click Stop when done.", "success");
+
+        let pollBusy = false;
+        dictationState.pollTimer = window.setInterval(async () => {
+          if (!dictationState.active || dictationState.mode !== "native" || pollBusy) return;
+          pollBusy = true;
+          try {
+            const st = await callServer("bs_ui_dictate_poll", { sessionId: dictationState.sessionId });
+            if (!dictationState.active) return;
+            if (st?.text) {
+              dictationState.lastTranscript = String(st.text);
+              applyDictationToField(targetId, dictationState.lastTranscript);
+            }
+            if (typeof st?.rms === "number") {
+              dictationState.rms = st.rms;
+            }
+            syncDictationButtonsInPlace();
+            if (st?.active === false) {
+              if (st.errorMessage && !st.finalText) {
+                showToast(String(st.errorMessage), "error");
+              }
+              await stopActiveDictation(true);
+            }
+          } catch {
+            // keep listening on transient poll error
+          } finally {
+            pollBusy = false;
+          }
+        }, 320);
+
+        dictationState.tickTimer = window.setInterval(() => {
+          if (dictationState.active) syncDictationButtonsInPlace();
+        }, 500);
+        return;
+      }
+
+      // If native returned an explicit macOS permission denial, surface the actionable fix instead of silent failure
+      if (res?.code === "MIC_DENIED" || res?.code === "SPEECH_DENIED") {
+        dictationState.starting = false;
+        dictationState.targetId = "";
+        syncDictationButtonsInPlace();
+        showToast(String(res.message || "Enable Microphone & Speech Recognition in macOS System Settings, or press Fn twice."), "error");
+        return;
+      }
+    } catch {
+      // fall through cleanly to Web Speech API fallback
+    }
+  }
+
+  // Secondary path: browser Web Speech API (Chrome / Edge / standalone preview / non-macOS)
+  if (startWebSpeechFallback(targetId)) {
+    return;
+  }
+
+  dictationState.starting = false;
+  dictationState.targetId = "";
+  syncDictationButtonsInPlace();
+  showToast("Voice dictation isn't enabled in this window yet — press Fn twice to use macOS Dictation right inside this box.", "default");
 }
 
 function parseSecExtraUrls(raw: string): string[] {
@@ -1394,6 +1725,63 @@ function syncDraftsFromPayload(payload: SuitePayload, forceScreen = false, pinPr
   reconcileFeedbackBannerWithPayload(payload);
 }
 
+function humanizeProgressBannerText(
+  rawTitle: string | undefined,
+  rawStep: string | undefined,
+  rawDetail: string | undefined,
+  fallbackTitle: string,
+  fallbackDetail: string
+): { title: string; detail: string } {
+  const isRawSlug = (s: string) => /^[a-z0-9_-]{1,22}$/.test(s);
+  const slugTitles: Record<string, { title: string; detail: string }> = {
+    refine: {
+      title: "Refining your task & preparing the next step…",
+      detail: "Gemini is checking your codebase and your answer to keep the next step crisp.",
+    },
+    interview: {
+      title: "Preparing the next refinement question…",
+      detail: "Studying your repo first so you never get asked anything already answered in code.",
+    },
+    spec: {
+      title: "Compiling your plain-English plan & task list…",
+      detail: "Turning your locked choices into short readable bullets and planned build steps.",
+    },
+    tasks: {
+      title: "Turning your prompt into a verified task list…",
+      detail: "Breaking your request into clear tasks in 2. Tasks automatically.",
+    },
+    baseline: {
+      title: "Capturing your pre-change baseline…",
+      detail: "Saving current layout & working features so nothing regresses while building.",
+    },
+    build: {
+      title: "Building & verifying tasks…",
+      detail: "Watch live spinners and green checkmarks update in 2. Tasks below.",
+    },
+  };
+  const t = String(rawTitle || "").trim();
+  const s = String(rawStep || "").trim();
+  const d = String(rawDetail || "").trim();
+  const tSlug = slugTitles[t.toLowerCase()];
+  const sSlug = slugTitles[s.toLowerCase()];
+
+  // Never overwrite a rich human-readable fallback title with a cryptic 1-word slug like "refine"
+  let nextTitle = fallbackTitle;
+  if (t && !isRawSlug(t)) nextTitle = t;
+  else if (tSlug && (!fallbackTitle || isRawSlug(fallbackTitle))) nextTitle = tSlug.title;
+
+  let nextDetail = fallbackDetail;
+  if (d && !isRawSlug(d) && d.toLowerCase() !== nextTitle.toLowerCase()) nextDetail = d;
+  else if (s && !isRawSlug(s) && s.toLowerCase() !== nextTitle.toLowerCase()) nextDetail = s;
+  else if (sSlug && (!fallbackDetail || isRawSlug(fallbackDetail) || fallbackDetail.toLowerCase() === nextTitle.toLowerCase())) {
+    nextDetail = sSlug.detail;
+  } else if (nextDetail.toLowerCase() === nextTitle.toLowerCase()) {
+    nextDetail = "Live progress updates here automatically.";
+  }
+
+  return { title: nextTitle, detail: nextDetail };
+}
+
 function reconcileFeedbackBannerWithPayload(payload: SuitePayload | null): void {
   const fb = uiState.feedbackBanner;
   if (!fb || !fb.working || !payload) return;
@@ -1402,13 +1790,64 @@ function reconcileFeedbackBannerWithPayload(payload: SuitePayload | null): void 
   const targetTool = fb.tool || uiState.screen;
   const createdAt = fb.createdAt || 0;
 
-  // If the server reports active work for this tool, record that we observed the live run and update live status
+  // Feature Builder refinement & prompt-to-task-list transitions: immediately clear/complete waiting banners
+  // so stale "Answer Recorded ✓" bars NEVER linger over the next question or trigger background polling while typing!
+  if (targetTool === "feature-builder" || uiState.screen === "feature-builder") {
+    const ref = payload.featureBuilder?.refinement;
+    const refStatus = ref?.status || "idle";
+    const isRefineWaitBanner =
+      /answer recorded|compiling spec|interview|reopened|refin/i.test(`${fb.badge} ${fb.title}`);
+    if (isRefineWaitBanner && refStatus === "interviewing" && !ref?.awaitingAgent && ref?.pendingQuestion) {
+      uiState.feedbackBanner = null;
+      return;
+    }
+    if (isRefineWaitBanner && refStatus === "spec-ready" && ref?.spec) {
+      uiState.feedbackBanner = {
+        tone: "success",
+        badge: "Plan Ready ✓",
+        title: "Your plain-English plan & build steps are ready for review",
+        detail: "Scan the bullets below and click 'Approve Spec & Start Building →' when ready.",
+        working: false,
+        completedPercent: 100,
+        createdAt,
+        tool: "feature-builder",
+        sawActiveRun: true,
+      };
+      return;
+    }
+    const isTaskGenBanner = /creating tasks|turning your prompt|building started/i.test(`${fb.badge} ${fb.title}`);
+    const fbLedger = payload.featureBuilder?.ledger;
+    const fbLedgerTs = Date.parse(fbLedger?.updatedAt || fbLedger?.createdAt || "") || 0;
+    if (
+      isTaskGenBanner &&
+      payload.featureBuilder?.hasContract &&
+      (fbLedger?.requirements?.length || 0) > 0 &&
+      (fbLedgerTs >= createdAt - 3000 || !act?.active)
+    ) {
+      const cnt = fbLedger.requirements.length;
+      uiState.feedbackBanner = {
+        tone: "success",
+        badge: "Tasks Ready ✓",
+        title: `Created ${cnt} task${cnt === 1 ? "" : "s"} in 2. Tasks — live verification active`,
+        detail: "Watch green checkmarks and active spinners update automatically as each task completes.",
+        working: false,
+        completedPercent: 100,
+        createdAt,
+        tool: "feature-builder",
+        sawActiveRun: true,
+      };
+      return;
+    }
+  }
+
+  // If the server reports active work for this tool, record that we observed the live run and update live status cleanly
   if (act?.active) {
     if (!act.tool || act.tool === "suite" || act.tool === targetTool || act.tool === uiState.screen) {
       fb.sawActiveRun = true;
       if (typeof act.percent === "number" && Number.isFinite(act.percent) && act.percent > 0 && act.percent < 100) {
-        fb.title = act.title || fb.title;
-        fb.detail = act.step || act.detail || fb.detail;
+        const clean = humanizeProgressBannerText(act.title, act.step, act.detail, fb.title, fb.detail);
+        fb.title = clean.title;
+        fb.detail = clean.detail;
       }
     }
     return;
@@ -1844,7 +2283,9 @@ function syncLivePolling(): void {
               uiState.launchRefreshMisses = Math.max(uiState.launchRefreshMisses, 1);
             }
           }
+          const prevPageKey = getActivePageKey();
           syncDraftsFromPayload(res, false, false);
+          const nextPageKey = getActivePageKey();
           const nextRefQId = res.featureBuilder?.refinement?.pendingQuestion?.id || "";
           const nextRefStatus = res.featureBuilder?.refinement?.status || "idle";
           const nextBenchStatus = res.optimizer?.customBenchmark?.status || "idle";
@@ -1855,7 +2296,7 @@ function syncLivePolling(): void {
           } else if (nextRefQId && nextRefQId !== prevRefQId) {
             showToast("Next refinement question is ready ✓", "success");
           } else if (nextRefStatus === "spec-ready" && prevRefStatus !== "spec-ready") {
-            showToast("Refined Task Spec ready for review ✓", "success");
+            showToast("Plain-English task plan is ready for review ✓", "success");
           } else if (
             (!prevFb && res.featureBuilder?.hasContract) ||
             (!prevOpt && res.optimizer?.has_campaign) ||
@@ -1871,7 +2312,16 @@ function syncLivePolling(): void {
               "success"
             );
           }
-          render();
+          // CRITICAL FOCUS PROTECTION: Never blow away root.innerHTML while the user is actively typing or dictating
+          // on the same page! Surgically update ONLY the live status region and defer full redraw until blur.
+          if (isUserActivelyEditingText() && nextPageKey === prevPageKey) {
+            deferredRenderAfterBlur = true;
+            renderStatusRegionInPlace();
+            syncLivePolling();
+          } else {
+            deferredRenderAfterBlur = false;
+            render();
+          }
         }
       } catch (err) {
         if (err instanceof Error && err.message) {
@@ -2744,22 +3194,28 @@ function renderActionFeedbackBanner(): string {
     fb.working && liveAct?.active && typeof liveAct.percent === "number" && Number.isFinite(liveAct.percent)
       ? Math.max(4, Math.min(100, Math.round(liveAct.percent!)))
       : null;
+  const cleanBanner = humanizeProgressBannerText(fb.title, "", fb.detail, fb.title, fb.detail);
+  const displayTitle = cleanBanner.title;
+  const displayDetail =
+    cleanBanner.detail && cleanBanner.detail.toLowerCase() !== displayTitle.toLowerCase() ? cleanBanner.detail : "";
+  const elapsedLabel = fb.working && fb.createdAt ? fmtElapsed(new Date(fb.createdAt).toISOString()) : "";
   return `
     <div class="mf-action-feedback-bar ${barCls}" role="status" aria-live="polite"${fb.working ? ' aria-busy="true"' : ""}>
       <div class="mf-action-feedback-body">
         <div class="mf-action-feedback-head">
           ${fb.working ? `<span class="mf-pulse-dot" aria-hidden="true" role="presentation"></span>` : ""}
           <span class="mf-status-pill ${pillCls}">${esc(fb.badge)}</span>
-          <span class="mf-action-feedback-title">${esc(fb.title)}</span>
+          <span class="mf-action-feedback-title">${esc(displayTitle)}</span>
+          ${elapsedLabel ? `<span class="mf-action-feedback-elapsed" data-live-elapsed="true" data-elapsed-prefix="">${esc(elapsedLabel)}</span>` : ""}
         </div>
-        <div class="mf-action-feedback-detail">${esc(fb.detail)}</div>
+        ${displayDetail ? `<div class="mf-action-feedback-detail">${esc(displayDetail)}</div>` : ""}
         ${
           isCompleteBar
-            ? `<div class="mf-progress-track mf-progress-track--complete" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="100" aria-label="${esc(fb.title)}" style="margin-top:6px;">
+            ? `<div class="mf-progress-track mf-progress-track--complete" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="100" aria-label="${esc(displayTitle)}" style="margin-top:8px;">
                 <div class="mf-progress-fill mf-progress-fill--complete" style="width:100%;"></div>
               </div>`
             : fb.working
-              ? `<div class="mf-progress-track mf-progress-track--live" role="progressbar" aria-valuemin="0" aria-valuemax="100"${livePct !== null ? ` aria-valuenow="${livePct}"` : ""} aria-busy="true" aria-label="${esc(fb.title)}" style="margin-top:6px;">
+              ? `<div class="mf-progress-track mf-progress-track--live" role="progressbar" aria-valuemin="0" aria-valuemax="100"${livePct !== null ? ` aria-valuenow="${livePct}"` : ""} aria-busy="true" aria-label="${esc(displayTitle)}" style="margin-top:8px;">
                   ${
                     livePct !== null
                       ? `<div class="mf-progress-fill mf-progress-fill--animated" style="width:${livePct}%;"></div>`
@@ -2769,7 +3225,7 @@ function renderActionFeedbackBanner(): string {
               : ""
         }
       </div>
-      <button type="button" class="mf-icon-btn" id="btn-dismiss-feedback" aria-label="Dismiss status notice">✕</button>
+      <button type="button" class="mf-icon-btn mf-action-feedback-close" id="btn-dismiss-feedback" aria-label="Dismiss status notice">✕</button>
     </div>
   `;
 }
@@ -2941,9 +3397,20 @@ function render(): void {
   const root = document.getElementById("app");
   if (!root) return;
 
-  // Preserve current scroll position and any live-expanded Research Dossier accordions before re-rendering DOM!
+  // Preserve current scroll position, active text-field focus/caret, and live-expanded accordions before re-rendering DOM!
   const prevScrollX = window.scrollX;
   const prevScrollY = window.scrollY;
+  const activeElBefore = document.activeElement as HTMLInputElement | HTMLTextAreaElement | null;
+  const savedFocus =
+    activeElBefore &&
+    activeElBefore.id &&
+    (activeElBefore.tagName === "TEXTAREA" || activeElBefore.tagName === "INPUT")
+      ? {
+          id: activeElBefore.id,
+          start: typeof activeElBefore.selectionStart === "number" ? activeElBefore.selectionStart : null,
+          end: typeof activeElBefore.selectionEnd === "number" ? activeElBefore.selectionEnd : null,
+        }
+      : null;
   const liveResearchEls = document.querySelectorAll<HTMLDetailsElement>("details[data-research-id]");
   if (liveResearchEls.length > 0 && uiState.opt.researchAccordionTouched) {
     liveResearchEls.forEach((el) => {
@@ -3087,8 +3554,10 @@ function render(): void {
 
           <div class="mf-content-moat">
             <main class="mf-content-pane">
-              ${renderActionFeedbackBanner()}
-              ${renderActivityStrip()}
+              <div id="bs-live-status-region">
+                ${renderActionFeedbackBanner()}
+                ${renderActivityStrip()}
+              </div>
               ${mainContent}
             </main>
           </div>
@@ -3142,7 +3611,23 @@ function render(): void {
   }
 
   bindEvents();
+  syncDictationButtonsInPlace();
   syncLivePolling();
+
+  // Restore focus & caret selection if the user was editing the exact same input across a non-navigation redraw
+  if (savedFocus && !shouldScrollTop) {
+    const restored = document.getElementById(savedFocus.id) as HTMLInputElement | HTMLTextAreaElement | null;
+    if (restored && document.activeElement !== restored) {
+      restored.focus({ preventScroll: true });
+      if (savedFocus.start !== null && savedFocus.end !== null) {
+        try {
+          restored.setSelectionRange(savedFocus.start, savedFocus.end);
+        } catch {
+          // ignore non-selectable input types
+        }
+      }
+    }
+  }
 
   // Horizontally center active step/tab inside narrow scrollable ribbons without moving vertical scroll
   document.querySelectorAll<HTMLElement>(".mf-journey-steps, .mf-pill-track").forEach((strip) => {
@@ -3570,8 +4055,29 @@ function bindEvents(): void {
   });
   document.getElementById("btn-dismiss-feedback")?.addEventListener("click", () => {
     uiState.feedbackBanner = null;
-    render();
+    renderStatusRegionInPlace();
+    syncLivePolling();
   });
+
+  // Bind all voice dictation buttons (Setup brief, Refine brief, every Interview question, Spec notes)
+  document.querySelectorAll<HTMLButtonElement>("button[data-dictate-target]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const targetId = btn.dataset.dictateTarget || "";
+      if (targetId) void toggleDictationForField(targetId);
+    });
+  });
+
+  if (!blurFlushBound) {
+    blurFlushBound = true;
+    document.addEventListener("focusout", () => {
+      setTimeout(() => {
+        if (deferredRenderAfterBlur && !isUserActivelyEditingText()) {
+          deferredRenderAfterBlur = false;
+          render();
+        }
+      }, 120);
+    });
+  }
 
   // ── SCREEN 1 EVENTS ───────────────────────────────────────────────────────
   document.getElementById("details-project-source")?.addEventListener("toggle", (e) => {
@@ -4333,13 +4839,14 @@ function bindEvents(): void {
           const outcome = await sendThreadMessage(skipPrompt, "workflow-launch");
           if (outcome === "sent") {
             setFeedbackBanner(
-              "success",
-              "Building Started ✓",
-              `Skipped refinement — Gemini is starting 1. Feature Builder on ${p.project.projectName}`,
-              "Your 2. Tasks PM to-do list will populate automatically with live spinners and green checkmarks as each task is verified.",
-              true
+              "royal",
+              "Creating Task List…",
+              "Turning your prompt into a verified task list…",
+              "Gemini is reading your prompt and codebase to populate 2. Tasks automatically with live progress indicators.",
+              true,
+              { tool: "feature-builder" }
             );
-            showToast("Skipped refinement — started Feature Builder ✓", "success");
+            showToast("Turning your prompt into tasks in 2. Tasks ✓", "success");
           }
           return outcome === "sent" || outcome === "deduped";
         } catch (err) {
@@ -4453,7 +4960,7 @@ function bindEvents(): void {
             `[Feature Builder Refinement · Answer to Question #${qNum}${q.branchTitle ? ` (${q.branchTitle})` : ""}]`,
             `- Question: ${q.question}`,
             `- User Answer: ${answerParts.join(" · ")}`,
-            `\nPlease inspect any newly relevant files if needed, update the design-tree branches, and either push the next single codebase-grounded question via \`fb_ask_refinement_question\` (if meaningful ambiguity remains) OR compile the Refined Task Spec via \`fb_finalize_refinement\` (with \`decisions\`, \`edgeCases\`, \`nonGoals\`, \`protectedAreas\`, and atomic \`proposedRequirements\`), then refresh \`open_builder_suite({ screen: "feature-builder", subview: "refine" })\`.`,
+            `\nPlease inspect any newly relevant files if needed, update the design-tree branches, and either push the next single codebase-grounded question via \`fb_ask_refinement_question\` (if meaningful ambiguity remains) OR compile the Refined Task Spec via \`fb_finalize_refinement\` (IMPORTANT: write \`goal\`, \`decisions\`, \`edgeCases\`, \`nonGoals\`, \`protectedAreas\`, and each task's \`summary\` as **short, plain-English bullets <= 110 chars each with zero raw filenames, HTTP status codes, or variable names**; put low-level routes/files/codes in \`technicalNotes\`), then refresh \`open_builder_suite({ screen: "feature-builder", subview: "refine" })\`.`,
           ].join("\n");
 
           const outcome = await sendThreadMessage(prompt);
@@ -4461,9 +4968,10 @@ function bindEvents(): void {
             setFeedbackBanner(
               "royal",
               "Answer Recorded ✓",
-              `Sent answer for Question #${qNum} — Gemini is preparing the next step`,
-              "Either the next refinement question or your compiled Refined Task Spec will appear right here automatically.",
-              true
+              `Preparing the next step after Question #${qNum}…`,
+              "Your next question or plain-English plan summary will appear right here automatically.",
+              true,
+              { tool: "feature-builder" }
             );
             showToast(`Submitted answer for Question #${qNum} ✓`, "success");
           }
@@ -4500,18 +5008,19 @@ function bindEvents(): void {
           const prompt = [
             `[Feature Builder Refinement · Stop Asking & Compile Spec Now]`,
             `I have answered enough questions — please stop asking further refinement questions immediately.`,
-            `Call \`fb_finalize_refinement\` now using all locked decisions from my answers (plus explicit, sensible codebase-grounded defaults for any remaining minor branches), including concrete \`decisions\`, \`edgeCases\`, \`nonGoals\`, \`protectedAreas\`, and atomic \`proposedRequirements\`, then refresh \`open_builder_suite({ screen: "feature-builder", subview: "refine" })\`.`,
+            `Call \`fb_finalize_refinement\` now using all locked decisions from my answers (plus sensible codebase-grounded defaults for any minor branches). IMPORTANT: Write \`goal\`, \`decisions\`, \`edgeCases\`, \`nonGoals\`, \`protectedAreas\`, and each task's \`summary\` as **short, plain-English bullets (<= 110 chars each, zero raw file paths, HTTP status codes, or variable names)** so the plan is easy to scan; put implementation file paths, routes, and HTTP codes into \`technicalNotes\`. Then refresh \`open_builder_suite({ screen: "feature-builder", subview: "refine" })\`.`,
           ].join("\n");
           const outcome = await sendThreadMessage(prompt);
           if (outcome === "sent") {
             setFeedbackBanner(
               "royal",
-              "Compiling Spec…",
-              "Asked Gemini to lock your Refined Task Spec now",
-              "Your structured spec and proposed task list will appear right here automatically for 1-click approval.",
-              true
+              "Building Your Plan…",
+              "Turning your answers into a plain-English plan & task list…",
+              "Your readable bullet summary and planned steps will appear right here automatically for 1-click approval.",
+              true,
+              { tool: "feature-builder" }
             );
-            showToast("Compiling your Refined Task Spec now ✓", "success");
+            showToast("Compiling your plain-English plan now ✓", "success");
           }
           return outcome === "sent" || outcome === "deduped";
         } catch (err) {
@@ -8102,11 +8611,20 @@ function bindEvents(): void {
 // ============================================================================
 async function boot(): Promise<void> {
   window.addEventListener("keydown", (e) => {
-    if (e.key === "Escape" && uiState.modal) {
-      uiState.modal = null;
-      uiState.modalError = "";
-      render();
+    if (e.key === "Escape") {
+      if (dictationState.active || dictationState.starting) {
+        void stopActiveDictation(false);
+        return;
+      }
+      if (uiState.modal) {
+        uiState.modal = null;
+        uiState.modalError = "";
+        render();
+      }
     }
+  });
+  window.addEventListener("beforeunload", () => {
+    if (dictationState.active) void stopActiveDictation(true);
   });
 
   // Support direct static visual QA / screenshot rendering with injected state
@@ -8127,10 +8645,19 @@ async function boot(): Promise<void> {
 
   app.ontoolresult = (result: any) => {
     if (result?.structuredContent && typeof result.structuredContent === "object") {
+      const prevKey = getActivePageKey();
       receivedInitialToolResult = true;
       projectPinEpoch++;
       syncDraftsFromPayload(result.structuredContent as SuitePayload, true, true);
-      render();
+      const nextKey = getActivePageKey();
+      if (isUserActivelyEditingText() && prevKey && nextKey === prevKey) {
+        deferredRenderAfterBlur = true;
+        renderStatusRegionInPlace();
+        syncLivePolling();
+      } else {
+        deferredRenderAfterBlur = false;
+        render();
+      }
     }
   };
 

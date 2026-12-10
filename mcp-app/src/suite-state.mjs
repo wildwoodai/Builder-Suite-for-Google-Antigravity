@@ -266,6 +266,7 @@ function sanitizeFbRefinementHistoryEntry(raw, idx = 0) {
 function sanitizeFbRefinementProposedReq(raw) {
   if (!raw || typeof raw !== "object") return null;
   const title = redactPotentialSecrets(raw.title || "", 160);
+  const summary = redactPotentialSecrets(raw.summary || "", 260);
   const criteria = redactPotentialSecrets(raw.criteria || "", 600);
   const verify = redactPotentialSecrets(raw.verify || "", 600);
   if (!title || !criteria || !verify) return null;
@@ -277,6 +278,7 @@ function sanitizeFbRefinementProposedReq(raw) {
     : [];
   return {
     title,
+    ...(summary ? { summary } : {}),
     criteria,
     verify,
     priority,
@@ -298,6 +300,7 @@ function sanitizeFbRefinementSpec(raw) {
   const proposedRequirements = Array.isArray(raw.proposedRequirements)
     ? raw.proposedRequirements.map((r) => sanitizeFbRefinementProposedReq(r)).filter(Boolean).slice(0, 40)
     : [];
+  const technicalNotes = sanitizeFbRefinementStringList(raw.technicalNotes, 30, 500);
   return {
     title,
     goal,
@@ -305,6 +308,7 @@ function sanitizeFbRefinementSpec(raw) {
     edgeCases: sanitizeFbRefinementStringList(raw.edgeCases, 40, 500),
     nonGoals: sanitizeFbRefinementStringList(raw.nonGoals, 40, 500),
     protectedAreas: sanitizeFbRefinementStringList(raw.protectedAreas, 40, 300),
+    ...(technicalNotes.length > 0 ? { technicalNotes } : {}),
     proposedRequirements,
     compiledAt: raw.compiledAt || utcNow(),
   };
@@ -4090,6 +4094,22 @@ export class BuilderSuiteManager {
       if (nextBrief) {
         this.saveWorkflowState({ taskBrief: nextBrief }, effScope);
       }
+      this.startActivity(
+        {
+          tool: "feature-builder",
+          kind: "building-tasks",
+          title: "Turning your prompt into a verified task list…",
+          step: "Reading prompt & codebase to break down atomic tasks",
+          detail: "Gemini is capturing your pre-change baseline and populating 2. Tasks automatically.",
+          percent: 22,
+          steps: [
+            { label: "Read prompt & codebase context", status: "active" },
+            { label: "Break prompt into clear tasks", status: "pending" },
+            { label: "Populate 2. Tasks & start building", status: "pending" },
+          ],
+        },
+        effScope
+      );
     } else if (action === "finish-early") {
       if (prev.status !== "interviewing") {
         throw new Error(
@@ -4200,6 +4220,12 @@ export class BuilderSuiteManager {
       allowCustom: input?.allowCustom !== false,
       askedAt: now,
     };
+
+    // Clear any stale feature-builder refining progress bar once a question is ready for the user
+    const curAct = this.readActivity(effScope);
+    if (curAct?.active && (!curAct.tool || curAct.tool === "feature-builder")) {
+      this.clearActivity(effScope);
+    }
 
     return this.fbSaveRefinement(
       {
@@ -4338,6 +4364,7 @@ export class BuilderSuiteManager {
       redactPotentialSecrets(prev.taskBrief || "", 120) ||
       "Refined Feature Task";
 
+    const technicalNotes = sanitizeFbRefinementStringList(input?.technicalNotes, 30, 500);
     const spec = {
       title,
       goal: cleanGoal,
@@ -4345,9 +4372,16 @@ export class BuilderSuiteManager {
       edgeCases: sanitizeFbRefinementStringList(input?.edgeCases, 40, 500),
       nonGoals: sanitizeFbRefinementStringList(input?.nonGoals, 40, 500),
       protectedAreas: sanitizeFbRefinementStringList(input?.protectedAreas, 40, 300),
+      ...(technicalNotes.length > 0 ? { technicalNotes } : {}),
       proposedRequirements,
       compiledAt: now,
     };
+
+    // Clear any stale feature-builder refining progress bar now that the spec is ready for review
+    const curAct = this.readActivity(effScope);
+    if (curAct?.active && (!curAct.tool || curAct.tool === "feature-builder")) {
+      this.clearActivity(effScope);
+    }
 
     return this.fbSaveRefinement(
       {

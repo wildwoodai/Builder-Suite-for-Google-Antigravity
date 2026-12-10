@@ -15,6 +15,7 @@ import {
   getPlatformToolCopy,
   guardedBtn,
   ICONS,
+  renderDictateButton,
   renderLiveProgressBar,
 } from "../ui-helpers";
 
@@ -732,9 +733,12 @@ export function renderSetupToolsScreen(
         draft.featureBuilder
           ? `
           <div class="mf-scope-box">
-            <label class="mf-label" for="bs-task-brief" style="margin-bottom:0;">
-              What are we building or changing? <span style="font-weight:400;color:var(--mf-ink-muted);">(Optional — leave blank to use your chat prompt)</span>
-            </label>
+            <div class="mf-field-label-row">
+              <label class="mf-label" for="bs-task-brief" style="margin-bottom:0;">
+                What are we building or changing? <span style="font-weight:400;color:var(--mf-ink-muted);">(Optional — type or dictate)</span>
+              </label>
+              ${renderDictateButton("bs-task-brief", "Dictate")}
+            </div>
             <textarea class="mf-textarea" id="bs-task-brief" rows="2" placeholder="e.g., Tighten the top toolbar spacing, keep sidebar pinned on maximize, and fix narrow export sheet labels…">${esc(draft.taskBrief)}</textarea>
           </div>
         `

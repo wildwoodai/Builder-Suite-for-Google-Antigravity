@@ -54,15 +54,16 @@ Check `refinement.mode` and adapt question depth strictly:
 - **Immediate Early Stop (`finish-early`):** If the user clicks **"Enough Questions — Lock Spec Now →"** (`fb_configure_refinement({ action: "finish-early" })`), **stop asking immediately**. Do NOT push another question — call **`fb_finalize_refinement`** right away using all locked decisions from `history` plus explicit, codebase-grounded sensible defaults for any remaining minor branches.
 - **Follow-Up Reopen (`reopen`):** If the user clicks **"Ask Follow-Up Question"** (`fb_configure_refinement({ action: "reopen" })`) while reviewing the spec, push one targeted clarifying question via `fb_ask_refinement_question` and re-finalize once answered.
 
-### 5. Explicit Non-Goals & Protected Areas
-When compiling the Refined Task Spec via **`fb_finalize_refinement`**, always synthesize every section cleanly from the codebase scan + locked Q&A decisions:
-- `title`: crisp task title
-- `goal`: 1–3 sentence crisp outcome statement
-- `decisions`: bullet list of locked architectural, UX, and behavioral choices (including sensible defaults if stopped early)
-- `edgeCases`: explicit error, empty, loading, resize/DPI, or boundary-input behaviors
-- **`nonGoals` ("Out of Scope"):** explicit exclusions preventing scope creep during implementation
-- **`protectedAreas` ("Must Not Break"):** concrete existing screens, flows, keyboard shortcuts, layouts, or API/CLI contracts that directly feed **Gate G5 (UI / Output-Contract Drift)** and **Gate G6 (Existing Feature Regression)**
-- **`proposedRequirements`:** atomic, testable `REQ-01..REQ-N` specs (`{ title, criteria, verify, priority, category, touchedFiles }`) with objective runtime pass criteria and exact `touchedFiles` for downstream Optimizer / Error Checker handoff
+### 5. Explicit Non-Goals, Protected Areas & Plain-English Readability
+When compiling the Refined Task Spec via **`fb_finalize_refinement`**, write the user-facing review card in **crisp, scannable plain English** (never dense paragraphs packed with filenames, HTTP codes, or internal variable names):
+- `title`: crisp plain-English task title (`<= 75` chars)
+- `goal`: 1–2 short plain-English sentences (`<= 180` chars) describing what the user gets — no raw code paths or HTTP status codes
+- `decisions`: 3–5 short plain-English bullets (`<= 110` chars each, e.g., `"Voice dictation: Record right inside Event Story and append transcribed notes."`)
+- `edgeCases`: 3–5 short plain-English safety/error bullets (`<= 110` chars each)
+- **`nonGoals` ("Out of Scope"):** 2–4 short plain-English exclusions (`<= 90` chars each) preventing scope creep
+- **`protectedAreas` ("Must Not Break"):** 2–5 short plain-English existing screens, flows, or contracts that directly feed **Gate G5 (UI / Output-Contract Drift)** and **Gate G6 (Existing Feature Regression)**
+- **`technicalNotes` *(optional)*:** Put exact filenames (`.tsx`, `.ts`), API routes (`POST /api/...`), HTTP status codes (`400`/`401`/`429`), headers, and quota guards here — rendered collapsed by default so the user sees a clean high-level plan while Gemini keeps 100% engineering precision!
+- **`proposedRequirements`:** atomic, testable `REQ-01..REQ-N` specs (`{ title, summary, criteria, verify, priority, category, touchedFiles }`) — always include a 1-line plain-English `summary` (`<= 110` chars) alongside objective `criteria` and live `verify` checks.
 
 After calling `fb_finalize_refinement`, refresh `open_builder_suite({ screen: "feature-builder", subview: "refine" })` and post a concise 1-line chat note pointing the user to the **Refined Task Spec** card in the Side Pane to review and click **Approve Spec & Start Building →**.
 
