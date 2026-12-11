@@ -73,7 +73,7 @@ Treat every user request as a **scored acceptance benchmark** across **any platf
      node "$HOME/.gemini/config/plugins/builder-suite/engines/error-checker/scripts/mqa.mjs" security-scan --project "<dir>" --files "<touchedFiles>" --json
      ```
      Fix any `critical` or `high` findings before evaluating gates.
-   - Call `fb_evaluate_gate` and verify **6/6 Gates PASS** (`0` blockers).
+   - Call `fb_evaluate_gate` and verify **6/6 Gates PASS** (`0` blockers) — passing all 6 gates automatically completes Builder Suite's live activity bar, and you should also call `bs_update_progress({ tool: "feature-builder", done: true, percent: 100, title: "All 6 Feature Builder Gates Passed ✓", message: "- ..." })` with a crisp bulleted sign-off.
    - **Lock & Learn:** Whenever Gates G4–G6 or `mqa security-scan` catch a recurring blind spot or bug class, lock in a permanent regression test, `.qa/master-qa-loop/diff-rules.json` guardrail, or concise `AGENTS.md` / `/learn` rule instead of relying on a one-off prompt tweak.
    - Refresh `open_builder_suite({ screen: "feature-builder", subview: "verified" })`.
    - If **2. Optimizer** or **3. Error Checker** is queued next in the confirmed Builder Suite workflow, hand off the exact `touchedFiles` and `protectedAreas` cleanly!

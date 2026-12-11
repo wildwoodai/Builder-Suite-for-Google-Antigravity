@@ -51868,6 +51868,15 @@ var BuilderSuiteManager = class {
     if (activity?.active && activity.tool === "feature-builder" && activity.kind === "launching" && featureBuilder?.hasContract) {
       activity = null;
     }
+    if (activity?.active && (activity.tool === "feature-builder" || activity.tool === "suite") && featureBuilder?.hasContract && featureBuilder.evaluation?.passed) {
+      const fbTs = Date.parse(featureBuilder.ledger?.updatedAt || featureBuilder.ledger?.createdAt || "");
+      const actStartTs = Date.parse(activity.startedAt || activity.updatedAt || "");
+      const wfStartTs = Date.parse(workflow.confirmedAt || "");
+      const contractBelongsToRun = project.sourceType === "demo" || !Number.isNaN(fbTs) && !Number.isNaN(actStartTs) && fbTs >= actStartTs - 5e3 || activity.tool === "feature-builder" && !Number.isNaN(fbTs) && !Number.isNaN(wfStartTs) && fbTs >= wfStartTs - 5e3;
+      if (contractBelongsToRun) {
+        activity = null;
+      }
+    }
     if (activity?.active && activity.tool === "error-checker" && errorChecker?.humanSummary?.truthfulStatus?.isDone && errorChecker.humanSummary.loopExit?.ts) {
       const actTs = Date.parse(activity.updatedAt || activity.startedAt || "");
       const exitTs = Date.parse(errorChecker.humanSummary.loopExit.ts);
@@ -53597,6 +53606,41 @@ ${res.markdown}`
         const entry = manager.fbResolveContract({ contractId, contractPath, projectScope });
         if (!entry) throw new Error("No active Feature Builder contract.");
         const fb = manager.fbBuildState(entry, projectScope);
+        const ev = fb.evaluation;
+        if (ev?.passed) {
+          const wf = manager.readWorkflowState(projectScope);
+          const order = Array.isArray(wf?.order) ? wf.order : [];
+          const nextId = order[order.indexOf("feature-builder") + 1] || null;
+          const nextLabel = nextId === "optimizer" ? "2. Optimizer" : nextId === "security-audit" ? "4. Security Audit" : nextId === "error-checker" ? "3. Error Checker" : null;
+          manager.completeActivity({
+            projectPath: projectScope || void 0,
+            tool: "feature-builder",
+            kind: "completed",
+            title: `All ${ev.totalGates || 6} Feature Builder Gates Passed \u2713`,
+            step: `${ev.passedReqs}/${ev.totalReqs} requirements live-verified`,
+            detail: [
+              `- Built and live-verified all ${ev.passedReqs}/${ev.totalReqs} tasks in "${fb.ledger?.title || entry.title || "Feature Builder"}"`,
+              `- Passed ${ev.gatesPassed}/${ev.totalGates || 6} quality gates with zero UI/output drift or feature regressions`,
+              nextLabel ? `- Ready to click "Proceed to ${nextLabel} \u2192" in Builder Suite` : "- Ready to review and commit in your terminal"
+            ].join("\n"),
+            percent: 100,
+            verdict: "completed",
+            nextSteps: [
+              nextLabel ? `Click "Proceed to ${nextLabel} \u2192" below to hand off ${fb.touchedFiles?.length || 0} touched file(s).` : "Review your verified tasks or sign and commit your changes in your terminal."
+            ]
+          });
+          if (wf?.confirmed && wf.tools?.featureBuilder) {
+            manager.saveWorkflowState(
+              {
+                stageStatus: {
+                  ...wf.stageStatus || {},
+                  "feature-builder": "done"
+                }
+              },
+              projectScope
+            );
+          }
+        }
         const payload = boundPayloadForTrajectory(
           manager.buildUnifiedPayload({ attachedRoots, projectScope, focusScreen: "feature-builder" })
         );
@@ -53623,7 +53667,6 @@ ${res.markdown}`
           }
           writeTextAtomic(resolvedMd, fb.markdown);
         }
-        const ev = fb.evaluation;
         const lines = [
           ev.passed ? `FEATURE BUILDER GATE PASS (6/6 gates, ${ev.passedReqs}/${ev.totalReqs} requirements verified).` : `FEATURE BUILDER GATE FAIL (${ev.blockers.length} blocker(s)):`,
           ...ev.blockers.map((b) => `- ${b}`)

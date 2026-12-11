@@ -9529,6 +9529,27 @@ export class BuilderSuiteManager {
     if (activity?.active && activity.tool === "feature-builder" && activity.kind === "launching" && featureBuilder?.hasContract) {
       activity = null;
     }
+    // Clear stale in-progress Feature Builder activity (e.g. "verify · 75%") once the current run's contract passes all 6 gates
+    if (
+      activity?.active &&
+      (activity.tool === "feature-builder" || activity.tool === "suite") &&
+      featureBuilder?.hasContract &&
+      featureBuilder.evaluation?.passed
+    ) {
+      const fbTs = Date.parse(featureBuilder.ledger?.updatedAt || featureBuilder.ledger?.createdAt || "");
+      const actStartTs = Date.parse(activity.startedAt || activity.updatedAt || "");
+      const wfStartTs = Date.parse(workflow.confirmedAt || "");
+      const contractBelongsToRun =
+        project.sourceType === "demo" ||
+        (!Number.isNaN(fbTs) && !Number.isNaN(actStartTs) && fbTs >= actStartTs - 5000) ||
+        (activity.tool === "feature-builder" &&
+          !Number.isNaN(fbTs) &&
+          !Number.isNaN(wfStartTs) &&
+          fbTs >= wfStartTs - 5000);
+      if (contractBelongsToRun) {
+        activity = null;
+      }
+    }
     if (
       activity?.active &&
       activity.tool === "error-checker" &&

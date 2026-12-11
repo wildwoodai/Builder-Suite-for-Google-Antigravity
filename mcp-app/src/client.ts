@@ -1758,6 +1758,26 @@ function humanizeProgressBannerText(
       title: "Building & verifying tasks…",
       detail: "Watch live spinners and green checkmarks update in 2. Tasks below.",
     },
+    verify: {
+      title: "Running live verification checks…",
+      detail: "Checking real app behavior, screenshots, and zero regressions.",
+    },
+    discover: {
+      title: "Studying codebase & researching lossless wins…",
+      detail: "Mapping bottlenecks and evidence-backed optimization targets.",
+    },
+    benchmark: {
+      title: "Running & calibrating benchmarks…",
+      detail: "Measuring real end-to-end user waits cleanly.",
+    },
+    qa: {
+      title: "Running 4-pillar Error Checker audit…",
+      detail: "Testing user flows, UI adherence, and state invariants.",
+    },
+    audit: {
+      title: "Running defensive Security Audit…",
+      detail: "Checking static rules, access points, and security posture.",
+    },
   };
   const t = String(rawTitle || "").trim();
   const s = String(rawStep || "").trim();
@@ -1815,9 +1835,47 @@ function reconcileFeedbackBannerWithPayload(payload: SuitePayload | null): void 
       };
       return;
     }
-    const isTaskGenBanner = /creating tasks|turning your prompt|building started/i.test(`${fb.badge} ${fb.title}`);
+    const isTaskGenBanner = /creating tasks|turning your prompt/i.test(`${fb.badge} ${fb.title}`);
     const fbLedger = payload.featureBuilder?.ledger;
+    const fbEv = payload.featureBuilder?.evaluation;
     const fbLedgerTs = Date.parse(fbLedger?.updatedAt || fbLedger?.createdAt || "") || 0;
+    const wfStartTs = Date.parse(payload.workflow?.confirmedAt || "") || 0;
+    const fbPassedCurrentRun = Boolean(
+      payload.featureBuilder?.hasContract &&
+        fbEv?.passed &&
+        isStageCompletedForCurrentRun(payload, "feature-builder") &&
+        (fb.sawActiveRun || fbLedgerTs >= createdAt - 5000 || (wfStartTs > 0 && fbLedgerTs >= wfStartTs - 5000))
+    );
+    if (fbPassedCurrentRun) {
+      const order = Array.isArray(payload.workflow?.order) ? payload.workflow.order : [];
+      const nextToolId = order[order.indexOf("feature-builder") + 1] || null;
+      const nextToolLabel =
+        nextToolId === "optimizer"
+          ? "2. Optimizer"
+          : nextToolId === "security-audit"
+            ? "4. Security Audit"
+            : nextToolId === "error-checker"
+              ? "3. Error Checker"
+              : null;
+      const totalReqs = fbEv?.totalReqs || fbLedger?.requirements?.length || 0;
+      const totalGates = fbEv?.totalGates || 6;
+      uiState.feedbackBanner = {
+        tone: "success",
+        badge: `100% Complete · ${totalGates}/${totalGates} Gates Passed ✓`,
+        title: nextToolLabel
+          ? `All ${totalReqs} Task${totalReqs === 1 ? "" : "s"} Live-Verified — Ready for ${nextToolLabel}`
+          : `All ${totalReqs} Task${totalReqs === 1 ? "" : "s"} Built & Live-Verified ✓`,
+        detail: nextToolLabel
+          ? `Feature Builder finished with zero regressions. Click "Proceed to ${nextToolLabel} →" below to continue.`
+          : "Every task passed live runtime verification with zero UI/output drift. Review below or commit in your terminal.",
+        working: false,
+        completedPercent: 100,
+        createdAt,
+        tool: "feature-builder",
+        sawActiveRun: true,
+      };
+      return;
+    }
     if (
       isTaskGenBanner &&
       payload.featureBuilder?.hasContract &&
@@ -2106,10 +2164,94 @@ let tickTimer: number | null = null;
 let pollInFlight = false;
 let autoSyncKickTimer: number | null = null;
 let autoSyncUnchangedTicks = 0;
+let lastVisibilityRefreshAt = 0;
 
 const STALE_LAUNCH_POLL_MS = 10 * 60 * 1000;
+const ACTIVE_BUILD_POLL_CEILING_MS = 6 * 60 * 60 * 1000;
 const AUTO_SYNC_AFTER_DONE_MS = 90 * 1000;
 const AUTO_SYNC_MAX_UNCHANGED_TICKS = 4;
+
+function isFbContractActiveInCurrentRun(p: SuitePayload | null): boolean {
+  if (!p?.featureBuilder?.hasContract || !p.featureBuilder.ledger || !p.featureBuilder.evaluation) {
+    return false;
+  }
+  if (p.featureBuilder.evaluation.passed) return false;
+  const ledger = p.featureBuilder.ledger;
+  if (ledger.alignment?.status === "pending-user") return false;
+  const wf = p.workflow;
+  if (!wf?.confirmed || !wf.tools?.featureBuilder) return false;
+  const wfStartTs = Date.parse(wf.confirmedAt || "");
+  const fbTs = Date.parse(ledger.updatedAt || ledger.createdAt || "");
+  if (
+    p.project.sourceType !== "demo" &&
+    !Number.isNaN(wfStartTs) &&
+    !Number.isNaN(fbTs) &&
+    fbTs < wfStartTs - 5000
+  ) {
+    return false;
+  }
+  const latestRefTs = Math.max(
+    Number.isNaN(fbTs) ? 0 : fbTs,
+    Number.isNaN(wfStartTs) ? 0 : wfStartTs,
+    Date.parse(p.activity?.updatedAt || "") || 0
+  );
+  if (latestRefTs > 0 && Date.now() - latestRefTs > ACTIVE_BUILD_POLL_CEILING_MS) {
+    return false;
+  }
+  return true;
+}
+
+function isOptRunActive(p: SuitePayload | null): boolean {
+  if (!p?.optimizer) return false;
+  const bpStatus = p.optimizer.baseline_progress?.status;
+  return Boolean(
+    bpStatus === "starting" ||
+      bpStatus === "running" ||
+      p.optimizer.fresh_assessment_running
+  );
+}
+
+function isEcRunActive(p: SuitePayload | null): boolean {
+  return Boolean(p?.errorChecker?.humanSummary?.truthfulStatus?.state === "running");
+}
+
+async function triggerSilentStateRefresh(source: "visibility" | "focus"): Promise<void> {
+  const now = Date.now();
+  if (now - lastVisibilityRefreshAt < 3000) return;
+  if (!uiState.canServerTools || !uiState.payload || uiState.busy || pollInFlight) return;
+  if (uiState.activeResumePrompt) return;
+  lastVisibilityRefreshAt = now;
+  pollInFlight = true;
+  const epoch = projectPinEpoch;
+  try {
+    const res = await callServer("bs_get_state", { focusScreen: uiState.screen });
+    if (epoch !== projectPinEpoch || !res) return;
+    const nextFp = computePayloadFingerprint(res);
+    if (!nextFp || nextFp === lastPollFingerprint) return;
+    const prevFbPassed = Boolean(uiState.payload?.featureBuilder?.evaluation?.passed);
+    const prevPageKey = getActivePageKey();
+    syncDraftsFromPayload(res, false, false);
+    const nextPageKey = getActivePageKey();
+    const nextFbPassed = Boolean(res.featureBuilder?.evaluation?.passed);
+    if (!prevFbPassed && nextFbPassed && isStageCompletedForCurrentRun(res, "feature-builder")) {
+      showToast("Feature Builder complete — all 6 gates passed ✓", "success");
+    } else if (source === "visibility" || source === "focus") {
+      // Silent update without noisy toasts unless a major completion transition occurred
+    }
+    if (isUserActivelyEditingText() && nextPageKey === prevPageKey) {
+      deferredRenderAfterBlur = true;
+      renderStatusRegionInPlace();
+      syncLivePolling();
+    } else {
+      deferredRenderAfterBlur = false;
+      render();
+    }
+  } catch {
+    // non-fatal background refresh
+  } finally {
+    pollInFlight = false;
+  }
+}
 
 function isOptWaitingOnWizard(p: SuitePayload | null): boolean {
   if (!p || uiState.screen !== "optimizer") return false;
@@ -2240,9 +2382,20 @@ function syncLivePolling(): void {
   );
   const launchSync = getLaunchSyncState(p);
   const awaitingBannerWork = Boolean(uiState.feedbackBanner?.working);
+  const fbBuildingActive = Boolean(uiState.screen === "feature-builder" && isFbContractActiveInCurrentRun(p));
+  const optWorkActive = Boolean(uiState.screen === "optimizer" && isOptRunActive(p));
+  const ecWorkActive = Boolean(uiState.screen === "error-checker" && isEcRunActive(p));
   const shouldPoll =
     uiState.canServerTools &&
-    (actActive || wfLaunching || launchSync.autoSyncing || fbAwaitingRefine || optBenchDesigning || awaitingBannerWork);
+    (actActive ||
+      wfLaunching ||
+      launchSync.autoSyncing ||
+      fbAwaitingRefine ||
+      fbBuildingActive ||
+      optBenchDesigning ||
+      optWorkActive ||
+      ecWorkActive ||
+      awaitingBannerWork);
 
   if (shouldPoll && pollTimer === null) {
     pollTimer = window.setInterval(async () => {
@@ -2267,6 +2420,7 @@ function syncLivePolling(): void {
             return;
           }
           const prevFb = Boolean(uiState.payload?.featureBuilder?.hasContract);
+          const prevFbPassed = Boolean(uiState.payload?.featureBuilder?.evaluation?.passed);
           const prevRefQId = uiState.payload?.featureBuilder?.refinement?.pendingQuestion?.id || "";
           const prevRefStatus = uiState.payload?.featureBuilder?.refinement?.status || "idle";
           const prevBenchStatus = uiState.payload?.optimizer?.customBenchmark?.status || "idle";
@@ -2286,11 +2440,14 @@ function syncLivePolling(): void {
           const prevPageKey = getActivePageKey();
           syncDraftsFromPayload(res, false, false);
           const nextPageKey = getActivePageKey();
+          const nextFbPassed = Boolean(res.featureBuilder?.evaluation?.passed);
           const nextRefQId = res.featureBuilder?.refinement?.pendingQuestion?.id || "";
           const nextRefStatus = res.featureBuilder?.refinement?.status || "idle";
           const nextBenchStatus = res.optimizer?.customBenchmark?.status || "idle";
           // Clear initial "launching" banner automatically once real workspace data appears
-          if (prevBenchStatus === "designing" && nextBenchStatus === "ready-for-approval") {
+          if (!prevFbPassed && nextFbPassed && isStageCompletedForCurrentRun(res, "feature-builder")) {
+            showToast("Feature Builder complete — all 6 gates passed ✓", "success");
+          } else if (prevBenchStatus === "designing" && nextBenchStatus === "ready-for-approval") {
             uiState.opt.benchEditMode = false;
             showToast("Custom benchmark calibrated & ready for SHA-256 hash-lock ✓", "success");
           } else if (nextRefQId && nextRefQId !== prevRefQId) {
@@ -3144,8 +3301,8 @@ function renderJourneyStrip(): string {
             const state = isActive ? "active" : st.done ? "done" : "pending";
             return `
               ${idx > 0 ? `<span class="mf-journey-pill-arrow" aria-hidden="true">→</span>` : ""}
-              <button type="button" class="mf-pill-item mf-journey-pill-item" data-nav-screen="${st.screen}" data-state="${state}" data-active="${isActive}">
-                <span class="mf-journey-pill-badge" aria-hidden="true">${st.done && !isActive ? "✓" : idx + 1}</span>
+              <button type="button" class="mf-pill-item mf-journey-pill-item" data-nav-screen="${st.screen}" data-state="${state}" data-active="${isActive}" data-done="${st.done}">
+                <span class="mf-journey-pill-badge" aria-hidden="true">${st.done ? "✓" : idx + 1}</span>
                 <span>${esc(st.label)}</span>
               </button>
             `;
@@ -3234,6 +3391,15 @@ function renderActivityStrip(): string {
   if (uiState.activeResumePrompt || isShowingDedicatedLaunchCard()) return "";
   const act = uiState.payload?.activity;
   if (!act || !act.active) return "";
+  // Never display a stale in-progress Feature Builder activity banner once all 6 gates have passed for this run
+  if (
+    uiState.screen === "feature-builder" &&
+    uiState.payload &&
+    (act.tool === "feature-builder" || act.tool === "suite") &&
+    isStageCompletedForCurrentRun(uiState.payload, "feature-builder")
+  ) {
+    return "";
+  }
   // Avoid duplicating status when Error Checker's own hero is already showing the live running state
   if (
     uiState.screen === "error-checker" &&
@@ -3242,6 +3408,26 @@ function renderActivityStrip(): string {
   ) {
     return "";
   }
+  const cleanAct = humanizeProgressBannerText(
+    act.title,
+    act.step,
+    act.detail,
+    act.title || "Builder Suite is working…",
+    act.detail || ""
+  );
+  const displayActTitle = cleanAct.title || "Builder Suite is working…";
+  const displayActStep =
+    act.step &&
+    !/^[a-z0-9_-]{1,22}$/.test(act.step.trim()) &&
+    act.step.trim().toLowerCase() !== displayActTitle.toLowerCase()
+      ? act.step.trim()
+      : "";
+  const displayActDetail =
+    cleanAct.detail &&
+    cleanAct.detail.toLowerCase() !== displayActTitle.toLowerCase() &&
+    cleanAct.detail.toLowerCase() !== displayActStep.toLowerCase()
+      ? cleanAct.detail
+      : "";
   const ageMin = act.updatedAt ? Math.floor(Math.max(0, Date.now() - Date.parse(act.updatedAt)) / 60000) : 0;
   const freshness = ageMin >= 5 ? `Last update ${ageMin}m ago — check chat or click Refresh` : ageMin >= 1 ? `Updated ${ageMin}m ago` : "Live now";
   const elapsedStr = fmtElapsed(act.startedAt || act.updatedAt);
@@ -3263,7 +3449,7 @@ function renderActivityStrip(): string {
       <div class="mf-section-head">
         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
           <span class="mf-pulse-dot" aria-hidden="true" role="presentation"></span>
-          <strong style="font-size:13px;color:var(--mf-royal-600);">${esc(act.title || "Builder Suite is working…")}</strong>
+          <strong style="font-size:13px;color:var(--mf-royal-600);">${esc(displayActTitle)}</strong>
         </div>
         <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
           <span class="mf-status-pill" data-live-elapsed="true" data-elapsed-prefix="Elapsed ">Elapsed ${esc(elapsedStr)}</span>
@@ -3272,12 +3458,12 @@ function renderActivityStrip(): string {
           <span class="mf-status-pill mf-pill-royal">${pct !== null ? `${pct}%` : "Working…"}</span>
         </div>
       </div>
-      ${act.step ? `<div style="font-size:12.5px;color:var(--mf-ink-strong);font-weight:600;">${esc(act.step)}</div>` : ""}
-      ${act.detail ? `<div style="font-size:12px;color:var(--mf-ink-secondary);">${esc(act.detail)}</div>` : ""}
+      ${displayActStep ? `<div style="font-size:12.5px;color:var(--mf-ink-strong);font-weight:600;">${esc(displayActStep)}</div>` : ""}
+      ${displayActDetail ? `<div style="font-size:12px;color:var(--mf-ink-secondary);">${esc(displayActDetail)}</div>` : ""}
       ${stepsHtml}
       <div class="mf-progress-track mf-progress-track--live" role="progressbar" aria-valuemin="0" aria-valuemax="100"${
         pct !== null ? ` aria-valuenow="${pct}"` : ""
-      } aria-busy="true" aria-label="${esc(act.title || act.step || "Builder Suite activity")}">
+      } aria-busy="true" aria-label="${esc(displayActTitle)}">
         ${
           pct !== null
             ? `<div class="mf-progress-fill mf-progress-fill--animated" style="width:${Math.max(4, pct)}%;"></div>`
@@ -8698,6 +8884,16 @@ async function boot(): Promise<void> {
         render();
       }
     }
+
+    // Automatically refresh whenever the user returns to the Side Pane / window (recovers from OS background timer throttling)
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible") {
+        void triggerSilentStateRefresh("visibility");
+      }
+    });
+    window.addEventListener("focus", () => {
+      void triggerSilentStateRefresh("focus");
+    });
   } catch {
     render();
   }

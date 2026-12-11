@@ -1910,6 +1910,50 @@ async function main() {
         const entry = manager.fbResolveContract({ contractId, contractPath, projectScope });
         if (!entry) throw new Error("No active Feature Builder contract.");
         const fb = manager.fbBuildState(entry, projectScope);
+        const ev = fb.evaluation;
+        if (ev?.passed) {
+          const wf = manager.readWorkflowState(projectScope);
+          const order = Array.isArray(wf?.order) ? wf.order : [];
+          const nextId = order[order.indexOf("feature-builder") + 1] || null;
+          const nextLabel =
+            nextId === "optimizer"
+              ? "2. Optimizer"
+              : nextId === "security-audit"
+                ? "4. Security Audit"
+                : nextId === "error-checker"
+                  ? "3. Error Checker"
+                  : null;
+          manager.completeActivity({
+            projectPath: projectScope || undefined,
+            tool: "feature-builder",
+            kind: "completed",
+            title: `All ${ev.totalGates || 6} Feature Builder Gates Passed ✓`,
+            step: `${ev.passedReqs}/${ev.totalReqs} requirements live-verified`,
+            detail: [
+              `- Built and live-verified all ${ev.passedReqs}/${ev.totalReqs} tasks in "${fb.ledger?.title || entry.title || "Feature Builder"}"`,
+              `- Passed ${ev.gatesPassed}/${ev.totalGates || 6} quality gates with zero UI/output drift or feature regressions`,
+              nextLabel ? `- Ready to click "Proceed to ${nextLabel} →" in Builder Suite` : "- Ready to review and commit in your terminal",
+            ].join("\n"),
+            percent: 100,
+            verdict: "completed",
+            nextSteps: [
+              nextLabel
+                ? `Click "Proceed to ${nextLabel} →" below to hand off ${fb.touchedFiles?.length || 0} touched file(s).`
+                : "Review your verified tasks or sign and commit your changes in your terminal.",
+            ],
+          });
+          if (wf?.confirmed && wf.tools?.featureBuilder) {
+            manager.saveWorkflowState(
+              {
+                stageStatus: {
+                  ...(wf.stageStatus || {}),
+                  "feature-builder": "done",
+                },
+              },
+              projectScope
+            );
+          }
+        }
         const payload = boundPayloadForTrajectory(
           manager.buildUnifiedPayload({ attachedRoots, projectScope, focusScreen: "feature-builder" })
         );
@@ -1936,7 +1980,6 @@ async function main() {
           }
           writeTextAtomic(resolvedMd, fb.markdown);
         }
-        const ev = fb.evaluation;
         const lines = [
           ev.passed
             ? `FEATURE BUILDER GATE PASS (6/6 gates, ${ev.passedReqs}/${ev.totalReqs} requirements verified).`
